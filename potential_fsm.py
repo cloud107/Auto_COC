@@ -357,16 +357,17 @@ FREEZE_PRIORITY_DEFENSES = {
     "super_wizard_tower": 2.0,
 }
 
-# Additive splash-threat weights for Healing Spell placement (summed over alive defenses covering army_tile).
-# A single exterior Mortar (0.4) or isolated tower never wastes a Heal, while real splash clusters (>= 3.2) trigger cleanly.
+# Additive splash-threat weights for Healing Spell placement (summed over alive unfrozen defenses actively covering army_tile).
+# True AOE swarm-melters carry high weight; non-AOE or weak perimeter towers (Mortar 0.4, Spiky 0.8) never waste Heals alone.
 HEAL_SPLASH_WEIGHTS = {
     "firespitter": 2.2,         # uses real 150° directional cone when detected
-    "scattershot": 2.0,
+    "scattershot": 2.2,
     "firecracker_tower": 2.0,
-    "super_wizard_tower": 1.8,
-    "spiky_tower": 1.8,
-    "inferno_tower": 1.5,
-    "bomb_tower": 1.2,
+    "super_wizard_tower": 2.0,
+    "inferno_tower": 1.6,
+    "bomb_tower": 1.4,
+    "wizard_tower": 1.0,
+    "spiky_tower": 0.8,
     "mortar": 0.4,
 }
 
@@ -687,29 +688,17 @@ class PotentialFieldFSM:
                     reason = "core_timely_tome"
                 return FactorizedAction(warden_slot, None, "hero_ability", reason, self.phase, slot_mask, None)
 
-        # --- 3. Closed-loop Healing Spell (core-focused; never waste both Heals on the outer rim!) ---
+        # --- 3. Closed-loop Healing Spell (pure splash-lock + swarm-HP driven; zero artificial time/depth caps!) ---
         heal_slot = SLOTS["healing_spell"]
         heal_cd = now - self.last_heal_at
-        push_depth = (
-            math.hypot(army_tile[0] - self.entry_center[0], army_tile[1] - self.entry_center[1])
-            if (self.entry_center is not None and army_tile is not None)
-            else 99.0
-        )
-        # Outer-rim guard: during the first 6.5s or while army is still on the outer rim (<5.5t deep before t=12s),
-        # Druids + Warden sustain light outer-rim skirmishes so Heals are preserved for core splash zones!
-        on_outer_rim = (now < 6.5) or (push_depth < 5.5 and now < 12.0)
-        # Protect our last remaining Heal for the core unless deep enough (>=7t) or past t=14s
-        save_last_heal = (card_counts.get(heal_slot, 0) <= 1) and (now < 14.0) and (push_depth < 7.0)
-        # A Heal lasts 12s: enforce >= 7.5s cooldown unless army moved far from previous Heal into heavy splash
-        min_heal_cd = 7.5
         if (
             slot_mask[heal_slot]
             and army_tile is not None
             and primary is not None
             and now >= self.warden_tome_end
-            and heal_cd >= 4.5
+            and heal_cd >= 5.5
         ):
-            if primary.get("source") == "health_bars" and len(bars) >= 2:
+            if primary.get("source") == "health_bars" and len(bars) >= 3:
                 alive = alive_defs
                 freeze_slot_id = SLOTS["freeze_spell"]
                 # Exclude defenses currently frozen by an active Freeze Spell from splash_score!
@@ -726,11 +715,20 @@ class PotentialFieldFSM:
                     w = HEAL_SPLASH_WEIGHTS.get(b.name, 0.0)
                     if w <= 0.0:
                         continue
-                    max_r = b.outer_range - 0.3 if b.facing_rad is not None else min(b.outer_range - 0.3, 10.5)
+                    # Cap effective lock range (e.g. Spiky Tower <= 7.5t; non-directional towers <= 10.0t)
+                    if b.name == "spiky_tower":
+                        max_r = 7.5
+                    elif b.facing_rad is not None:
+                        max_r = b.outer_range - 0.3
+                    else:
+                        max_r = min(b.outer_range - 0.3, 10.0)
                     if b.covers_tile(army_tile, max_range=max_r, margin=0.3):
-                        # Discount nearly-dead defenses (e.g. 10% HP Firespitter about to die in <1s!)
+                        dist_b = math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1])
+                        # Discount defenses barely grazing the outer 15% edge of their range (often locked elsewhere)
+                        edge_f = 0.55 if (max_r > 0 and dist_b > 0.85 * max_r) else 1.0
+                        # Discount nearly-dead defenses (e.g. 10% HP tower about to die in <1s!)
                         hp_f = min(1.0, max(0.0, float(getattr(b, "hp_frac", 1.0))) / 0.35)
-                        splash_score += w * hp_f
+                        splash_score += w * hp_f * edge_f
 
                 # Only count HEALTHY (hp_frac >= 0.30) unfrozen defenses as stay anchors:
                 # if the troops are only finishing off a sliver-HP building, they will immediately move on!
@@ -746,29 +744,24 @@ class PotentialFieldFSM:
                     if float(getattr(b, "hp_frac", 1.0)) >= 0.35
                     and math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1]) <= 8.5
                 ]
-                # Heal trigger balance:
-                # 1) On outer rim (t<6.5s or depth<5.5t) or protecting last Heal: ONLY fire on catastrophic
-                #    swarm-wide burst under real splash (e.g. double Giant Bomb + Scattershot).
-                # 2) Inside core: normal splash-aware & critical HP triggers apply cleanly with >=7.5s spacing!
-                catastrophic_hp = sustained_low_hp and splash_score >= 2.2 and (
-                    (yellow_cnt >= 6 and (yellow_cnt / max(1, len(bars))) >= 0.60)
-                    or (hurt_mass >= 380.0 and hurt_ratio >= 0.55)
+                # Pure splash-lock + swarm-HP decision (works identically on outer heavy bases AND deep core!):
+                # 1) Under real unfrozen splash (splash_score >= 2.0): trigger once swarm shows real sustained damage
+                #    (>=3 yellow/red bars >=40%, OR hurt_mass >= 220 & hurt_ratio >= 0.42) — ignores 1-2 scratched miners.
+                # 2) Without real splash (<2.0, e.g. Giant Bomb): only trigger on true swarm-wide burst
+                #    (>=5 yellow/red bars >=55%, OR hurt_mass >= 340 & hurt_ratio >= 0.52).
+                # 3) Lethal unfrozen multi-splash killzone (splash_score >= 3.4, >=4 active bars): proactive Heal!
+                splash_damaged = sustained_low_hp and (
+                    (yellow_cnt >= 3 and (yellow_cnt / max(1, len(bars))) >= 0.40)
+                    or (hurt_mass >= 220.0 and hurt_ratio >= 0.42)
                 )
-                critical_hp = sustained_low_hp and (
-                    (yellow_cnt >= 5 and (yellow_cnt / max(1, len(bars))) >= 0.50)
-                    or (hurt_mass >= 300.0 and hurt_ratio >= 0.48)
+                burst_damaged = sustained_low_hp and (
+                    (yellow_cnt >= 5 and (yellow_cnt / max(1, len(bars))) >= 0.55)
+                    or (hurt_mass >= 340.0 and hurt_ratio >= 0.52)
                 )
-                if on_outer_rim or save_last_heal:
-                    hp_trigger = catastrophic_hp and has_stay_pocket
-                else:
-                    hp_trigger = (
-                        sustained_low_hp
-                        and (
-                            (has_stay_pocket and splash_score >= 2.0)
-                            or (critical_hp and (has_stay_pocket or len(next_healthy_defs) >= 1))
-                        )
-                    )
-                cd_ok = (heal_cd >= min_heal_cd) or (splash_score >= 2.6 and push_depth >= 7.0)
+                hp_trigger = (
+                    (has_stay_pocket and splash_score >= 2.0 and splash_damaged)
+                    or (burst_damaged and (has_stay_pocket or len(next_healthy_defs) >= 1))
+                )
 
                 # Heal placement with dying-building lookahead:
                 # Exclude sliver-HP (<30%) defenses from pocket centroid; if current target is nearly dead,
@@ -822,14 +815,12 @@ class PotentialFieldFSM:
                 rc_freeze_now = now < self.rc_ability_end
                 in_splash = (
                     not rc_freeze_now
-                    and not on_outer_rim
-                    and not save_last_heal
-                    and heal_cd >= 7.5
-                    and len(bars) >= 3
+                    and heal_cd >= 6.5
+                    and len(bars) >= 4
                     and has_stay_pocket
-                    and splash_score >= 3.2
+                    and splash_score >= 3.4
                 )
-                if cd_ok and not already_healing and (hp_trigger or in_splash):
+                if not already_healing and (hp_trigger or in_splash):
                     reason = "yellow_health" if hp_trigger else f"splash_score_{splash_score:.1f}"
                     _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], heal_slot)
                     self.record_spell(now, heal_slot, (gx, gy))
