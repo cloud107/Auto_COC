@@ -841,6 +841,7 @@ class GuardianTracker:
             return
         patch_bgr = pre_bgr[cy - 5:cy + 6, cx - half_w:cx + half_w + 1]
         self.tmpl = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY)
+        self.tmpl_w = self._white_feat(pre_bgr)[cy - 5:cy + 6, cx - half_w:cx + half_w + 1].copy()
         mask = np.zeros_like(self.tmpl)
         mask[1:-1, 1:-1] = 255
         self.tmpl_mask = mask
@@ -850,6 +851,16 @@ class GuardianTracker:
         delta = self.shrine_px - self.init_badge
         self.foot_offset = np.array([float(np.clip(delta[0], 0.0, 36.0)), float(np.clip(delta[1], 45.0, 92.0))], dtype=float)
         self.walk_foot_offset = np.array([11.0, 41.0], dtype=float)
+
+    @staticmethod
+    def _white_feat(bgr) -> np.ndarray:
+        """Background-invariant continuous white-digit feature map (immune to pink Rage/walls/sub-pixel jitter)."""
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        w = (
+            np.clip((hsv[:, :, 2].astype(np.float32) - 120.0) / 135.0, 0.0, 1.0)
+            * np.clip((110.0 - hsv[:, :, 1].astype(np.float32)) / 80.0, 0.0, 1.0)
+        )
+        return cv2.GaussianBlur(w, (3, 3), 0.7)
 
     @staticmethod
     def _has_badge_glyph(patch_bgr) -> bool:
@@ -890,7 +901,10 @@ class GuardianTracker:
                 return (self.badge_pos + self.foot_offset), False
 
         if not self.alive:
-            return None, False
+            # Allow low-cost global re-acquisition every 1.2s in case Guardian emerged from a long explosion/spell flash
+            if (now - getattr(self, "_last_global_probe", -99.0)) < 1.2:
+                return None, False
+            self._last_global_probe = now
 
         prev_scr = (transform @ np.r_[self.badge_pos, 1.0]) if transform is not None else self.badge_pos
         # Velocity-gated search radius (expands up to 220px after brief explosion occlusions so fast-charging
@@ -906,49 +920,49 @@ class GuardianTracker:
         xr, yr = min(VIEWPORT[0], int(round(cx_max)) + rad), min(820, int(round(cy_max)) + rad)
         if xr - xl > tw + 32 and yr - yl > th + 4:
             sub_bgr = frame_bgr[yl:yr, xl:xr]
-            gray = cv2.cvtColor(sub_bgr, cv2.COLOR_BGR2GRAY)
-            res = cv2.matchTemplate(gray, self.tmpl, cv2.TM_CCOEFF_NORMED, mask=self.tmpl_mask)
+            sub_w = self._white_feat(sub_bgr)
+            res = cv2.matchTemplate(sub_w, self.tmpl_w, cv2.TM_CCOEFF_NORMED)
             res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
             best_cand_ref = None
             best_score = -1e9
 
-            # Pass 1: template match peaks (>= 0.72) strictly within velocity gate + real [5] glyph + purple HP bar
-            ys, xs = np.where(res >= 0.72)
-            if len(xs) > 0:
-                order = np.argsort(res[ys, xs])[::-1][:30]
-                for k in order:
-                    u, v_i = int(xs[k]), int(ys[k])
-                    sc = float(res[v_i, u])
-                    cur_patch = sub_bgr[v_i:v_i + th, u:u + tw]
-                    if not self._has_badge_glyph(cur_patch):
-                        continue
-                    cand_scr = np.array([xl + u + tw / 2.0, yl + v_i + th / 2.0])
-                    dist_prev = float(np.linalg.norm(cand_scr - prev_scr))
-                    if dist_prev > max_step:
-                        continue
-                    cand_ref = (inv @ np.r_[cand_scr, 1.0]) if inv is not None else cand_scr
-                    dist_init = float(np.linalg.norm(cand_ref - self.init_badge))
-                    if dist_init >= 8.0:
-                        rx, ry = int(round(cand_ref[0] - tw / 2.0)), int(round(cand_ref[1] - th / 2.0))
-                        if 0 <= rx and rx + tw <= self.pre_bgr.shape[1] and 0 <= ry and ry + th <= self.pre_bgr.shape[0]:
-                            pre_patch = self.pre_bgr[ry:ry + th, rx:rx + tw]
-                            if float(np.abs(cur_patch.astype(np.int16) - pre_patch.astype(np.int16)).mean()) < 18.0:
-                                continue
-                    bx_s, by_s = u + tw, v_i + th // 2
-                    strip = sub_bgr[max(0, by_s - 3):by_s + 4, bx_s:min(sub_bgr.shape[1], bx_s + 32)]
-                    purple_px = 0
-                    if strip.size > 0:
-                        sh, ss, sv = cv2.split(cv2.cvtColor(strip, cv2.COLOR_BGR2HSV))
-                        purple_px = int(np.count_nonzero((sh >= 125) & (sh <= 170) & (ss >= 65) & (sv >= 80)))
-                    if purple_px >= 6 or (sc >= 0.88 and dist_init >= 8.0):
-                        combined = sc - 0.0020 * dist_prev
-                        if combined > best_score:
-                            best_score = combined
-                            best_cand_ref = cand_ref
+            # Pass 1: white-digit match peaks (>= 0.72) strictly within velocity gate + real badge glyph + purple HP bar
+            if self.alive:
+                ys, xs = np.where(res >= 0.72)
+                if len(xs) > 0:
+                    order = np.argsort(res[ys, xs])[::-1][:30]
+                    for k in order:
+                        u, v_i = int(xs[k]), int(ys[k])
+                        sc = float(res[v_i, u])
+                        cur_patch = sub_bgr[v_i:v_i + th, u:u + tw]
+                        if not self._has_badge_glyph(cur_patch):
+                            continue
+                        cand_scr = np.array([xl + u + tw / 2.0, yl + v_i + th / 2.0])
+                        dist_prev = float(np.linalg.norm(cand_scr - prev_scr))
+                        if dist_prev > max_step:
+                            continue
+                        cand_ref = (inv @ np.r_[cand_scr, 1.0]) if inv is not None else cand_scr
+                        dist_init = float(np.linalg.norm(cand_ref - self.init_badge))
+                        if dist_init >= 8.0:
+                            rx, ry = int(round(cand_ref[0] - tw / 2.0)), int(round(cand_ref[1] - th / 2.0))
+                            if 0 <= rx and rx + tw <= self.pre_bgr.shape[1] and 0 <= ry and ry + th <= self.pre_bgr.shape[0]:
+                                pre_patch = self.pre_bgr[ry:ry + th, rx:rx + tw]
+                                if float(np.abs(cur_patch.astype(np.int16) - pre_patch.astype(np.int16)).mean()) < 18.0:
+                                    continue
+                        bx_s, by_s = u + tw, v_i + th // 2
+                        strip = sub_bgr[max(0, by_s - 3):by_s + 4, bx_s:min(sub_bgr.shape[1], bx_s + 32)]
+                        purple_px = 0
+                        if strip.size > 0:
+                            sh, ss, sv = cv2.split(cv2.cvtColor(strip, cv2.COLOR_BGR2HSV))
+                            purple_px = int(np.count_nonzero((sh >= 125) & (sh <= 170) & (ss >= 65) & (sv >= 80)))
+                        if purple_px >= 6 or (sc >= 0.88 and dist_init >= 8.0):
+                            combined = sc - 0.0020 * dist_prev
+                            if combined > best_score:
+                                best_score = combined
+                                best_cand_ref = cand_ref
 
-            # Pass 2: purple-HP-bar-first fallback strictly requiring BOTH real [5] glyph AND match >= 0.70
-            # (rejects damaged defense buildings that have purple HP bars with NO level badge!)
-            if best_cand_ref is None:
+            # Pass 2: purple-HP-bar-first fallback strictly requiring BOTH real glyph AND white-digit match >= 0.70
+            if self.alive and best_cand_ref is None:
                 sub_hsv = cv2.cvtColor(sub_bgr, cv2.COLOR_BGR2HSV)
                 ph, ps, pv = cv2.split(sub_hsv)
                 purple = ((ph >= 128) & (ph <= 170) & (ps >= 95) & (pv >= 90)).astype(np.uint8) * 255
@@ -972,7 +986,7 @@ class GuardianTracker:
                         continue
                     local_res = res[v0:v1, u0:u1]
                     _, lsc, _, (lu, lv) = cv2.minMaxLoc(local_res)
-                    if lsc < 0.62:
+                    if lsc < 0.70:
                         continue
                     u, v_i = u0 + lu, v0 + lv
                     cur_patch = sub_bgr[v_i:v_i + th, u:u + tw]
@@ -995,9 +1009,9 @@ class GuardianTracker:
                         best_score = combined
                         best_cand_ref = cand_ref
 
-            # Pass 3: Full-village purple-bar + exact badge re-acquisition when Guardian sprinted out of local gate
+            # Pass 3: Full-village purple-bar + white-digit badge re-acquisition when Guardian sprinted out of local gate
             # (e.g. Smasher chased Dragon Duke to one flank, then sprinted 250px across the base toward main army!)
-            if best_cand_ref is None and dt_gap >= 1.5:
+            if best_cand_ref is None and (dt_gap >= 1.5 or not self.alive):
                 fx0, fy0, fx1, fy1 = 80, 60, VIEWPORT[0] - 80, 810
                 full_bgr = frame_bgr[fy0:fy1, fx0:fx1]
                 full_hsv = cv2.cvtColor(full_bgr, cv2.COLOR_BGR2HSV)
@@ -1006,22 +1020,22 @@ class GuardianTracker:
                 # Strip tall pink Rage/aura blobs so HP bars remain crisp horizontal rectangles even inside effects!
                 f_thin = cv2.subtract(f_purple, cv2.morphologyEx(f_purple, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 8))))
                 _, _, fstats, _ = cv2.connectedComponentsWithStats(f_thin)
-                full_gray = cv2.cvtColor(full_bgr, cv2.COLOR_BGR2GRAY)
-                best_global_sc = 0.62
+                full_w = self._white_feat(full_bgr)
+                best_global_sc = 0.72
                 for x_p, y_p, w_p, h_p, area_p in fstats[1:]:
                     if not (10 <= w_p <= 56 and 2 <= h_p <= 10 and w_p >= 2.0 * h_p and area_p >= 0.42 * w_p * h_p):
                         continue
                     far_l = full_hsv[max(0, y_p - 4):y_p + h_p + 4, max(0, x_p - tw - 11):max(0, x_p - tw - 2)]
                     if far_l.size > 0 and int(np.count_nonzero((far_l[:, :, 1] <= 80) & (far_l[:, :, 2] >= 185))) >= 8:
                         continue
-                    u0, u1 = max(0, x_p - tw - 8), min(full_gray.shape[1] - tw, x_p - tw + 6)
-                    v0, v1 = max(0, y_p + h_p // 2 - th // 2 - 5), min(full_gray.shape[0] - th, y_p + h_p // 2 - th // 2 + 6)
+                    u0, u1 = max(0, x_p - tw - 8), min(full_w.shape[1] - tw, x_p - tw + 6)
+                    v0, v1 = max(0, y_p + h_p // 2 - th // 2 - 5), min(full_w.shape[0] - th, y_p + h_p // 2 - th // 2 + 6)
                     if u1 <= u0 or v1 <= v0:
                         continue
-                    patch_search = full_gray[v0:v1 + th, u0:u1 + tw]
+                    patch_search = full_w[v0:v1 + th, u0:u1 + tw]
                     if patch_search.shape[0] < th or patch_search.shape[1] < tw:
                         continue
-                    lres = cv2.matchTemplate(patch_search, self.tmpl, cv2.TM_CCOEFF_NORMED, mask=self.tmpl_mask)
+                    lres = cv2.matchTemplate(patch_search, self.tmpl_w, cv2.TM_CCOEFF_NORMED)
                     lres = np.nan_to_num(lres, nan=-1.0, posinf=-1.0, neginf=-1.0)
                     _, lsc, _, (lu, lv) = cv2.minMaxLoc(lres)
                     if lsc < best_global_sc:
@@ -1040,12 +1054,14 @@ class GuardianTracker:
                 # Snap immediately on opening leap / global re-acquisition (>25px), smooth gently during walking
                 self.badge_pos = best_cand_ref if step > 25.0 else (0.75 * best_cand_ref + 0.25 * self.badge_pos)
                 self.last_seen = now
+                self.alive = True
                 if float(np.linalg.norm(self.badge_pos - self.init_badge)) >= 12.0:
                     self.awake = True
             elif self.awake and (now - self.last_seen) >= 10.0:
-                # Guardian woke up and engaged, then its badge + purple HP bar vanished across the whole base for >=10s -> KO'd!
                 self.alive = False
                 return None, False
+        if not self.alive:
+            return None, False
         offset = self.walk_foot_offset if self.awake else self.foot_offset
         return (self.badge_pos + offset), self.awake
 
