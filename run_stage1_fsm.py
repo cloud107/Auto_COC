@@ -554,6 +554,17 @@ def run_stage1(adb, args):
     )
     fsm.phase = "CLOSED_LOOP_MICRO"
     fsm.entry_center = tuple(center_now)
+    stage2_agent = None
+    if getattr(args, "stage2_policy", None) is not None:
+        from stage2.policy_adapter import Stage2PolicyAgent
+        stage2_agent = Stage2PolicyAgent(
+            args.stage2_policy,
+            device=("cuda:0" if str(args.device) == "0" else str(args.device)),
+            temperature=float(getattr(args, "stage2_temp", 0.0)),
+        )
+        report["mode"] = "stage2_neural_policy"
+        report["stage2_policy"] = str(args.stage2_policy)
+        print(f"[STAGE2] Loaded neural policy: {args.stage2_policy} (temp={args.stage2_temp})", flush=True)
     recorder = TrajectoryRecorder() if args.record_bc else None
     stream_report = {"samples": [], "casts": []}
     main_stage["fsm_micro"] = stream_report
@@ -798,12 +809,23 @@ def run_stage1(adb, args):
                 SLOTS["grand_warden"]: warden_hud_hp,
                 SLOTS["royal_champion"]: rc_hud_hp,
             }
-            act = fsm.step(
-                state, card_counts, hero_states, groups,
-                enemy_hero_tiles=enemy_tiles, fallen_hero_tile=fallen_target,
-                live_guardian_tile=live_guardian_tile, guardian_awake=guardian_awake,
-                hero_hps=hero_hps,
-            )
+            if stage2_agent is not None:
+                fsm.active_spells = [sp for sp in fsm.active_spells if elapsed_main < sp["end"]]
+                act = stage2_agent.step(
+                    state, card_counts, hero_states,
+                    army_groups=groups, enemy_hero_tiles=enemy_tiles,
+                    fallen_hero_slot=fallen_target, live_guardian_tile=live_guardian_tile,
+                    active_spells=fsm.active_spells, hero_hps=hero_hps, phase=fsm.phase,
+                )
+                if act.slot in (SLOTS["healing_spell"], SLOTS["freeze_spell"]) and act.grid is not None:
+                    fsm.record_spell(elapsed_main, act.slot, act.grid)
+            else:
+                act = fsm.step(
+                    state, card_counts, hero_states, groups,
+                    enemy_hero_tiles=enemy_tiles, fallen_hero_tile=fallen_target,
+                    live_guardian_tile=live_guardian_tile, guardian_awake=guardian_awake,
+                    hero_hps=hero_hps,
+                )
             if recorder is not None:
                 recorder.add(
                     state, act,
@@ -955,6 +977,8 @@ def main():
     parser.add_argument("--warden-min-delay", type=float, default=10.0, help="Minimum seconds after main_wave before Warden Tome can trigger")
     parser.add_argument("--weights", type=Path, default=default_weights)
     parser.add_argument("--hero-weights", type=Path, default=default_hero_weights, help="Optional 9-class Hero+Guardian YOLO weights")
+    parser.add_argument("--stage2-policy", type=Path, default=None, help="Optional Stage 2 FactorizedBattlePolicy .pt checkpoint for live micro")
+    parser.add_argument("--stage2-temp", type=float, default=0.0, help="Sampling temperature for Stage 2 policy (0.0=greedy, >0 for RL exploration)")
     parser.add_argument("--device", default=default_device, help="Inference device: auto, 0, cpu (default: auto)")
     parser.add_argument("--ready", action="store_true", help="Already in pre-deployment screen (skip auto-entering battle)")
     parser.add_argument("--commands-open", action="store_true")

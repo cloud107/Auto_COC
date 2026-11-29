@@ -1,0 +1,140 @@
+"""Runtime adapter wrapping Stage 2 FactorizedBattlePolicy as a drop-in CLOSED_LOOP_MICRO decision brain."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from battle_grid_state import GRID_SIZE
+from potential_fsm import FactorizedAction, HERO_SLOTS, SLOTS, SPELL_SLOTS, compute_action_masks
+
+from .policy_net import FactorizedBattlePolicy
+
+
+class Stage2PolicyAgent:
+    """Loads a trained Stage 2 checkpoint and emits legal FactorizedAction objects at 10Hz."""
+
+    def __init__(
+        self,
+        checkpoint_path: Path,
+        *,
+        device: str = "auto",
+        temperature: float = 0.0,
+        min_action_prob: float = 0.40,
+        action_cooldown_s: float = 0.60,
+    ):
+        if device == "auto":
+            self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        else:
+            self.device = torch.device(device)
+
+        ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
+        cfg = ckpt.get("config", {})
+        self.model = FactorizedBattlePolicy(
+            in_map_channels=cfg.get("in_map_channels", 13),
+            in_vec_dim=cfg.get("in_vec_dim", 26),
+            hidden_ch=cfg.get("hidden_ch", 64),
+            global_dim=cfg.get("global_dim", 128),
+            num_slots=cfg.get("num_slots", 16),
+        ).to(self.device)
+        self.model.load_state_dict(ckpt["model_state"])
+        self.model.eval()
+        self.temperature = temperature
+        self.min_action_prob = min_action_prob
+        self.action_cooldown_s = action_cooldown_s
+        self.last_action_at = -99.0
+
+        yy, xx = np.mgrid[:GRID_SIZE, :GRID_SIZE]
+        self._gx = xx.astype(np.float32) + 0.5
+        self._gy = yy.astype(np.float32) + 0.5
+
+    def _build_extra(self, state, army_groups, live_guardian_tile, enemy_hero_tiles, active_spells) -> np.ndarray:
+        now = float(state["time"])
+        extra = np.zeros((5, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+        if state.get("army_tile") is not None and army_groups:
+            hr = float(army_groups[0].get("hp_mass", {}).get("hurt_ratio", 0.0))
+            if hr > 0.0:
+                t = state["army_tile"]
+                extra[0] += hr * np.exp(-0.5 * ((self._gx - float(t[0])) ** 2 + (self._gy - float(t[1])) ** 2) / 4.0)
+        g_tile = live_guardian_tile
+        if g_tile is None and state.get("guardian") is not None and state["guardian"].alive:
+            g_tile = state["guardian"].tile
+        if g_tile is not None:
+            extra[1] += np.exp(-0.5 * ((self._gx - float(g_tile[0])) ** 2 + (self._gy - float(g_tile[1])) ** 2) / 1.96)
+        for et in (enemy_hero_tiles or []):
+            extra[2] += np.exp(-0.5 * ((self._gx - float(et[0])) ** 2 + (self._gy - float(et[1])) ** 2) / 1.69)
+        for sp in (active_spells or []):
+            rem = float(sp["end"] - now)
+            if rem <= 0:
+                continue
+            frac = min(1.0, rem / max(0.1, float(sp["duration"])))
+            r2 = float(sp["radius"]) ** 2
+            mask = ((self._gx - float(sp["tile"][0])) ** 2 + (self._gy - float(sp["tile"][1])) ** 2) <= r2
+            if sp["slot"] == 11:
+                extra[3][mask] = np.maximum(extra[3][mask], frac)
+            elif sp["slot"] == 12:
+                extra[4][mask] = np.maximum(extra[4][mask], frac)
+        return extra
+
+    def step(
+        self,
+        state: dict,
+        card_counts: dict[int, int],
+        hero_states: list[int],
+        *,
+        army_groups: list[dict] | None = None,
+        enemy_hero_tiles: list[np.ndarray] | None = None,
+        fallen_hero_slot: int | None = None,
+        live_guardian_tile: np.ndarray | None = None,
+        active_spells: list[dict] | None = None,
+        hero_hps: dict[int, float] | None = None,
+        phase: str = "CLOSED_LOOP_MICRO",
+    ) -> FactorizedAction:
+        now = float(state["time"])
+        spatial = state["spatial"]
+        slot_mask, _ = compute_action_masks(card_counts, hero_states, spatial[7])
+        # Never let Stage 2 micro re-cast Ice Block (slot 14, handled by DragonTracker) or Revive when no hero is fallen
+        slot_mask[SLOTS["ice_block"]] = False
+        if fallen_hero_slot is None:
+            slot_mask[SLOTS["revive_spell"]] = False
+
+        if (now - self.last_action_at) < self.action_cooldown_s:
+            return FactorizedAction(0, None, "noop", "stage2_cooldown", phase, slot_mask, None)
+
+        extra = self._build_extra(state, army_groups, live_guardian_tile, enemy_hero_tiles, active_spells)
+        s_map_np = np.concatenate([spatial.astype(np.float32), extra], axis=0)[None, ...]
+        hps = hero_hps or {}
+        hp_vec = np.array([float(hps.get(s, 0.0)) for s in (7, 8, 9, 10)], dtype=np.float32)
+        s_vec_np = np.concatenate([state["global"].astype(np.float32), hp_vec], axis=0)[None, ...]
+
+        s_map_t = torch.from_numpy(s_map_np).to(self.device)
+        s_vec_t = torch.from_numpy(s_vec_np).to(self.device)
+        slot_mask_t = torch.from_numpy(slot_mask[None, ...]).to(self.device)
+
+        def grid_mask_fn(chosen_slot: int) -> torch.Tensor:
+            _, gm = compute_action_masks(card_counts, hero_states, spatial[7], chosen_slot)
+            return torch.from_numpy(gm[None, ...]).to(self.device)
+
+        slot, grid, prob, val_est = self.model.act(
+            s_map_t,
+            s_vec_t,
+            slot_mask_t,
+            grid_mask_fn,
+            temperature=self.temperature,
+            min_action_prob=self.min_action_prob,
+        )
+        if slot == 0:
+            return FactorizedAction(0, None, "noop", f"stage2_noop_v={val_est:.2f}", phase, slot_mask, None)
+
+        self.last_action_at = now
+        if slot == SLOTS["revive_spell"] and fallen_hero_slot is not None:
+            return FactorizedAction(
+                slot, (int(fallen_hero_slot), -1), "revive_hud", f"stage2_revive_p={prob:.2f}", phase, slot_mask, None
+            )
+        if slot in HERO_SLOTS:
+            return FactorizedAction(slot, None, "hero_ability", f"stage2_hero_p={prob:.2f}_v={val_est:.2f}", phase, slot_mask, None)
+        _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], slot)
+        kind = "spell" if slot in SPELL_SLOTS else "deploy"
+        return FactorizedAction(slot, grid, kind, f"stage2_{kind}_p={prob:.2f}_v={val_est:.2f}", phase, slot_mask, gmask)

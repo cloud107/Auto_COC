@@ -24,6 +24,8 @@ def main():
     parser.add_argument("--adb", default=None)
     parser.add_argument("--serial", default=None)
     parser.add_argument("--device", default=None)
+    parser.add_argument("--stage2-policy", type=Path, default=None, help="Optional Stage 2 policy checkpoint to evaluate/self-play")
+    parser.add_argument("--stage2-temp", type=float, default=0.0, help="Stage 2 sampling temperature")
     parser.add_argument("--cooldown", type=float, default=3.0, help="Seconds to wait between episodes")
     args = parser.parse_args()
 
@@ -54,6 +56,8 @@ def main():
             cmd.extend(["--serial", args.serial])
         if args.device:
             cmd.extend(["--device", args.device])
+        if args.stage2_policy:
+            cmd.extend(["--stage2-policy", str(args.stage2_policy), "--stage2-temp", str(args.stage2_temp)])
 
         print(f"\n[BATCH {idx}/{args.episodes}] Starting -> {ep_dir}", flush=True)
         t0 = time.monotonic()

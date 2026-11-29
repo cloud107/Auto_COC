@@ -1,0 +1,226 @@
+"""Dataset loader for 10Hz Stage 2 trajectories (bc-trajectory.npz) with 8x D4 symmetry & AWR weighting."""
+
+from __future__ import annotations
+
+import math
+import random
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset, WeightedRandomSampler
+
+GRID_SIZE = 44
+NUM_SLOTS = 16
+# Slots whose action specifies a 44x44 map tile (deployable troops + spells; excludes 0=noop, heroes 7..10 abilities,
+# and HUD-portrait revive where a_grid[1] < 0)
+SPATIAL_ACTION_SLOTS = frozenset({1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16})
+
+
+def episode_return(final_destruction: int | float | None, final_stars: int | float | None) -> float:
+    """Scalar episode outcome reward R in [0.0, 1.65] for AWR weighting & Critic pretraining."""
+    dest = float(final_destruction) if (final_destruction is not None and final_destruction >= 0) else 0.0
+    stars = int(final_stars) if (final_stars is not None and final_stars >= 0) else 0
+    return (dest / 100.0) + (0.50 if stars >= 3 else (0.15 if stars == 2 else 0.0))
+
+
+def apply_d4_transform(
+    s_map: np.ndarray,
+    grid_mask: np.ndarray,
+    col: int,
+    row: int,
+    sym_id: int,
+) -> tuple[np.ndarray, np.ndarray, int, int]:
+    """Apply one of the 8 D4 dihedral symmetries (4 rotations x 2 flips) identically to map, mask, and (col, row).
+
+    `s_map` has shape (C, H, W), `grid_mask` has shape (H, W), and `(col, row)` is `(x, y)` in `[0, H-1]`.
+    When `col < 0` or `row < 0` (non-spatial action like No-Op or Hero Ability), coordinates stay unchanged.
+    """
+    h, w = grid_mask.shape
+    assert h == w, "D4 symmetry requires square H==W grid"
+    k = sym_id % 4
+    do_flip = sym_id >= 4
+
+    out_map = np.rot90(s_map, k=k, axes=(1, 2))
+    out_mask = np.rot90(grid_mask, k=k, axes=(0, 1))
+    nc, nr = int(col), int(row)
+    if nc >= 0 and nr >= 0:
+        for _ in range(k):
+            # np.rot90 counterclockwise on (row, col): (r, c) -> (w - 1 - c, r)
+            nr, nc = (w - 1 - nc), nr
+
+    if do_flip:
+        out_map = np.flip(out_map, axis=2)
+        out_mask = np.flip(out_mask, axis=1)
+        if nc >= 0 and nr >= 0:
+            nc = w - 1 - nc
+
+    return np.ascontiguousarray(out_map), np.ascontiguousarray(out_mask), nc, nr
+
+
+def discover_trajectories(roots: list[Path]) -> list[Path]:
+    """Recursively find all valid bc-trajectory.npz files under the given directories or file paths."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for r in roots:
+        p = Path(r)
+        if p.is_file() and p.suffix == ".npz":
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                found.append(rp)
+        elif p.is_dir():
+            for npz in sorted(p.rglob("bc-trajectory.npz")):
+                rp = npz.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    found.append(rp)
+    return found
+
+
+class BattleTrajectoryDataset(Dataset):
+    """In-memory Stage 2 dataset over 10Hz battle trajectories with AWR episode weights & optional D4 augmentation."""
+
+    def __init__(
+        self,
+        npz_paths: list[Path],
+        *,
+        awr_beta: float = 2.0,
+        d4_augment: bool = False,
+        min_destruction: int = -1,
+    ):
+        self.d4_augment = d4_augment
+        self.episodes: list[dict] = []
+        self.index: list[tuple[int, int]] = []  # (ep_idx, step_idx)
+
+        raw_returns: list[float] = []
+        for path in npz_paths:
+            try:
+                data = np.load(path, allow_pickle=False)
+                s_sp = data["S_spatial"].astype(np.float32)  # (T, 8, 44, 44)
+                s_gl = data["S_global"].astype(np.float32)   # (T, 22)
+                if len(s_sp) == 0:
+                    continue
+                t_len = len(s_sp)
+                if "S_extra" in data:
+                    s_ex = data["S_extra"].astype(np.float32)
+                else:
+                    s_ex = np.zeros((t_len, 5, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+                if "hero_hps" in data:
+                    h_hp = data["hero_hps"].astype(np.float32)
+                else:
+                    h_hp = np.zeros((t_len, 4), dtype=np.float32)
+
+                slot_mask = data["slot_mask"].astype(bool)
+                grid_mask = data["grid_mask"].astype(bool)
+                a_slot = data["a_slot"].astype(np.int64)
+                a_grid = data["a_grid"].astype(np.int64)
+                dest = int(data["final_destruction"][0]) if "final_destruction" in data else -1
+                stars = int(data["final_stars"][0]) if "final_stars" in data else -1
+                if dest < min_destruction:
+                    continue
+
+                # If final_destruction wasn't read (e.g. -1), fall back to final step's estimated destruction
+                if dest < 0:
+                    dest_eff = float(np.clip(s_gl[-1, 1] * 100.0, 0.0, 100.0))
+                else:
+                    dest_eff = float(dest)
+                ret = episode_return(dest_eff, stars if stars >= 0 else None)
+
+                s_map = np.concatenate([s_sp, s_ex], axis=1)   # (T, 13, 44, 44)
+                s_vec = np.concatenate([s_gl, h_hp], axis=1)   # (T, 26)
+                ep_idx = len(self.episodes)
+                self.episodes.append({
+                    "path": str(path),
+                    "s_map": s_map,
+                    "s_vec": s_vec,
+                    "slot_mask": slot_mask,
+                    "grid_mask": grid_mask,
+                    "a_slot": a_slot,
+                    "a_grid": a_grid,
+                    "ret": ret,
+                    "dest": dest_eff,
+                    "stars": stars,
+                    "awr_weight": 1.0,
+                })
+                raw_returns.append(ret)
+                for step_i in range(t_len):
+                    self.index.append((ep_idx, step_i))
+            except Exception as exc:
+                print(f"[DATASET] Skipping unreadable {path}: {exc}")
+
+        if raw_returns:
+            mean_ret = float(np.mean(raw_returns))
+            for ep in self.episodes:
+                adv = ep["ret"] - mean_ret
+                ep["awr_weight"] = float(np.clip(math.exp(awr_beta * adv), 0.25, 4.0))
+
+    def __len__(self) -> int:
+        return len(self.index)
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        ep_idx, step_i = self.index[idx]
+        ep = self.episodes[ep_idx]
+        s_map = ep["s_map"][step_i]
+        s_vec = ep["s_vec"][step_i]
+        slot_mask = ep["slot_mask"][step_i].copy()
+        grid_mask = ep["grid_mask"][step_i]
+        a_slot = int(ep["a_slot"][step_i])
+        col, row = int(ep["a_grid"][step_i, 0]), int(ep["a_grid"][step_i, 1])
+
+        # Ensure expert action is always marked legal in slot_mask (guards legacy logs)
+        if 0 <= a_slot <= NUM_SLOTS:
+            slot_mask[a_slot] = True
+
+        # Non-spatial actions (noop, hero abilities, or HUD-portrait revive with row < 0)
+        is_spatial = (a_slot in SPATIAL_ACTION_SLOTS) and (0 <= col < GRID_SIZE) and (0 <= row < GRID_SIZE)
+        if not is_spatial:
+            col, row = -1, -1
+
+        if self.d4_augment:
+            sym_id = random.randint(0, 7)
+            s_map, grid_mask, col, row = apply_d4_transform(s_map, grid_mask, col, row, sym_id)
+        else:
+            s_map = np.ascontiguousarray(s_map)
+            grid_mask = np.ascontiguousarray(grid_mask)
+
+        if is_spatial:
+            grid_mask = grid_mask.copy()
+            grid_mask[row, col] = True
+            grid_target = row * GRID_SIZE + col
+        else:
+            grid_target = -100  # PyTorch CrossEntropyLoss ignore_index
+
+        return {
+            "s_map": torch.from_numpy(s_map),
+            "s_vec": torch.from_numpy(s_vec),
+            "slot_mask": torch.from_numpy(slot_mask),
+            "grid_mask": torch.from_numpy(grid_mask),
+            "a_slot": torch.tensor(a_slot, dtype=torch.long),
+            "a_grid_idx": torch.tensor(grid_target, dtype=torch.long),
+            "is_spatial": torch.tensor(1.0 if is_spatial else 0.0, dtype=torch.float32),
+            "ep_return": torch.tensor(ep["ret"], dtype=torch.float32),
+            "awr_weight": torch.tensor(ep["awr_weight"], dtype=torch.float32),
+        }
+
+    def make_balanced_sampler(self, action_fraction: float = 0.40) -> WeightedRandomSampler:
+        """Build a WeightedRandomSampler that balances rare non-NoOp action frames vs abundant No-Op frames."""
+        is_action = np.array(
+            [self.episodes[ep_i]["a_slot"][st_i] != 0 for ep_i, st_i in self.index],
+            dtype=bool,
+        )
+        n_act = int(is_action.sum())
+        n_noop = len(is_action) - n_act
+        weights = np.ones(len(is_action), dtype=np.float64)
+        if n_act > 0 and n_noop > 0:
+            w_act = action_fraction / float(n_act)
+            w_noop = (1.0 - action_fraction) / float(n_noop)
+            weights = np.where(is_action, w_act, w_noop)
+        # Scale by episode AWR weight so high-destruction / 3-star battles are sampled proportionally more often
+        awr = np.array([self.episodes[ep_i]["awr_weight"] for ep_i, _ in self.index], dtype=np.float64)
+        weights = weights * awr
+        return WeightedRandomSampler(
+            weights=torch.from_numpy(weights),
+            num_samples=len(weights),
+            replacement=True,
+        )
