@@ -250,6 +250,9 @@ def run_stage1(adb, args):
             instructions.extend((f"input tap {sx} {sy}", "sleep 0.14"))
             for px, py in cmd["points"]:
                 instructions.extend((f"input tap {px} {py}", "sleep 0.11"))
+            pause_after = float(cmd.get("pause_after", 0.0))
+            if pause_after > 0.0:
+                instructions.append(f"sleep {pause_after:.2f}")
         return "; ".join(instructions)
 
     def make_stage(name, unit_cells):
@@ -511,20 +514,28 @@ def run_stage1(adb, args):
     }
     if retarget["retargeted"]:
         main_line_now = retarget["main_line"]
+        core_line_now = retarget.get("core_line", main_line_now[1:3])
         center_now = retarget["center"]
+        # Spread 4 Miner squads across ALL surviving outer buildings + 0.65s head-start so outer trash melts
+        # simultaneously before Warden + Druids + Hogs + RC charge tightly through the center together!
         main_stage["commands"] = [
-            {"unit": u, "slot": CARDS[u], "points": [tile_to_screen(c) for c in cells]}
+            {
+                "unit": u,
+                "slot": CARDS[u],
+                "points": [tile_to_screen(c) for c in cells],
+                **({"pause_after": 0.65} if u == "miner_squad" else {}),
+            }
             for u, cells in (
                 ("miner_squad", main_line_now),
                 ("grand_warden", [center_now]),
-                ("druid", main_line_now[1:3]),
-                ("hog_squad", main_line_now[1:3]),
+                ("druid", core_line_now),
+                ("hog_squad", core_line_now),
                 ("royal_champion", [center_now]),
             )
         ]
         print(
             f"[MAIN] Retargeted main_wave onto {len(retarget['outer_targets'])} surviving outer buildings: "
-            f"line={main_line_now} center={center_now}",
+            f"miner_line={main_line_now} core_line={core_line_now} center={center_now}",
             flush=True,
         )
     else:

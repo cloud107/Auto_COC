@@ -832,21 +832,29 @@ class GuardianTracker:
             bars,
             key=lambda item: math.hypot((item[0] + item[2] / 2.0) - exp_x, (item[1] + item[3] / 2.0) - exp_y),
         )
-        cx, cy = int(bx - 6), int(by + bh // 2)
-        if not (10 <= cx < VIEWPORT[0] - 10 and 10 <= cy < VIEWPORT[1] - 10):
+        # Auto-detect 1-digit ([1]..[9]) vs 2-digit ([10], e.g. Max Smasher) Guardian badge width!
+        left_ext = pre_bgr[max(0, cy - 5):min(VIEWPORT[1], cy + 6), max(0, int(bx) - 16):max(1, int(bx) - 10)]
+        ext_hsv = cv2.cvtColor(left_ext, cv2.COLOR_BGR2HSV) if left_ext.size > 0 else None
+        is_two_digit = (
+            ext_hsv is not None
+            and int(np.count_nonzero((ext_hsv[:, :, 1] <= 80) & (ext_hsv[:, :, 2] >= 180))) >= 4
+        )
+        half_w = 7 if is_two_digit else 4
+        cx = int(bx - (9 if is_two_digit else 6))
+        if not (half_w + 4 <= cx < VIEWPORT[0] - half_w - 4 and 10 <= cy < VIEWPORT[1] - 10):
             return
-        # Tight 9x11 inner shield+digit crop with core mask so surrounding walls/buildings never corrupt correlation.
-        patch_bgr = pre_bgr[cy - 5:cy + 6, cx - 4:cx + 5]
+        # Tight inner shield+digit crop (9x11 for 1-digit [5], 15x11 for 2-digit [10]) with core mask
+        patch_bgr = pre_bgr[cy - 5:cy + 6, cx - half_w:cx + half_w + 1]
         self.tmpl = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY)
         mask = np.zeros_like(self.tmpl)
         mask[1:-1, 1:-1] = 255
         self.tmpl_mask = mask
         self.badge_pos = np.array([float(cx), float(cy)], dtype=float)
         self.init_badge = self.badge_pos.copy()
-        # Pedestal offset when perched on shrine vs ground-level walking offset (measured +10px X, +41px Y below [5] badge)
+        # Pedestal offset when perched on shrine vs ground-level walking offset (measured +10px X, +41px Y below badge)
         delta = self.shrine_px - self.init_badge
-        self.foot_offset = np.array([float(np.clip(delta[0], 0.0, 32.0)), float(np.clip(delta[1], 45.0, 92.0))], dtype=float)
-        self.walk_foot_offset = np.array([10.0, 41.0], dtype=float)
+        self.foot_offset = np.array([float(np.clip(delta[0], 0.0, 36.0)), float(np.clip(delta[1], 45.0, 92.0))], dtype=float)
+        self.walk_foot_offset = np.array([12.0 if is_two_digit else 10.0, 41.0], dtype=float)
 
     @staticmethod
     def _has_badge_glyph(patch_bgr) -> bool:
@@ -890,10 +898,11 @@ class GuardianTracker:
             return None, False
 
         prev_scr = (transform @ np.r_[self.badge_pos, 1.0]) if transform is not None else self.badge_pos
-        # Velocity-gated search radius so nearby defending Heroes ([100]/[115]) can NEVER hijack the Guardian!
+        # Velocity-gated search radius (expands up to 220px after brief explosion occlusions so fast-charging
+        # Smasher is immediately re-acquired instead of falling back to the empty shrine!)
         dt_gap = max(0.0, now - self.last_seen) if self.last_seen > 0.0 else 0.0
-        max_step = 80.0 if not self.awake else min(115.0, 32.0 + 38.0 * dt_gap)
-        rad = int(round(max_step)) + 20
+        max_step = 135.0 if not self.awake else min(220.0, 42.0 + 52.0 * dt_gap)
+        rad = int(round(max_step)) + 24
         cx_min = min(anchor[0], prev_scr[0]) if not self.awake else prev_scr[0]
         cx_max = max(anchor[0], prev_scr[0]) if not self.awake else prev_scr[0]
         cy_min = min(anchor[1], prev_scr[1]) if not self.awake else prev_scr[1]
@@ -952,13 +961,14 @@ class GuardianTracker:
                 for x_p, y_p, w_p, h_p, area_p in stats[1:]:
                     if not (10 <= w_p <= 56 and 2 <= h_p <= 7 and w_p >= 2.2 * h_p and area_p >= 0.45 * w_p * h_p):
                         continue
-                    # Reject wide 2-3 digit defending Hero badges ([60]/[90]/[100]/[115]): check white digits >13px left!
-                    far_left = sub_hsv[max(0, y_p - 4):y_p + h_p + 4, max(0, x_p - 22):max(0, x_p - 13)]
+                    # Reject wider hero badges ([100]/[115] for 2-digit [10] Guardian; [60]/[90]/[100]/[115] for 1-digit [5])
+                    # Dynamically positioned past `tw` so 2-digit [10] Smasher NEVER rejects itself!
+                    far_left = sub_hsv[max(0, y_p - 4):y_p + h_p + 4, max(0, x_p - tw - 11):max(0, x_p - tw - 2)]
                     if far_left.size > 0:
                         white_far = int(np.count_nonzero((far_left[:, :, 1] <= 80) & (far_left[:, :, 2] >= 185)))
                         if white_far >= 8:
                             continue
-                    u0 = max(0, x_p - tw - 2)
+                    u0 = max(0, x_p - tw - 4)
                     u1 = min(res.shape[1], x_p - tw + 4)
                     v0 = max(0, y_p + h_p // 2 - th // 2 - 3)
                     v1 = min(res.shape[0], y_p + h_p // 2 - th // 2 + 4)

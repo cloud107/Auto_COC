@@ -247,8 +247,9 @@ def retarget_main_line_to_outer_buildings(
         return {"main_line": list(plan["main_line"]), "center": tuple(plan["center"]), "retargeted": False, "outer_targets": []}
 
     center_ax = float(plan["center"][axis])
-    lo_ax = max(float(side_cells[0][axis]) + 3.0, center_ax - 9.5)
-    hi_ax = min(float(side_cells[-1][axis]) - 3.0, center_ax + 9.5)
+    # Search across the full open entry corridor between funnel corners (up to +/-14 tiles around center)
+    lo_ax = max(float(side_cells[0][axis]) + 2.0, center_ax - 14.0)
+    hi_ax = min(float(side_cells[-1][axis]) - 2.0, center_ax + 14.0)
 
     # Stay clear of funnel corners that lie on this same edge so main wave never walks into already-cleared corners
     for fk in ("dragon_flank", "queen_flank"):
@@ -258,12 +259,12 @@ def retarget_main_line_to_outer_buildings(
         if abs(float(fcell[1 - axis]) - edge_coord) <= 3.0:
             fax = float(fcell[axis])
             if fax > center_ax:
-                hi_ax = min(hi_ax, fax - 4.0)
+                hi_ax = min(hi_ax, fax - 3.5)
             elif fax < center_ax:
-                lo_ax = max(lo_ax, fax + 4.0)
+                lo_ax = max(lo_ax, fax + 3.5)
 
     if hi_ax <= lo_ax + 1.0:
-        lo_ax, hi_ax = center_ax - 5.0, center_ax + 5.0
+        lo_ax, hi_ax = center_ax - 6.0, center_ax + 6.0
 
     # Gather all still-alive outer-rim buildings (prioritizing outer non-defense trash + outer defenses)
     candidates = []
@@ -279,35 +280,58 @@ def retarget_main_line_to_outer_buildings(
             candidates.append((depth, pos_ax, b))
 
     if not candidates:
-        return {"main_line": list(plan["main_line"]), "center": tuple(plan["center"]), "retargeted": False, "outer_targets": []}
+        return {
+            "main_line": list(plan["main_line"]),
+            "core_line": list(plan["main_line"][1:3]),
+            "center": tuple(plan["center"]),
+            "retargeted": False,
+            "outer_targets": [],
+        }
 
     min_depth = min(item[0] for item in candidates)
-    # Focus strictly on the outermost surviving layer (min_depth .. min_depth + 4.2 tiles) that would pull Miners sideways
-    rim = [item for item in candidates if item[0] <= min(min_depth + 4.2, 9.5)]
+    # Focus on the outermost surviving layer (min_depth .. min_depth + 5.0 tiles) that Miners must clear before entering core
+    rim = [item for item in candidates if item[0] <= min(min_depth + 5.0, 10.0)]
     rim.sort(key=lambda item: item[1])  # sort along entry edge axis
 
-    # Prefer outer non-defense buildings when choosing the centroid if both exist on the rim
+    # Prefer outer non-defense buildings when choosing Miner sweep points if multiple exist on the rim
     non_def_rim = [item for item in rim if getattr(item[2], "is_non_defense", False)]
-    anchor_rim = non_def_rim if non_def_rim else rim
+    anchor_rim = non_def_rim if len(non_def_rim) >= 2 else rim
     ax_vals = [item[1] for item in anchor_rim]
     med_ax = float(np.median(ax_vals))
 
-    # Clamp total Miner spread to <= 8.5 tiles around med_ax so every Miner & Hog stays inside Warden's 9.5-tile aura!
-    t_lo = max(lo_ax, min(ax_vals), med_ax - 4.25)
-    t_hi = min(hi_ax, max(ax_vals), med_ax + 4.25)
-    if t_hi - t_lo < 3.0:
+    # Flexible multi-point Miner sweep:
+    # - Few/tight outer buildings (<= 3.5t span): keep 4 taps tight right on them.
+    # - Many outer buildings across a wide rim: fan the 4 Miner squads across the surviving building quantiles
+    #   (up to 16 tiles wide!) so ALL surviving outer buildings get cleared simultaneously in ~2s instead of
+    #   bunching at 1 point and walking sideways!
+    raw_lo = max(lo_ax, min(ax_vals), med_ax - 8.0)
+    raw_hi = min(hi_ax, max(ax_vals), med_ax + 8.0)
+    if raw_hi - raw_lo < 3.5:
         target_axes = [med_ax - 1.5, med_ax - 0.5, med_ax + 0.5, med_ax + 1.5]
     else:
-        target_axes = [float(v) for v in np.linspace(t_lo, t_hi, 4)]
+        clamped_vals = [float(np.clip(v, raw_lo, raw_hi)) for v in ax_vals]
+        q_axes = [float(v) for v in np.quantile(clamped_vals, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0])]
+        # Guarantee minimum 2.0-tile spacing between taps when rim is wide so squads don't stack on one tile
+        if q_axes[-1] - q_axes[0] >= 6.0:
+            lin_axes = [float(v) for v in np.linspace(raw_lo, raw_hi, 4)]
+            target_axes = [0.65 * q + 0.35 * l for q, l in zip(q_axes, lin_axes)]
+        else:
+            target_axes = q_axes
 
     new_main_line = [
         min(side_cells, key=lambda cell: abs(cell[axis] - tax))
         for tax in target_axes
     ]
     new_center = min(side_cells, key=lambda cell: abs(cell[axis] - med_ax))
+    # Keep Hogs + Druids tightly focused near center (+/- 1.5t) so they stay unified under Grand Warden's aura!
+    core_line = [
+        min(side_cells, key=lambda cell: abs(cell[axis] - (med_ax - 1.5))),
+        min(side_cells, key=lambda cell: abs(cell[axis] - (med_ax + 1.5))),
+    ]
 
     return {
         "main_line": new_main_line,
+        "core_line": core_line,
         "center": new_center,
         "retargeted": True,
         "outer_targets": [
@@ -317,7 +341,7 @@ def retarget_main_line_to_outer_buildings(
                 "depth": round(float(item[0]), 1),
                 "non_defense": bool(getattr(item[2], "is_non_defense", False)),
             }
-            for item in anchor_rim[:8]
+            for item in anchor_rim[:10]
         ],
     }
 
@@ -560,12 +584,12 @@ class PotentialFieldFSM:
                 to_army = army_tile - totem_anchor
                 norm = float(np.linalg.norm(to_army))
                 dir_to_army = to_army / norm if norm > 0.5 else np.array([1.0, 0.0])
-                if guardian is not None and guardian.name == "guardian_smasher" and norm > 3.5:
+                if guardian is not None and guardian.name == "guardian_smasher" and norm > 2.5:
                     # Melee Smasher charges toward the main army during Totem's ~1.0s drop windup:
-                    # lead ~2.0 tiles ahead along his chase vector + slight lateral offset so he runs right into it!
-                    lead_dist = min(2.2, norm * 0.45)
+                    # place tightly ~1.3 tiles in front along his chase vector so he immediately re-targets Totem!
+                    lead_dist = min(1.4, norm * 0.35)
                     perp = np.array([-dir_to_army[1], dir_to_army[0]])
-                    target = np.clip(totem_anchor + lead_dist * dir_to_army + 1.2 * perp, 2.0, GRID_SIZE - 3.0)
+                    target = np.clip(totem_anchor + lead_dist * dir_to_army + 0.45 * perp, 2.0, GRID_SIZE - 3.0)
                 else:
                     # Ranged Guardians (Log Thrower / Longshot) or stationary defenses: drop 1.2 tiles behind them
                     target = np.clip(totem_anchor - 1.2 * dir_to_army, 2.0, GRID_SIZE - 3.0)
@@ -663,15 +687,27 @@ class PotentialFieldFSM:
                     reason = "core_timely_tome"
                 return FactorizedAction(warden_slot, None, "hero_ability", reason, self.phase, slot_mask, None)
 
-        # --- 3. Closed-loop Healing Spell (unfrozen splash-threat + real damage check; tight lead on army!) ---
+        # --- 3. Closed-loop Healing Spell (core-focused; never waste both Heals on the outer rim!) ---
         heal_slot = SLOTS["healing_spell"]
         heal_cd = now - self.last_heal_at
+        push_depth = (
+            math.hypot(army_tile[0] - self.entry_center[0], army_tile[1] - self.entry_center[1])
+            if (self.entry_center is not None and army_tile is not None)
+            else 99.0
+        )
+        # Outer-rim guard: during the first 6.5s or while army is still on the outer rim (<5.5t deep before t=12s),
+        # Druids + Warden sustain light outer-rim skirmishes so Heals are preserved for core splash zones!
+        on_outer_rim = (now < 6.5) or (push_depth < 5.5 and now < 12.0)
+        # Protect our last remaining Heal for the core unless deep enough (>=7t) or past t=14s
+        save_last_heal = (card_counts.get(heal_slot, 0) <= 1) and (now < 14.0) and (push_depth < 7.0)
+        # A Heal lasts 12s: enforce >= 7.5s cooldown unless army moved far from previous Heal into heavy splash
+        min_heal_cd = 7.5
         if (
             slot_mask[heal_slot]
             and army_tile is not None
             and primary is not None
             and now >= self.warden_tome_end
-            and heal_cd >= 3.5
+            and heal_cd >= 4.5
         ):
             if primary.get("source") == "health_bars" and len(bars) >= 2:
                 alive = alive_defs
@@ -711,21 +747,28 @@ class PotentialFieldFSM:
                     and math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1]) <= 8.5
                 ]
                 # Heal trigger balance:
-                # 1) No splash (<2.0) on perimeter: ignore 2-3 stray red troops; only Heal on swarm-wide burst
-                #    (e.g. Giant Bomb: >=5 yellow/red bars >=50%, OR stacked hurt_mass >= 300 & hurt_ratio >= 0.48).
-                # 2) Single healthy splash (2.0..3.1): Heal once splash starts hurting (>=2 yellow/red or hurt_mass>=160 sustained).
-                # 3) Heavy unfrozen multi-splash (>=3.2, healthy defenses): proactive Heal IMMEDIATELY even on green bars!
+                # 1) On outer rim (t<6.5s or depth<5.5t) or protecting last Heal: ONLY fire on catastrophic
+                #    swarm-wide burst under real splash (e.g. double Giant Bomb + Scattershot).
+                # 2) Inside core: normal splash-aware & critical HP triggers apply cleanly with >=7.5s spacing!
+                catastrophic_hp = sustained_low_hp and splash_score >= 2.2 and (
+                    (yellow_cnt >= 6 and (yellow_cnt / max(1, len(bars))) >= 0.60)
+                    or (hurt_mass >= 380.0 and hurt_ratio >= 0.55)
+                )
                 critical_hp = sustained_low_hp and (
                     (yellow_cnt >= 5 and (yellow_cnt / max(1, len(bars))) >= 0.50)
                     or (hurt_mass >= 300.0 and hurt_ratio >= 0.48)
                 )
-                hp_trigger = (
-                    sustained_low_hp
-                    and (
-                        (has_stay_pocket and splash_score >= 2.0)
-                        or (critical_hp and (has_stay_pocket or len(next_healthy_defs) >= 1))
+                if on_outer_rim or save_last_heal:
+                    hp_trigger = catastrophic_hp and has_stay_pocket
+                else:
+                    hp_trigger = (
+                        sustained_low_hp
+                        and (
+                            (has_stay_pocket and splash_score >= 2.0)
+                            or (critical_hp and (has_stay_pocket or len(next_healthy_defs) >= 1))
+                        )
                     )
-                )
+                cd_ok = (heal_cd >= min_heal_cd) or (splash_score >= 2.6 and push_depth >= 7.0)
 
                 # Heal placement with dying-building lookahead:
                 # Exclude sliver-HP (<30%) defenses from pocket centroid; if current target is nearly dead,
@@ -779,12 +822,14 @@ class PotentialFieldFSM:
                 rc_freeze_now = now < self.rc_ability_end
                 in_splash = (
                     not rc_freeze_now
-                    and heal_cd >= 6.0
+                    and not on_outer_rim
+                    and not save_last_heal
+                    and heal_cd >= 7.5
                     and len(bars) >= 3
                     and has_stay_pocket
                     and splash_score >= 3.2
                 )
-                if not already_healing and (hp_trigger or in_splash):
+                if cd_ok and not already_healing and (hp_trigger or in_splash):
                     reason = "yellow_health" if hp_trigger else f"splash_score_{splash_score:.1f}"
                     _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], heal_slot)
                     self.record_spell(now, heal_slot, (gx, gy))
