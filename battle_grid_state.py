@@ -832,6 +832,7 @@ class GuardianTracker:
             bars,
             key=lambda item: math.hypot((item[0] + item[2] / 2.0) - exp_x, (item[1] + item[3] / 2.0) - exp_y),
         )
+        cy = int(by + bh // 2)
         # Auto-detect 1-digit ([1]..[9]) vs 2-digit ([10], e.g. Max Smasher) Guardian badge width!
         left_ext = pre_bgr[max(0, cy - 5):min(VIEWPORT[1], cy + 6), max(0, int(bx) - 16):max(1, int(bx) - 10)]
         ext_hsv = cv2.cvtColor(left_ext, cv2.COLOR_BGR2HSV) if left_ext.size > 0 else None
