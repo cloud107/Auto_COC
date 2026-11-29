@@ -847,7 +847,11 @@ def run_stage1(adb, args):
                     sx, sy = slot_info["center"]
                     if act.kind == "hero_ability":
                         taps(adb, f"input tap {sx} {sy}")
-                        if act.slot == SLOTS["grand_warden"]:
+                        if act.slot == SLOTS["dragon_duke"]:
+                            hero_states[0] = 2
+                        elif act.slot == SLOTS["archer_queen"]:
+                            hero_states[1] = 2
+                        elif act.slot == SLOTS["grand_warden"]:
                             hero_states[2] = 2
                         elif act.slot == SLOTS["royal_champion"]:
                             hero_states[3] = 2
