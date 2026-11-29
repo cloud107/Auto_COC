@@ -570,7 +570,13 @@ class PotentialFieldFSM:
                     if (guardian_awake and dist_g <= 15.5) or dist_g <= 11.5:
                         totem_anchor = guardian_tile
                         totem_reason = f"totem_pull_{guardian.name}"
-                elif (guardian_awake and dist_g <= 11.5) or dist_g <= 8.5:
+                elif guardian.name == "guardian_log_thrower":
+                    # Log Thrower has shorter range (7t): wait until army is closer (<=9.0t awake / <=8.0t) so Totem
+                    # lands right beside him while he's engaging and guarantees aggro pull!
+                    if (guardian_awake and dist_g <= 9.0) or dist_g <= 8.0:
+                        totem_anchor = guardian_tile
+                        totem_reason = f"totem_pull_{guardian.name}"
+                elif (guardian_awake and dist_g <= 10.5) or dist_g <= 8.5:
                     totem_anchor = guardian_tile
                     totem_reason = f"totem_pull_{guardian.name}"
             elif now >= 10.0:
@@ -589,25 +595,34 @@ class PotentialFieldFSM:
                 to_army = army_tile - totem_anchor
                 norm = float(np.linalg.norm(to_army))
                 dir_to_army = to_army / norm if norm > 0.5 else np.array([1.0, 0.0])
+                perp = np.array([-dir_to_army[1], dir_to_army[0]])
                 if guardian is not None and guardian.name == "guardian_smasher" and norm > 2.5:
                     # Drop Totem directly in front of charging Smasher along his path toward the army (~2.2t ahead)
                     # so he immediately aggros the Totem during drop windup instead of reaching our troops!
                     lead_dist = min(2.4, norm * 0.38)
-                    perp = np.array([-dir_to_army[1], dir_to_army[0]])
                     target = np.clip(totem_anchor + lead_dist * dir_to_army + 0.5 * perp, 2.0, GRID_SIZE - 3.0)
+                elif guardian is not None and guardian.name == "guardian_log_thrower":
+                    # Drop Totem VERY CLOSE (<1t) beside Log Thrower at 90° off-axis (+0.45 forward if awake):
+                    # guaranteed closest-target aggro AND turns his piercing log 90° away from our main army!
+                    fwd = 0.45 if guardian_awake else 0.0
+                    target = np.clip(totem_anchor + fwd * dir_to_army + 0.85 * perp, 2.0, GRID_SIZE - 3.0)
+                elif guardian is not None and guardian.name == "guardian_longshot":
+                    # Drop Totem right beside Longshot (0.9t perpendicular) for reliable aggro pull
+                    target = np.clip(totem_anchor + 0.9 * perp, 2.0, GRID_SIZE - 3.0)
                 else:
-                    # Ranged Guardians (Log Thrower / Longshot) or stationary defenses: drop 1.2 tiles behind them
-                    target = np.clip(totem_anchor - 1.2 * dir_to_army, 2.0, GRID_SIZE - 3.0)
+                    # Stationary core defense fallback: drop 1.0 tile behind defense
+                    target = np.clip(totem_anchor - 1.0 * dir_to_army, 2.0, GRID_SIZE - 3.0)
                 gx, gy = int(round(target[0])), int(round(target[1]))
                 _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], totem_slot)
                 return FactorizedAction(
                     totem_slot, (gx, gy), "spell", totem_reason, self.phase, slot_mask, gmask
                 )
 
-        # --- 1b. Royal Champion Ability (proactive offensive freeze/tempo while healthy; staggered with Warden Tome) ---
+        # --- 1b. Royal Champion Ability (proactive offensive freeze/tempo; STRICTLY staggered from Warden Tome!) ---
         rc_slot = SLOTS["royal_champion"]
         tome_active = now < self.warden_tome_end
         rc_low_or_dropping = (rc_hp is not None) and ((rc_hp <= 0.62) or (rc_hp_drop >= 0.16))
+        rc_dying = (rc_hp is not None) and (rc_hp <= 0.30)
         if self.enable_rc_ability and hero_states[3] == 1 and army_tile is not None and now >= 6.0:
             gx = int(np.clip(round(army_tile[0]), 0, GRID_SIZE - 1))
             gy = int(np.clip(round(army_tile[1]), 0, GRID_SIZE - 1))
@@ -616,12 +631,12 @@ class PotentialFieldFSM:
                 1 for b in alive_defs
                 if b.is_core and math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1]) <= 8.5
             )
-            # Trigger proactively upon entering core defenses or when RC drops below 62% HP (never wait until nearly dead!)
+            # While Warden Eternal Tome is active, strictly HOLD RC ability unless RC herself is critically dying (<=30% HP)!
             if (not tome_active and (core_threat >= 0.80 or nearby_core >= 2 or rc_low_or_dropping)) or (
-                tome_active and rc_low_or_dropping
+                tome_active and rc_dying
             ):
                 self.rc_ability_end = now + 7.0
-                reason = "rc_proactive_hp_save" if rc_low_or_dropping else "rc_heavy_fire"
+                reason = "rc_dying_save" if (tome_active and rc_dying) else ("rc_proactive_hp_save" if rc_low_or_dropping else "rc_heavy_fire")
                 return FactorizedAction(rc_slot, None, "hero_ability", reason, self.phase, slot_mask, None)
 
         # --- 2. Grand Warden Eternal Tome (staggered with BOTH RC freeze AND active Healing Spells!) ---
@@ -702,11 +717,12 @@ class PotentialFieldFSM:
                         warden_slot, None, "hero_ability", "override_heal_warden_low", self.phase, slot_mask, None
                     )
             elif rc_freeze_active:
-                # Defenses are already frozen by RC: hold Eternal Tome UNLESS army/Warden is genuinely losing HP!
-                if real_hp_dropping:
+                # Defenses are frozen by RC's 7s ability: STRICTLY hold Warden Eternal Tome (never override on
+                # pre-existing yellow troop bars!) unless Warden himself is critically dying (<=30% HP)!
+                if warden_dying:
                     self.warden_tome_end = now + 7.5
                     return FactorizedAction(
-                        warden_slot, None, "hero_ability", "override_rc_freeze_hp_drop", self.phase, slot_mask, None
+                        warden_slot, None, "hero_ability", "override_rc_freeze_warden_dying", self.phase, slot_mask, None
                     )
             elif (
                 (guardian_near and (yellow_cnt >= 1 or sharp_drop or len(bars) >= 3))
