@@ -736,27 +736,6 @@ def run_stage1(adb, args):
                         dragon_gray_since = None
                         revive_attempts = 0
 
-            # Revive Spell: STRICTLY reserved for Dragon Duke (highest solo carry power!) while ANY defense remains alive.
-            # Only fall back to another fallen hero (Queen -> RC -> Warden) when 0 defenses remain & clock is late (time-fail cleanup).
-            fallen_target = None
-            if (
-                args.enable_revive
-                and revive_pending_hero is None
-                and card_counts.get(SLOTS["revive_spell"], 0) > 0
-                and spell_slot_available(img, SLOTS["revive_spell"])
-            ):
-                if dragon_ready_to_revive:
-                    fallen_target = SLOTS["dragon_duke"]
-                else:
-                    alive_defs = sum(1 for b in encoder.buildings if b.alive)
-                    if dragon_still_alive and alive_defs == 0 and elapsed_main >= 65.0:
-                        if not hero_is_alive(img, SLOTS["archer_queen"]):
-                            fallen_target = SLOTS["archer_queen"]
-                        elif rc_hud_hp <= 0.0:
-                            fallen_target = SLOTS["royal_champion"]
-                        elif not warden_alive:
-                            fallen_target = SLOTS["grand_warden"]
-
             state = encoder.encode(
                 elapsed_main,
                 transform=tr,
@@ -767,6 +746,52 @@ def run_stage1(adb, args):
                 card_counts=card_counts,
                 hero_states=hero_states,
             )
+
+            # Revive Spell: STRICTLY reserved for Dragon Duke while ANY defense remains alive.
+            # If an alive Monolith (<=11.5t) or Smasher (<=10.5t) is sitting right on Dragon Duke's death spot,
+            # HOLD Revive until either that lethal threat dies OR the main army arrives (<=11.0t) to tank/clear it!
+            fallen_target = None
+            if (
+                args.enable_revive
+                and revive_pending_hero is None
+                and card_counts.get(SLOTS["revive_spell"], 0) > 0
+                and spell_slot_available(img, SLOTS["revive_spell"])
+            ):
+                if dragon_ready_to_revive:
+                    d_tile = np.asarray(dragon_last_tile, dtype=float)
+                    mono_near = any(
+                        b.alive and b.name == "monolith"
+                        and float(np.linalg.norm(b.tile - d_tile)) <= 11.5
+                        for b in encoder.buildings
+                    )
+                    g_pos = (
+                        live_guardian_tile
+                        if live_guardian_tile is not None
+                        else (encoder.guardian.tile if (encoder.guardian is not None and encoder.guardian.alive) else None)
+                    )
+                    smasher_near = (
+                        encoder.guardian is not None
+                        and encoder.guardian.alive
+                        and encoder.guardian.name == "guardian_smasher"
+                        and g_pos is not None
+                        and float(np.linalg.norm(np.asarray(g_pos, dtype=float) - d_tile)) <= 10.5
+                    )
+                    army_t = state.get("army_tile")
+                    army_arrived = (
+                        army_t is not None
+                        and float(np.linalg.norm(np.asarray(army_t, dtype=float) - d_tile)) <= 11.0
+                    )
+                    if (not mono_near and not smasher_near) or army_arrived or elapsed_main >= 55.0:
+                        fallen_target = SLOTS["dragon_duke"]
+                else:
+                    alive_defs = sum(1 for b in encoder.buildings if b.alive)
+                    if dragon_still_alive and alive_defs == 0 and elapsed_main >= 65.0:
+                        if not hero_is_alive(img, SLOTS["archer_queen"]):
+                            fallen_target = SLOTS["archer_queen"]
+                        elif rc_hud_hp <= 0.0:
+                            fallen_target = SLOTS["royal_champion"]
+                        elif not warden_alive:
+                            fallen_target = SLOTS["grand_warden"]
             hero_hps = {
                 SLOTS["dragon_duke"]: dragon_hud_hp_main,
                 SLOTS["archer_queen"]: hero_hp_fraction(img, SLOTS["archer_queen"]),
