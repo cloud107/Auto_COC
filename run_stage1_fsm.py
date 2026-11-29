@@ -595,6 +595,8 @@ def run_stage1(adb, args):
             card_counts[SLOTS[u]] = 0
 
         unknown_since = None
+        warden_zero_since: float | None = None
+        rc_zero_since: float | None = None
         last_revive_attempt_at = -99.0
         revive_pending_hero: int | None = None
         revive_attempts = 0
@@ -622,13 +624,26 @@ def run_stage1(adb, args):
 
             tr, gray = camera.align(frame)
             elapsed_main = ts - started
-            warden_hud_hp = 1.0 if elapsed_main < 3.0 else hero_hp_fraction(img, SLOTS["grand_warden"])
-            rc_hud_hp = 1.0 if elapsed_main < 3.0 else hero_hp_fraction(img, SLOTS["royal_champion"])
-            warden_alive = warden_hud_hp > 0.0
-            if not warden_alive and hero_states[2] == 1:
-                hero_states[2] = 2
-            if elapsed_main >= 3.0 and rc_hud_hp <= 0.0 and hero_states[3] == 1:
-                hero_states[3] = 2
+            # Debounce Warden/RC zero-HP readings (>=1.8s continuous after t>=5.0s) so single-frame HUD flicker
+            # right after deployment (especially after Miner head-start pause!) NEVER permanently disables RC/Warden!
+            warden_hud_hp = 1.0 if elapsed_main < 5.0 else hero_hp_fraction(img, SLOTS["grand_warden"])
+            rc_hud_hp = 1.0 if elapsed_main < 5.0 else hero_hp_fraction(img, SLOTS["royal_champion"])
+            if warden_hud_hp > 0.0:
+                warden_zero_since = None
+                warden_alive = True
+            else:
+                if warden_zero_since is None:
+                    warden_zero_since = elapsed_main
+                warden_alive = (elapsed_main - warden_zero_since) < 1.8
+                if not warden_alive and hero_states[2] == 1:
+                    hero_states[2] = 2
+            if rc_hud_hp > 0.0:
+                rc_zero_since = None
+            else:
+                if rc_zero_since is None:
+                    rc_zero_since = elapsed_main
+                if (elapsed_main - rc_zero_since) >= 1.8 and hero_states[3] == 1:
+                    hero_states[3] = 2
             groups = tracker.observe(frame, ts, transform=tr, warden_alive=warden_alive)
 
             # Continuously track the walking Guardian using unified battle clock (stops cleanly upon Guardian KO!)

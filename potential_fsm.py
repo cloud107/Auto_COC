@@ -554,7 +554,7 @@ class PotentialFieldFSM:
             guardian.tile if guardian is not None else None
         )
 
-        # --- 1. Totem Spell (pull ANY Guardian away from main army, or tank heavy core defense if no Guardian) ---
+        # --- 1. Totem Spell (EARLY intercept for Smasher; pull any Guardian away from main army) ---
         totem_slot = SLOTS["totem_spell"]
         if (
             self.enable_totem
@@ -566,7 +566,12 @@ class PotentialFieldFSM:
             totem_reason = None
             if guardian is not None and guardian_tile is not None:
                 dist_g = math.hypot(army_tile[0] - guardian_tile[0], army_tile[1] - guardian_tile[1])
-                if (guardian_awake and dist_g <= 11.0) or dist_g <= 8.5:
+                if guardian.name == "guardian_smasher":
+                    # Smasher one-shots Miner/Hog clumps on contact: intercept EARLY before he ever locks onto army!
+                    if (guardian_awake and dist_g <= 15.5) or dist_g <= 11.5:
+                        totem_anchor = guardian_tile
+                        totem_reason = f"totem_pull_{guardian.name}"
+                elif (guardian_awake and dist_g <= 11.5) or dist_g <= 8.5:
                     totem_anchor = guardian_tile
                     totem_reason = f"totem_pull_{guardian.name}"
             elif now >= 10.0:
@@ -586,11 +591,11 @@ class PotentialFieldFSM:
                 norm = float(np.linalg.norm(to_army))
                 dir_to_army = to_army / norm if norm > 0.5 else np.array([1.0, 0.0])
                 if guardian is not None and guardian.name == "guardian_smasher" and norm > 2.5:
-                    # Melee Smasher charges toward the main army during Totem's ~1.0s drop windup:
-                    # place tightly ~1.3 tiles in front along his chase vector so he immediately re-targets Totem!
-                    lead_dist = min(1.4, norm * 0.35)
+                    # Drop Totem directly in front of charging Smasher along his path toward the army (~2.2t ahead)
+                    # so he immediately aggros the Totem during drop windup instead of reaching our troops!
+                    lead_dist = min(2.4, norm * 0.38)
                     perp = np.array([-dir_to_army[1], dir_to_army[0]])
-                    target = np.clip(totem_anchor + lead_dist * dir_to_army + 0.45 * perp, 2.0, GRID_SIZE - 3.0)
+                    target = np.clip(totem_anchor + lead_dist * dir_to_army + 0.5 * perp, 2.0, GRID_SIZE - 3.0)
                 else:
                     # Ranged Guardians (Log Thrower / Longshot) or stationary defenses: drop 1.2 tiles behind them
                     target = np.clip(totem_anchor - 1.2 * dir_to_army, 2.0, GRID_SIZE - 3.0)
@@ -600,27 +605,27 @@ class PotentialFieldFSM:
                     totem_slot, (gx, gy), "spell", totem_reason, self.phase, slot_mask, gmask
                 )
 
-        # --- 1b. Royal Champion Ability (staggered with Warden Tome; freezes nearby defenses for ~7s) ---
+        # --- 1b. Royal Champion Ability (proactive offensive freeze/tempo while healthy; staggered with Warden Tome) ---
         rc_slot = SLOTS["royal_champion"]
         tome_active = now < self.warden_tome_end
-        rc_low_or_dropping = (rc_hp is not None) and ((rc_hp <= 0.42) or (rc_hp_drop >= 0.20))
-        if self.enable_rc_ability and hero_states[3] == 1 and army_tile is not None and now >= 8.0:
+        rc_low_or_dropping = (rc_hp is not None) and ((rc_hp <= 0.62) or (rc_hp_drop >= 0.16))
+        if self.enable_rc_ability and hero_states[3] == 1 and army_tile is not None and now >= 6.0:
             gx = int(np.clip(round(army_tile[0]), 0, GRID_SIZE - 1))
             gy = int(np.clip(round(army_tile[1]), 0, GRID_SIZE - 1))
             core_threat = float(spatial[1, gy, gx])
             nearby_core = sum(
                 1 for b in alive_defs
-                if b.is_core and math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1]) <= 8.0
+                if b.is_core and math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1]) <= 8.5
             )
-            # Defer RC ability while Warden Eternal Tome is active unless RC herself is losing HP outside the aura
-            if (not tome_active and (core_threat >= 1.0 or nearby_core >= 2 or rc_low_or_dropping)) or (
+            # Trigger proactively upon entering core defenses or when RC drops below 62% HP (never wait until nearly dead!)
+            if (not tome_active and (core_threat >= 0.80 or nearby_core >= 2 or rc_low_or_dropping)) or (
                 tome_active and rc_low_or_dropping
             ):
                 self.rc_ability_end = now + 7.0
-                reason = "rc_low_hp_save" if rc_low_or_dropping else "rc_heavy_fire"
+                reason = "rc_proactive_hp_save" if rc_low_or_dropping else "rc_heavy_fire"
                 return FactorizedAction(rc_slot, None, "hero_ability", reason, self.phase, slot_mask, None)
 
-        # --- 2. Grand Warden Eternal Tome (ONLY when Warden covers main army; staggered after RC freeze!) ---
+        # --- 2. Grand Warden Eternal Tome (staggered with BOTH RC freeze AND active Healing Spells!) ---
         warden_slot = SLOTS["grand_warden"]
         warden_tile = state.get("warden_tile")
         pushed_deep = True
@@ -634,6 +639,15 @@ class PotentialFieldFSM:
         elif now >= 26.0 and army_tile is not None:
             # Late emergency fallback only if Warden aura couldn't be visually locked
             warden_covers_army = True
+        in_active_heal = (
+            army_tile is not None
+            and any(
+                sp["slot"] == SLOTS["healing_spell"]
+                and (now - (sp["end"] - sp["duration"])) <= 7.0
+                and math.hypot(army_tile[0] - sp["tile"][0], army_tile[1] - sp["tile"][1]) <= (HEAL_RADIUS + 1.5)
+                for sp in self.active_spells
+            )
+        )
         if (
             self.enable_warden_ability
             and hero_states[2] == 1
@@ -663,8 +677,22 @@ class PotentialFieldFSM:
                 ))
                 or ((warden_hp is not None) and (warden_hp <= 0.45 or warden_hp_drop >= 0.22))
             )
+            warden_critical = (warden_hp is not None) and (warden_hp <= 0.35)
+            smasher_imminent = (
+                guardian is not None
+                and guardian.name == "guardian_smasher"
+                and guardian_tile is not None
+                and math.hypot(army_tile[0] - guardian_tile[0], army_tile[1] - guardian_tile[1]) <= 5.5
+            )
             rc_freeze_active = now < self.rc_ability_end
-            if rc_freeze_active:
+            if in_active_heal:
+                # Army is ALREADY inside an active Healing Spell: do NOT overlap Eternal Tome on top of Heal
+                # unless Warden himself is critically low or Smasher is about to one-shot the pack!
+                if warden_critical or smasher_imminent:
+                    self.warden_tome_end = now + 7.5
+                    reason = "override_heal_smasher" if smasher_imminent else "override_heal_warden_low"
+                    return FactorizedAction(warden_slot, None, "hero_ability", reason, self.phase, slot_mask, None)
+            elif rc_freeze_active:
                 # Defenses are already frozen by RC: hold Eternal Tome UNLESS army/Warden is genuinely losing HP!
                 if real_hp_dropping:
                     self.warden_tome_end = now + 7.5
@@ -688,7 +716,40 @@ class PotentialFieldFSM:
                     reason = "core_timely_tome"
                 return FactorizedAction(warden_slot, None, "hero_ability", reason, self.phase, slot_mask, None)
 
-        # --- 3. Closed-loop Healing Spell (pure splash-lock + swarm-HP driven; zero artificial time/depth caps!) ---
+        # --- 3a. Closed-loop Freeze Spell BEFORE Healing Spell so freezing a key splash tower prevents wasting Heal! ---
+        freeze_slot = SLOTS["freeze_spell"]
+        if self.enable_freeze and slot_mask[freeze_slot] and army_tile is not None:
+            best_target = None
+            best_prio = 0.0
+            for b in state.get("alive_buildings", []):
+                prio = FREEZE_PRIORITY_DEFENSES.get(b.name, 0.0)
+                if prio <= 0 or float(getattr(b, "hp_frac", 1.0)) < 0.25:
+                    continue
+                dist = math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1])
+                eff_range = b.outer_range if b.outer_range > 0 else 8.0
+                max_r = eff_range if b.facing_rad is not None else min(eff_range, 9.5)
+                if not b.covers_tile(army_tile, max_range=max_r):
+                    continue
+                already_frozen = any(
+                    sp["slot"] == freeze_slot and math.hypot(b.tile[0] - sp["tile"][0], b.tile[1] - sp["tile"][1]) < 3.2
+                    for sp in self.active_spells
+                )
+                if already_frozen:
+                    continue
+                score = prio - 0.15 * dist
+                if score > best_prio:
+                    best_prio = score
+                    best_target = b
+            if best_target is not None:
+                gx = int(np.clip(round(best_target.tile[0]), 0, GRID_SIZE - 1))
+                gy = int(np.clip(round(best_target.tile[1]), 0, GRID_SIZE - 1))
+                _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], freeze_slot)
+                self.record_spell(now, freeze_slot, (gx, gy))
+                return FactorizedAction(
+                    freeze_slot, (gx, gy), "spell", f"freeze_{best_target.name}", self.phase, slot_mask, gmask
+                )
+
+        # --- 3b. Closed-loop Healing Spell (pure splash-lock + swarm-HP driven; zero artificial time/depth caps!) ---
         heal_slot = SLOTS["healing_spell"]
         heal_cd = now - self.last_heal_at
         if (
@@ -737,29 +798,29 @@ class PotentialFieldFSM:
                     if float(getattr(b, "hp_frac", 1.0)) >= 0.30
                     and math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1]) <= 6.0
                 ]
-                has_stay_pocket = len(stay_defs) >= 2 or splash_score >= 2.2
+                has_stay_pocket = len(stay_defs) >= 2 or splash_score >= 2.4
                 # Even if current target is dying (<30% HP), allow critical yellow-HP Heal if a healthy next target is nearby!
                 next_healthy_defs = [
                     b for b in alive
                     if float(getattr(b, "hp_frac", 1.0)) >= 0.35
                     and math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1]) <= 8.5
                 ]
-                # Pure splash-lock + swarm-HP decision (works identically on outer heavy bases AND deep core!):
-                # 1) Under real unfrozen splash (splash_score >= 2.0): trigger once swarm shows real sustained damage
-                #    (>=3 yellow/red bars >=40%, OR hurt_mass >= 220 & hurt_ratio >= 0.42) — ignores 1-2 scratched miners.
-                # 2) Without real splash (<2.0, e.g. Giant Bomb): only trigger on true swarm-wide burst
-                #    (>=5 yellow/red bars >=55%, OR hurt_mass >= 340 & hurt_ratio >= 0.52).
-                # 3) Lethal unfrozen multi-splash killzone (splash_score >= 3.4, >=4 active bars): proactive Heal!
+                # Pure splash-lock + swarm-HP decision (no premature triggers on 1 Spiky + 1 edge Super Wizard):
+                # 1) Under real unfrozen splash (splash_score >= 2.4): wait for real swarm damage
+                #    (>=4 yellow/red bars >=45%, OR hurt_mass >= 300 & hurt_ratio >= 0.48).
+                # 2) Without heavy splash (<2.4, e.g. Giant Bomb): trigger only on true swarm-wide burst
+                #    (>=5 yellow/red bars >=55%, OR hurt_mass >= 360 & hurt_ratio >= 0.52).
+                # 3) Lethal unfrozen multi-splash killzone (splash_score >= 3.6, >=4 active bars): proactive Heal!
                 splash_damaged = sustained_low_hp and (
-                    (yellow_cnt >= 3 and (yellow_cnt / max(1, len(bars))) >= 0.40)
-                    or (hurt_mass >= 220.0 and hurt_ratio >= 0.42)
+                    (yellow_cnt >= 4 and (yellow_cnt / max(1, len(bars))) >= 0.45)
+                    or (hurt_mass >= 300.0 and hurt_ratio >= 0.48)
                 )
                 burst_damaged = sustained_low_hp and (
                     (yellow_cnt >= 5 and (yellow_cnt / max(1, len(bars))) >= 0.55)
-                    or (hurt_mass >= 340.0 and hurt_ratio >= 0.52)
+                    or (hurt_mass >= 360.0 and hurt_ratio >= 0.52)
                 )
                 hp_trigger = (
-                    (has_stay_pocket and splash_score >= 2.0 and splash_damaged)
+                    (has_stay_pocket and splash_score >= 2.4 and splash_damaged)
                     or (burst_damaged and (has_stay_pocket or len(next_healthy_defs) >= 1))
                 )
 
@@ -808,17 +869,13 @@ class PotentialFieldFSM:
                     sp["slot"] == heal_slot and math.hypot(army_tile[0] - sp["tile"][0], army_tile[1] - sp["tile"][1]) < (HEAL_RADIUS + 1.5)
                     for sp in self.active_spells
                 )
-                # Never waste a preemptive Heal on 100% healthy full-green troops (especially during RC freeze!):
-                # require at least 1 damaged/yellow troop OR genuinely extreme unfrozen multi-splash deep in the core.
-                # Proactive Heal upon entering heavy unfrozen healthy multi-splash (splash_score >= 3.2):
-                # don't wait for green bars to turn yellow/red when entering a Scattershot + Inferno / Firespitter killzone!
                 rc_freeze_now = now < self.rc_ability_end
                 in_splash = (
                     not rc_freeze_now
                     and heal_cd >= 6.5
                     and len(bars) >= 4
                     and has_stay_pocket
-                    and splash_score >= 3.4
+                    and splash_score >= 3.6
                 )
                 if not already_healing and (hp_trigger or in_splash):
                     reason = "yellow_health" if hp_trigger else f"splash_score_{splash_score:.1f}"
@@ -827,46 +884,14 @@ class PotentialFieldFSM:
                     self.last_heal_at = now
                     return FactorizedAction(heal_slot, (gx, gy), "spell", reason, self.phase, slot_mask, gmask)
 
-        # --- 3. Closed-loop Freeze Spell on high-threat core defense targeting main army ---
-        freeze_slot = SLOTS["freeze_spell"]
-        if self.enable_freeze and slot_mask[freeze_slot] and army_tile is not None:
-            best_target = None
-            best_prio = 0.0
-            for b in state.get("alive_buildings", []):
-                prio = FREEZE_PRIORITY_DEFENSES.get(b.name, 0.0)
-                if prio <= 0 or float(getattr(b, "hp_frac", 1.0)) < 0.25:
-                    continue
-                dist = math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1])
-                eff_range = b.outer_range if b.outer_range > 0 else 8.0
-                max_r = eff_range if b.facing_rad is not None else min(eff_range, 9.5)
-                if not b.covers_tile(army_tile, max_range=max_r):
-                    continue
-                already_frozen = any(
-                    sp["slot"] == freeze_slot and math.hypot(b.tile[0] - sp["tile"][0], b.tile[1] - sp["tile"][1]) < 3.2
-                    for sp in self.active_spells
-                )
-                if already_frozen:
-                    continue
-                score = prio - 0.15 * dist
-                if score > best_prio:
-                    best_prio = score
-                    best_target = b
-            if best_target is not None:
-                gx = int(np.clip(round(best_target.tile[0]), 0, GRID_SIZE - 1))
-                gy = int(np.clip(round(best_target.tile[1]), 0, GRID_SIZE - 1))
-                _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], freeze_slot)
-                self.record_spell(now, freeze_slot, (gx, gy))
-                return FactorizedAction(
-                    freeze_slot, (gx, gy), "spell", f"freeze_{best_target.name}", self.phase, slot_mask, gmask
-                )
-
-        # --- 3c. Poison Spell on Guardian or defending enemy heroes engaging the army ---
+        # --- 3c. Poison Spell on Guardian (earlier for Smasher) or defending enemy heroes engaging the army ---
         poison_slot = SLOTS["poison_spell"]
         if slot_mask[poison_slot] and army_tile is not None and now >= 4.0:
             poison_target = None
             poison_reason = None
             if guardian is not None and guardian_tile is not None:
-                if math.hypot(army_tile[0] - guardian_tile[0], army_tile[1] - guardian_tile[1]) <= 9.5:
+                p_rng = 12.5 if (guardian.name == "guardian_smasher" and guardian_awake) else 9.5
+                if math.hypot(army_tile[0] - guardian_tile[0], army_tile[1] - guardian_tile[1]) <= p_rng:
                     poison_target = guardian_tile
                     poison_reason = f"poison_{guardian.name}"
             elif enemy_hero_tiles:
