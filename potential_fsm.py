@@ -521,23 +521,29 @@ class PotentialFieldFSM:
         bar_low_hp = (
             primary is not None
             and primary.get("source") == "health_bars"
-            and len(bars) >= 3
-            and yellow_cnt >= 2
-            and (yellow_cnt / len(bars)) >= 0.35
+            and len(bars) >= 4
+            and yellow_cnt >= 3
+            and (yellow_cnt / len(bars)) >= 0.40
         )
         mass_low_hp = (
             primary is not None
             and primary.get("source") in ("health_bars", "single_bar", "warden_anchor")
-            and hurt_mass >= 160.0
-            and hurt_ratio >= 0.38
+            and yellow_cnt >= 3
+            and hurt_mass >= 320.0
+            and hurt_ratio >= 0.50
         )
         low_hp_now = bar_low_hp or mass_low_hp
+        if low_hp_now:
+            if self.yellow_seen_at is None:
+                self.yellow_seen_at = now
+        else:
+            self.yellow_seen_at = None
+        # Require true sustained multi-bar damage (>= 0.35s continuous) so 1-frame explosion sparks never trigger Heal!
         sustained_low_hp = (
             low_hp_now
             and (self.yellow_seen_at is not None)
-            and ((now - self.yellow_seen_at) <= 0.8)
+            and ((now - self.yellow_seen_at) >= 0.35)
         )
-        self.yellow_seen_at = now if low_hp_now else None
         warden_hp, warden_hp_drop = self._update_hero_hp_drop(
             now, SLOTS["grand_warden"], (hero_hps or {}).get(SLOTS["grand_warden"])
         )
@@ -824,19 +830,19 @@ class PotentialFieldFSM:
                     if float(getattr(b, "hp_frac", 1.0)) >= 0.35
                     and math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1]) <= 8.5
                 ]
-                # Pure splash-lock + swarm-HP decision (no premature triggers on 1 Spiky + 1 edge Super Wizard):
-                # 1) Under real unfrozen splash (splash_score >= 2.4): wait for real swarm damage
-                #    (>=4 yellow/red bars >=45%, OR hurt_mass >= 300 & hurt_ratio >= 0.48).
-                # 2) Without heavy splash (<2.4, e.g. Giant Bomb): trigger only on true swarm-wide burst
-                #    (>=5 yellow/red bars >=55%, OR hurt_mass >= 360 & hurt_ratio >= 0.52).
+                # Pure splash-lock + substantial swarm yellow-HP decision (NEVER waste Heal on only 1-2 yellow bars!):
+                # 1) Under real unfrozen splash (splash_score >= 2.4): require >=4 yellow/red bars >=48%
+                #    (or stacked >=3 yellow/red bars + hurt_mass >= 360 & hurt_ratio >= 0.55) sustained >=0.35s.
+                # 2) Without heavy splash (<2.4, e.g. Giant Bomb): require >=6 yellow/red bars >=55%
+                #    (or stacked >=4 yellow/red bars + hurt_mass >= 450 & hurt_ratio >= 0.60) sustained >=0.35s.
                 # 3) Lethal unfrozen multi-splash killzone (splash_score >= 3.6, >=4 active bars): proactive Heal!
                 splash_damaged = sustained_low_hp and (
-                    (yellow_cnt >= 4 and (yellow_cnt / max(1, len(bars))) >= 0.45)
-                    or (hurt_mass >= 300.0 and hurt_ratio >= 0.48)
+                    (yellow_cnt >= 4 and (yellow_cnt / max(1, len(bars))) >= 0.48)
+                    or (yellow_cnt >= 3 and hurt_mass >= 360.0 and hurt_ratio >= 0.55)
                 )
                 burst_damaged = sustained_low_hp and (
-                    (yellow_cnt >= 5 and (yellow_cnt / max(1, len(bars))) >= 0.55)
-                    or (hurt_mass >= 360.0 and hurt_ratio >= 0.52)
+                    (yellow_cnt >= 6 and (yellow_cnt / max(1, len(bars))) >= 0.55)
+                    or (yellow_cnt >= 4 and hurt_mass >= 450.0 and hurt_ratio >= 0.60)
                 )
                 hp_trigger = (
                     (has_stay_pocket and splash_score >= 2.4 and splash_damaged)
