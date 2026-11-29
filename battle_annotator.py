@@ -8,7 +8,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from battle_grid_state import CORE_DEFENSE_CLASSES, GUARDIAN_CLASSES
+from battle_grid_state import CORE_DEFENSE_CLASSES, GUARDIAN_CLASSES, NON_DEFENSE_CLASSES
 from dragon_ice_block import VIEWPORT
 
 SLOT_LABELS = {
@@ -68,10 +68,11 @@ def draw_opening_yolo(pre_bgr: np.ndarray, layout: dict, plan: dict, encoder, gu
     if has_cones:
         vis = cv2.addWeighted(cone_overlay, 0.22, vis, 0.78, 0.0)
 
-    # Draw zero-label detected non-defense buildings (Ch 3) as subtle green-cyan markers
+    # Draw zero-label fallback non-defense markers ONLY if YOLO didn't classify them directly
     for nb in getattr(encoder, "non_defense_buildings", []):
-        npt = tuple(np.rint(encoder.tile_to_viewport(nb.tile)).astype(int))
-        cv2.circle(vis, npt, 7, (180, 255, 160), 1, cv2.LINE_AA)
+        if nb.name == "non_defense":
+            npt = tuple(np.rint(encoder.tile_to_viewport(nb.tile)).astype(int))
+            cv2.circle(vis, npt, 7, (180, 255, 160), 1, cv2.LINE_AA)
 
     for d in layout.get("detections", []):
         cls = d["class"]
@@ -86,6 +87,8 @@ def draw_opening_yolo(pre_bgr: np.ndarray, layout: dict, plan: dict, encoder, gu
             col, thick = (255, 40, 220), 3
         elif cls in CORE_DEFENSE_CLASSES:
             col, thick = (40, 140, 255), 2
+        elif cls in NON_DEFENSE_CLASSES:
+            col, thick = (120, 225, 130), 1
         else:
             col, thick = (200, 200, 90), 1
         cv2.rectangle(vis, p1, p2, col, thick)
@@ -100,6 +103,15 @@ def draw_opening_yolo(pre_bgr: np.ndarray, layout: dict, plan: dict, encoder, gu
                 tag = f"{cls} {conf:.2f}"
             cv2.putText(vis, tag, (p1[0], max(18, p1[1] - 4)), font, 0.44, (15, 15, 15), 3, cv2.LINE_AA)
             cv2.putText(vis, tag, (p1[0], max(18, p1[1] - 4)), font, 0.44, col, 1, cv2.LINE_AA)
+
+    # Draw pre-battle defending heroes detected by hero-guardian9 model (if present)
+    for hd in layout.get("defending_heroes", []):
+        hx1, hy1, hx2, hy2 = hd["bbox_xyxy"]
+        hp1, hp2 = (round(hx1 * sx), round(hy1 * sy)), (round(hx2 * sx), round(hy2 * sy))
+        cv2.rectangle(vis, hp1, hp2, (255, 200, 50), 2)
+        htag = f"{hd['class'].replace('hero_', '').upper()} {hd.get('confidence', 0.0):.2f}"
+        cv2.putText(vis, htag, (hp1[0], max(18, hp1[1] - 4)), font, 0.46, (15, 15, 15), 3, cv2.LINE_AA)
+        cv2.putText(vis, htag, (hp1[0], max(18, hp1[1] - 4)), font, 0.46, (255, 220, 80), 1, cv2.LINE_AA)
 
     # Draw entry plan markers
     for label, key, col in (
@@ -118,7 +130,10 @@ def draw_opening_yolo(pre_bgr: np.ndarray, layout: dict, plan: dict, encoder, gu
     cv2.rectangle(vis, (12, 38), (980, 108), (20, 20, 20), -1)
     g_txt = f"{guardian.name} @ [{guardian.tile[0]:.1f},{guardian.tile[1]:.1f}]" if guardian is not None else "None"
     fs_txt = f"  |  Firespitter cones: {', '.join(fs_summary)}" if fs_summary else ""
-    line1 = f"OPENING YOLO & 44x44 PLAN  |  Side: {plan['side']} (score={plan['score']})  |  Buildings: {len(encoder.buildings)}"
+    line1 = (
+        f"OPENING YOLO & 44x44 PLAN  |  Side: {plan['side']} (score={plan['score']})"
+        f"  |  Def: {len(encoder.buildings)} NonDef: {len(getattr(encoder, 'non_defense_buildings', []))}"
+    )
     line2 = f"Guardian: {g_txt}{fs_txt}"
     cv2.putText(vis, line1, (22, 66), font, 0.62, (245, 245, 245), 2, cv2.LINE_AA)
     cv2.putText(vis, line2, (22, 96), font, 0.58, (255, 110, 240) if guardian else (190, 190, 190), 2, cv2.LINE_AA)

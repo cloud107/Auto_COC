@@ -210,6 +210,118 @@ def score_entry_sides(spatial: np.ndarray, buildings: list | None = None) -> dic
     return min(candidates, key=lambda item: item["score"])
 
 
+def retarget_main_line_to_outer_buildings(
+    plan: dict,
+    deployable_mask: np.ndarray,
+    buildings: list | None = None,
+    non_defense_buildings: list | None = None,
+) -> dict:
+    """Dynamically align main-wave deployment onto remaining alive outer buildings along the entry side.
+
+    After the Dragon Duke + Queen/Siege funnel runs, any still-alive outer perimeter buildings along the
+    entry flank cause Miners to peel sideways while Hogs jump straight into core defenses. Aligning the
+    4 Miner squads directly onto those remaining outer buildings (within Grand Warden's ~9-tile aura) lets
+    Miners clear the remaining outer rim in ~1s so Miners, Hogs, and Heroes enter the core together as one pack.
+    """
+    side = plan["side"]
+    deploy_rows, deploy_cols = np.where(deployable_mask >= 0.5)
+    if len(deploy_rows) == 0:
+        return {"main_line": list(plan["main_line"]), "center": tuple(plan["center"]), "retargeted": False, "outer_targets": []}
+
+    min_c, max_c = int(deploy_cols.min()), int(deploy_cols.max())
+    min_r, max_r = int(deploy_rows.min()), int(deploy_rows.max())
+    if side == "north":
+        side_cells = sorted([(int(c), int(r)) for r, c in zip(deploy_rows, deploy_cols) if r <= min_r + 2], key=lambda x: x[0])
+        axis, edge_coord, inward_sign = 0, float(min_r), 1.0
+    elif side == "south":
+        side_cells = sorted([(int(c), int(r)) for r, c in zip(deploy_rows, deploy_cols) if r >= max_r - 2], key=lambda x: x[0])
+        axis, edge_coord, inward_sign = 0, float(max_r), -1.0
+    elif side == "west":
+        side_cells = sorted([(int(c), int(r)) for r, c in zip(deploy_rows, deploy_cols) if c <= min_c + 2], key=lambda x: x[1])
+        axis, edge_coord, inward_sign = 1, float(min_c), 1.0
+    else:  # east
+        side_cells = sorted([(int(c), int(r)) for r, c in zip(deploy_rows, deploy_cols) if c >= max_c - 2], key=lambda x: x[1])
+        axis, edge_coord, inward_sign = 1, float(max_c), -1.0
+
+    if len(side_cells) < 4:
+        return {"main_line": list(plan["main_line"]), "center": tuple(plan["center"]), "retargeted": False, "outer_targets": []}
+
+    center_ax = float(plan["center"][axis])
+    lo_ax = max(float(side_cells[0][axis]) + 3.0, center_ax - 9.5)
+    hi_ax = min(float(side_cells[-1][axis]) - 3.0, center_ax + 9.5)
+
+    # Stay clear of funnel corners that lie on this same edge so main wave never walks into already-cleared corners
+    for fk in ("dragon_flank", "queen_flank"):
+        fcell = plan.get(fk)
+        if fcell is None:
+            continue
+        if abs(float(fcell[1 - axis]) - edge_coord) <= 3.0:
+            fax = float(fcell[axis])
+            if fax > center_ax:
+                hi_ax = min(hi_ax, fax - 4.0)
+            elif fax < center_ax:
+                lo_ax = max(lo_ax, fax + 4.0)
+
+    if hi_ax <= lo_ax + 1.0:
+        lo_ax, hi_ax = center_ax - 5.0, center_ax + 5.0
+
+    # Gather all still-alive outer-rim buildings (prioritizing outer non-defense trash + outer defenses)
+    candidates = []
+    for b in (*(non_defense_buildings or ()), *(buildings or ())):
+        if not getattr(b, "alive", True):
+            continue
+        bname = getattr(b, "name", "")
+        if bname == "hidden_tesla" or bname.startswith("guardian_"):
+            continue
+        pos_ax = float(b.tile[axis])
+        depth = (float(b.tile[1 - axis]) - edge_coord) * inward_sign
+        if lo_ax <= pos_ax <= hi_ax and 1.0 <= depth <= 11.0:
+            candidates.append((depth, pos_ax, b))
+
+    if not candidates:
+        return {"main_line": list(plan["main_line"]), "center": tuple(plan["center"]), "retargeted": False, "outer_targets": []}
+
+    min_depth = min(item[0] for item in candidates)
+    # Focus strictly on the outermost surviving layer (min_depth .. min_depth + 4.2 tiles) that would pull Miners sideways
+    rim = [item for item in candidates if item[0] <= min(min_depth + 4.2, 9.5)]
+    rim.sort(key=lambda item: item[1])  # sort along entry edge axis
+
+    # Prefer outer non-defense buildings when choosing the centroid if both exist on the rim
+    non_def_rim = [item for item in rim if getattr(item[2], "is_non_defense", False)]
+    anchor_rim = non_def_rim if non_def_rim else rim
+    ax_vals = [item[1] for item in anchor_rim]
+    med_ax = float(np.median(ax_vals))
+
+    # Clamp total Miner spread to <= 8.5 tiles around med_ax so every Miner & Hog stays inside Warden's 9.5-tile aura!
+    t_lo = max(lo_ax, min(ax_vals), med_ax - 4.25)
+    t_hi = min(hi_ax, max(ax_vals), med_ax + 4.25)
+    if t_hi - t_lo < 3.0:
+        target_axes = [med_ax - 1.5, med_ax - 0.5, med_ax + 0.5, med_ax + 1.5]
+    else:
+        target_axes = [float(v) for v in np.linspace(t_lo, t_hi, 4)]
+
+    new_main_line = [
+        min(side_cells, key=lambda cell: abs(cell[axis] - tax))
+        for tax in target_axes
+    ]
+    new_center = min(side_cells, key=lambda cell: abs(cell[axis] - med_ax))
+
+    return {
+        "main_line": new_main_line,
+        "center": new_center,
+        "retargeted": True,
+        "outer_targets": [
+            {
+                "name": item[2].name,
+                "tile": [round(float(item[2].tile[0]), 1), round(float(item[2].tile[1]), 1)],
+                "depth": round(float(item[0]), 1),
+                "non_defense": bool(getattr(item[2], "is_non_defense", False)),
+            }
+            for item in anchor_rim[:8]
+        ],
+    }
+
+
 FREEZE_PRIORITY_DEFENSES = {
     "monolith": 4.0,
     "scattershot": 3.5,
@@ -277,14 +389,16 @@ class PotentialFieldFSM:
         assert self.plan is not None
         line = self.plan["main_line"]
         center = self.plan["center"]
+        # Drop Miners first onto outer buildings, then Warden + Druids, then Hogs + RC so Miners clear outer rim
+        # and enter the core synchronized with Hogs under Grand Warden's aura!
         self.pending_queue = [
             *((SLOTS["miner_squad"], cell, "main_miner") for cell in line),
-            (SLOTS["hog_squad"], line[1], "main_hog"),
-            (SLOTS["hog_squad"], line[2], "main_hog"),
             (SLOTS["grand_warden"], center, "main_warden"),
-            (SLOTS["royal_champion"], center, "main_rc"),
             (SLOTS["druid"], line[1], "main_druid"),
             (SLOTS["druid"], line[2], "main_druid"),
+            (SLOTS["hog_squad"], line[1], "main_hog"),
+            (SLOTS["hog_squad"], line[2], "main_hog"),
+            (SLOTS["royal_champion"], center, "main_rc"),
         ]
         self.main_pushed_at = now
 

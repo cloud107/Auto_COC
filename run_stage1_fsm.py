@@ -37,7 +37,7 @@ from miner_hog_opening import (
     read_battle_frame,
     stage_card_changes,
 )
-from potential_fsm import PotentialFieldFSM, SLOTS, score_entry_sides
+from potential_fsm import PotentialFieldFSM, SLOTS, retarget_main_line_to_outer_buildings, score_entry_sides
 from read_destruction import read_result, read_stars
 from recognize_hud import (
     BATTLE_REFERENCE,
@@ -107,6 +107,24 @@ def run_stage1(adb, args):
     layout = predict_layout(
         model, args.output / "pre.png", args.weights, 0.22, args.device, [960, 1280], viewport_width=1000
     )
+    # Optional 9-class Hero + Guardian pre-battle pass (~12ms on GPU): records defending hero locations
+    # and recovers any walking Guardian missed by the building model.
+    if args.hero_weights is not None and Path(args.hero_weights).exists():
+        try:
+            hero_model = YOLO(str(args.hero_weights), task="detect")
+            hero_layout = predict_layout(
+                hero_model, args.output / "pre.png", args.hero_weights, 0.35, args.device, [960], viewport_width=1000
+            )
+            def_heroes = [d for d in hero_layout.get("detections", []) if d["class"].startswith("hero_")]
+            layout["defending_heroes"] = def_heroes
+            has_guardian = any(d["class"].startswith("guardian_") for d in layout.get("detections", []))
+            if not has_guardian:
+                g_recover = [d for d in hero_layout.get("detections", []) if d["class"].startswith("guardian_")]
+                if g_recover:
+                    layout["detections"].append(max(g_recover, key=lambda d: d["confidence"]))
+            print(f"[PRE] Hero+Guardian pass: {len(def_heroes)} defending heroes", flush=True)
+        except Exception as exc:
+            print(f"[PRE] Hero+Guardian pass skipped: {exc}", flush=True)
     (args.output / "layout.json").write_text(json.dumps(layout, indent=2) + "\n")
 
     with Image.open(args.output / "pre.png") as source:
@@ -253,10 +271,10 @@ def run_stage1(adb, args):
     ])
     main_stage = make_stage("main_wave", [
         ("miner_squad", plan["main_line"]),
-        ("hog_squad", plan["main_line"][1:3]),
         ("grand_warden", [plan["center"]]),
-        ("royal_champion", [plan["center"]]),
         ("druid", plan["main_line"][1:3]),
+        ("hog_squad", plan["main_line"][1:3]),
+        ("royal_champion", [plan["center"]]),
     ])
     report["stages"] = [dragon_stage, queen_stage, main_stage]
     persist()
@@ -476,7 +494,43 @@ def run_stage1(adb, args):
                     seconds=0.1,
                 )
 
-    # --- PHASE 2 & 3: MAIN_PUSH (@ t=34s) + SIEGE BARRACKS (@ +6s) + 10Hz CLOSED_LOOP_MICRO + CLEANUP ---
+    # --- PHASE 2 & 3: MAIN_PUSH (@ t=34s) + DYNAMIC OUTER-BUILDING ALIGNMENT + 10Hz CLOSED_LOOP_MICRO ---
+    # Re-aim main_wave directly at the remaining alive outer buildings on the entry rim (using live 44-class
+    # alive tracking from the funnel phase) so Miners clear remaining outer trash in ~1s and push into the core
+    # synchronized with Hogs under Grand Warden's aura instead of splitting sideways!
+    retarget = retarget_main_line_to_outer_buildings(
+        plan, encoder.deployable_mask, encoder.buildings, encoder.non_defense_buildings
+    )
+    report["main_wave_retarget"] = {
+        "retargeted": retarget["retargeted"],
+        "orig_main_line": [list(c) for c in plan["main_line"]],
+        "new_main_line": [list(c) for c in retarget["main_line"]],
+        "orig_center": list(plan["center"]),
+        "new_center": list(retarget["center"]),
+        "outer_targets": retarget["outer_targets"],
+    }
+    if retarget["retargeted"]:
+        main_line_now = retarget["main_line"]
+        center_now = retarget["center"]
+        main_stage["commands"] = [
+            {"unit": u, "slot": CARDS[u], "points": [tile_to_screen(c) for c in cells]}
+            for u, cells in (
+                ("miner_squad", main_line_now),
+                ("grand_warden", [center_now]),
+                ("druid", main_line_now[1:3]),
+                ("hog_squad", main_line_now[1:3]),
+                ("royal_champion", [center_now]),
+            )
+        ]
+        print(
+            f"[MAIN] Retargeted main_wave onto {len(retarget['outer_targets'])} surviving outer buildings: "
+            f"line={main_line_now} center={center_now}",
+            flush=True,
+        )
+    else:
+        center_now = plan["center"]
+    persist()
+
     fsm = PotentialFieldFSM(
         funnel_wait_s=args.funnel_wait,
         warden_min_delay_s=args.warden_min_delay,
@@ -488,7 +542,7 @@ def run_stage1(adb, args):
         enable_revive=args.enable_revive,
     )
     fsm.phase = "CLOSED_LOOP_MICRO"
-    fsm.entry_center = tuple(plan["center"])
+    fsm.entry_center = tuple(center_now)
     recorder = TrajectoryRecorder() if args.record_bc else None
     stream_report = {"samples": [], "casts": []}
     main_stage["fsm_micro"] = stream_report
@@ -830,7 +884,11 @@ def main():
     cfg = _load_user_config(pre_args.config)
 
     default_ref = Path(cfg["reference"]) if "reference" in cfg else (ROOT / "captures" / "yolo26s-self-loop")
-    default_weights = Path(cfg["weights"]) if "weights" in cfg else (ROOT / "models" / "realistic-defense24-yolo26m-self-20261125.pt")
+    _full44_pt = ROOT / "models" / "prebattle-full44-yolo26m-20261129.pt"
+    _legacy24_pt = ROOT / "models" / "realistic-defense24-yolo26m-self-20261125.pt"
+    default_weights = Path(cfg["weights"]) if "weights" in cfg else (_full44_pt if _full44_pt.exists() else _legacy24_pt)
+    _hero9_pt = ROOT / "models" / "hero-guardian9-yolo26s-20261129.pt"
+    default_hero_weights = Path(cfg["hero_weights"]) if "hero_weights" in cfg else (_hero9_pt if _hero9_pt.exists() else None)
     default_adb = cfg.get("adb", "D:/MuMuPlayer/nx_main/adb.exe")
     default_serial = cfg.get("serial", "127.0.0.1:16384")
     default_device = cfg.get("device", "auto")
@@ -845,6 +903,7 @@ def main():
     parser.add_argument("--ice-block-cooldown", type=float, default=7.5)
     parser.add_argument("--warden-min-delay", type=float, default=10.0, help="Minimum seconds after main_wave before Warden Tome can trigger")
     parser.add_argument("--weights", type=Path, default=default_weights)
+    parser.add_argument("--hero-weights", type=Path, default=default_hero_weights, help="Optional 9-class Hero+Guardian YOLO weights")
     parser.add_argument("--device", default=default_device, help="Inference device: auto, 0, cpu (default: auto)")
     parser.add_argument("--ready", action="store_true", help="Already in pre-deployment screen (skip auto-entering battle)")
     parser.add_argument("--commands-open", action="store_true")

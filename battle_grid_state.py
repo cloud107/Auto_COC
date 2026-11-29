@@ -50,7 +50,29 @@ SPLASH_DEFENSE_CLASSES = {
     "spiky_tower",
     "firecracker_tower",
     "super_wizard_tower",
+    "wizard_tower",
     "inferno_tower",
+}
+
+NON_DEFENSE_CLASSES = {
+    "gold_storage",
+    "elixir_storage",
+    "dark_elixir_storage",
+    "hero_hall",
+    "blacksmith",
+    "gold_mine",
+    "elixir_collector",
+    "dark_elixir_drill",
+    "army_camp",
+    "barracks",
+    "dark_barracks",
+    "laboratory",
+    "spell_factory",
+    "dark_spell_factory",
+    "workshop",
+    "pet_house",
+    "helper_hut",
+    "squad_barracks",
 }
 
 NUM_SLOTS = 16
@@ -315,6 +337,7 @@ class BattlefieldGridEncoder:
     def __init__(self, layout, profiles, grid, pre_image, reference_gray):
         self.grid = grid
         self.buildings: list[GridBuilding] = []
+        self.non_defense_buildings: list[GridBuilding] = []
         self.guardian: GridBuilding | None = None
         pre_rgb_full = np.asarray(pre_image.convert("RGB"), dtype=np.uint8)
         self.pre_bgr = cv2.resize(
@@ -333,9 +356,9 @@ class BattlefieldGridEncoder:
             r = max(0, min(GRID_SIZE - 1, int(row)))
             self.deployable_mask[r, c] = 1.0
 
-        # Zero-label non-defense building detection (Ch 3) via grass subtraction + 2x2 wall-erasing open
-        self.non_defense_buildings: list[GridBuilding] = []
-        self._init_non_defense_buildings(norm_pre, reference_gray)
+        # Fallback zero-label non-defense heuristic ONLY when using an older 24-class defense-only YOLO
+        if len(self.non_defense_buildings) < 10:
+            self._init_non_defense_buildings(norm_pre, reference_gray)
 
         # Precompute 44x44 tile center coordinates for fast vectorized splatting
         yy, xx = np.mgrid[:GRID_SIZE, :GRID_SIZE]
@@ -466,21 +489,23 @@ class BattlefieldGridEncoder:
             cone_deg = profile.get("cone_angle_deg")
             cone_half = math.radians(float(cone_deg) * 0.5) if cone_deg is not None else None
             facing_rad = float(d["facing_rad"]) if d.get("facing_rad") is not None else None
+            is_non_def = name in NON_DEFENSE_CLASSES
             b = GridBuilding(
                 id=idx,
                 name=name,
                 tile=tile,
                 is_town_hall=(name == "town_hall"),
-                is_core=(name in CORE_DEFENSE_CLASSES),
-                is_splash=(name in SPLASH_DEFENSE_CLASSES),
-                outer_range=outer_r,
-                min_range=min_r,
+                is_core=(not is_non_def and name in CORE_DEFENSE_CLASSES),
+                is_splash=(not is_non_def and name in SPLASH_DEFENSE_CLASSES),
+                outer_range=0.0 if is_non_def else outer_r,
+                min_range=0.0 if is_non_def else min_r,
                 patches=patches,
                 alive=True,
                 last_seen=0.0,
-                facing_rad=facing_rad,
-                cone_half_angle_rad=cone_half,
-                mode=det_mode,
+                facing_rad=None if is_non_def else facing_rad,
+                cone_half_angle_rad=None if is_non_def else cone_half,
+                mode=None if is_non_def else det_mode,
+                is_non_defense=is_non_def,
                 bbox_vp=(
                     float(x1 * VIEWPORT[0] / width),
                     float(y1 * VIEWPORT[1] / height),
@@ -488,9 +513,12 @@ class BattlefieldGridEncoder:
                     float(y2 * VIEWPORT[1] / height),
                 ),
             )
-            self.buildings.append(b)
-            if name in GUARDIAN_CLASSES:
-                self.guardian = b
+            if is_non_def:
+                self.non_defense_buildings.append(b)
+            else:
+                self.buildings.append(b)
+                if name in GUARDIAN_CLASSES:
+                    self.guardian = b
 
     def viewport_to_tile(self, point) -> np.ndarray:
         """Convert 1200x960 viewport pixel (x, y) to 44x44 tile coordinates (gx, gy)."""
@@ -740,8 +768,10 @@ class BattlefieldGridEncoder:
 
         # S_global: [t/180, destruction_est, 16x card_counts, 4x hero_states] -> 22 floats
         if destruction_pct is None:
-            total_b = max(1, len(self.buildings))
-            destruction_est = 1.0 - (alive_count / total_b)
+            tracked_all = [b for b in self.buildings if b.name != "hidden_tesla"] + list(self.non_defense_buildings)
+            total_b = max(1, len(tracked_all))
+            alive_all = sum(1 for b in tracked_all if b.alive)
+            destruction_est = 1.0 - (alive_all / total_b)
         else:
             destruction_est = float(destruction_pct) / 100.0
         counts_vec = [float((card_counts or {}).get(slot, 0)) / 5.0 for slot in range(1, NUM_SLOTS + 1)]

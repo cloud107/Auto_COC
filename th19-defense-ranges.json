@@ -47,6 +47,7 @@
     "clan_castle": {"kind": "spawns_defenders", "trigger_range": 13},
     "builder_hut": {"kind": "direct", "range": 7, "min_armed_level": 2, "targets": ["ground", "air"]},
     "super_wizard_tower": {"kind": "direct", "range": 8, "targets": ["ground", "air"]},
+    "wizard_tower": {"kind": "direct", "range": 7, "targets": ["ground", "air"]},
     "hidden_tesla": {"kind": "direct", "range": 7, "requires_revealed": true, "targets": ["ground", "air"]},
     "guardian_shrine": {"kind": "spawns_guardian"},
     "guardian_longshot": {"kind": "mobile", "range": 11, "targets": ["ground", "air"]},
