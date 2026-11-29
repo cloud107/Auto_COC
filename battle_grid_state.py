@@ -47,7 +47,6 @@ CORE_DEFENSE_CLASSES = {
 
 SPLASH_DEFENSE_CLASSES = {
     "firespitter",
-    "spiky_tower",
     "firecracker_tower",
     "super_wizard_tower",
     "wizard_tower",

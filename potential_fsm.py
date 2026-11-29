@@ -358,7 +358,7 @@ FREEZE_PRIORITY_DEFENSES = {
 }
 
 # Additive splash-threat weights for Healing Spell placement (summed over alive unfrozen defenses actively covering army_tile).
-# True AOE swarm-melters carry high weight; non-AOE or weak perimeter towers (Mortar 0.4, Spiky 0.8) never waste Heals alone.
+# True AOE swarm-melters carry high weight; Spiky Tower deals %-HP damage (low threat to low-HP Miner/Hog) so excluded.
 HEAL_SPLASH_WEIGHTS = {
     "firespitter": 2.2,         # uses real 150° directional cone when detected
     "scattershot": 2.2,
@@ -367,7 +367,6 @@ HEAL_SPLASH_WEIGHTS = {
     "inferno_tower": 1.6,
     "bomb_tower": 1.4,
     "wizard_tower": 1.0,
-    "spiky_tower": 0.8,
     "mortar": 0.4,
 }
 
@@ -678,20 +677,30 @@ class PotentialFieldFSM:
                 or ((warden_hp is not None) and (warden_hp <= 0.45 or warden_hp_drop >= 0.22))
             )
             warden_critical = (warden_hp is not None) and (warden_hp <= 0.35)
-            smasher_imminent = (
-                guardian is not None
-                and guardian.name == "guardian_smasher"
-                and guardian_tile is not None
-                and math.hypot(army_tile[0] - guardian_tile[0], army_tile[1] - guardian_tile[1]) <= 5.5
+            warden_dying = (warden_hp is not None) and (warden_hp <= 0.30)
+            hold_tome_for_smasher = (guardian is not None and guardian.name == "guardian_smasher")
+            smasher_dist = (
+                math.hypot(army_tile[0] - guardian_tile[0], army_tile[1] - guardian_tile[1])
+                if (hold_tome_for_smasher and guardian_tile is not None)
+                else 99.0
             )
+            smasher_imminent = hold_tome_for_smasher and smasher_dist <= 7.0
             rc_freeze_active = now < self.rc_ability_end
-            if in_active_heal:
-                # Army is ALREADY inside an active Healing Spell: do NOT overlap Eternal Tome on top of Heal
-                # unless Warden himself is critically low or Smasher is about to one-shot the pack!
-                if warden_critical or smasher_imminent:
+            if hold_tome_for_smasher:
+                # On Smasher bases, strictly SAVE Grand Warden Eternal Tome for Smasher while he is alive!
+                # Pop immediately when Smasher engages (<=7.0t, even through Heal/RC freeze) or if Warden is dying.
+                if smasher_imminent or warden_dying:
                     self.warden_tome_end = now + 7.5
-                    reason = "override_heal_smasher" if smasher_imminent else "override_heal_warden_low"
+                    reason = "guardian_smasher_save_tome" if smasher_imminent else "warden_dying_emergency"
                     return FactorizedAction(warden_slot, None, "hero_ability", reason, self.phase, slot_mask, None)
+            elif in_active_heal:
+                # Army is ALREADY inside an active Healing Spell: do NOT overlap Eternal Tome on top of Heal
+                # unless Warden himself is critically low!
+                if warden_critical:
+                    self.warden_tome_end = now + 7.5
+                    return FactorizedAction(
+                        warden_slot, None, "hero_ability", "override_heal_warden_low", self.phase, slot_mask, None
+                    )
             elif rc_freeze_active:
                 # Defenses are already frozen by RC: hold Eternal Tome UNLESS army/Warden is genuinely losing HP!
                 if real_hp_dropping:
@@ -776,13 +785,7 @@ class PotentialFieldFSM:
                     w = HEAL_SPLASH_WEIGHTS.get(b.name, 0.0)
                     if w <= 0.0:
                         continue
-                    # Cap effective lock range (e.g. Spiky Tower <= 7.5t; non-directional towers <= 10.0t)
-                    if b.name == "spiky_tower":
-                        max_r = 7.5
-                    elif b.facing_rad is not None:
-                        max_r = b.outer_range - 0.3
-                    else:
-                        max_r = min(b.outer_range - 0.3, 10.0)
+                    max_r = b.outer_range - 0.3 if b.facing_rad is not None else min(b.outer_range - 0.3, 10.0)
                     if b.covers_tile(army_tile, max_range=max_r, margin=0.3):
                         dist_b = math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1])
                         # Discount defenses barely grazing the outer 15% edge of their range (often locked elsewhere)
