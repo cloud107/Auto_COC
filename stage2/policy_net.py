@@ -144,7 +144,7 @@ class FactorizedBattlePolicy(nn.Module):
         f_map, joint_z, g_emb = self.encode(s_map, s_vec)
         slot_logits = self.slot_head(joint_z)
         if slot_mask is not None:
-            slot_logits = slot_logits.masked_fill(~slot_mask, -1e9)
+            slot_logits = slot_logits.masked_fill(~slot_mask, -1e4)
 
         if cond_slot is None:
             cond_slot = slot_logits.argmax(dim=-1)
@@ -152,7 +152,7 @@ class FactorizedBattlePolicy(nn.Module):
         g_feat = self.grid_cond(f_map, slot_ctx)
         grid_logits = self.grid_head(g_feat).flatten(1)  # (B, 44*44)
         if grid_mask is not None:
-            grid_logits = grid_logits.masked_fill(~grid_mask.flatten(1), -1e9)
+            grid_logits = grid_logits.masked_fill(~grid_mask.flatten(1), -1e4)
 
         value = self.value_head(joint_z).squeeze(-1)
         return slot_logits, grid_logits, value
@@ -171,7 +171,7 @@ class FactorizedBattlePolicy(nn.Module):
         """Single-tick inference returning (slot, (col, row)|None, chosen_slot_prob, value_est)."""
         self.eval()
         f_map, joint_z, g_emb = self.encode(s_map, s_vec)
-        slot_logits = self.slot_head(joint_z).masked_fill(~slot_mask, -1e9)
+        slot_logits = self.slot_head(joint_z).masked_fill(~slot_mask, -1e4)
         value = float(self.value_head(joint_z).item())
 
         probs = F.softmax(slot_logits / max(temperature, 1e-4), dim=-1) if temperature > 1e-4 else F.softmax(slot_logits, dim=-1)
@@ -191,7 +191,7 @@ class FactorizedBattlePolicy(nn.Module):
         gmask = grid_mask_fn(slot)  # (1, 44, 44) bool tensor on same device
         slot_t = torch.tensor([slot], dtype=torch.long, device=s_map.device)
         g_feat = self.grid_cond(f_map, g_emb + self.slot_embed(slot_t))
-        grid_logits = self.grid_head(g_feat).flatten(1).masked_fill(~gmask.flatten(1), -1e9)
+        grid_logits = self.grid_head(g_feat).flatten(1).masked_fill(~gmask.flatten(1), -1e4)
         if temperature > 1e-4:
             g_probs = F.softmax(grid_logits / temperature, dim=-1)
             g_idx = int(torch.multinomial(g_probs[0], num_samples=1).item())

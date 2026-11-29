@@ -115,8 +115,8 @@ class BattleTrajectoryDataset(Dataset):
                 grid_mask = data["grid_mask"].astype(bool)
                 a_slot = data["a_slot"].astype(np.int64)
                 a_grid = data["a_grid"].astype(np.int64)
-                dest = int(data["final_destruction"][0]) if "final_destruction" in data else -1
-                stars = int(data["final_stars"][0]) if "final_stars" in data else -1
+                dest = int(np.asarray(data["final_destruction"]).reshape(-1)[0]) if "final_destruction" in data else -1
+                stars = int(np.asarray(data["final_stars"]).reshape(-1)[0]) if "final_stars" in data else -1
                 if dest < min_destruction:
                     continue
 

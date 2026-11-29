@@ -17,7 +17,55 @@ from .dataset import BattleTrajectoryDataset, GRID_SIZE, discover_trajectories
 from .policy_net import FactorizedBattlePolicy
 
 
-def evaluate(model: FactorizedBattlePolicy, loader: DataLoader, device: torch.device) -> dict[str, float]:
+def masked_slot_loss(
+    slot_logits: torch.Tensor,
+    target_slot: torch.Tensor,
+    slot_mask: torch.Tensor,
+    smoothing: float = 0.03,
+) -> torch.Tensor:
+    """Legal-slot-only label-smoothed cross-entropy (never puts mass on illegal masked slots)."""
+    logits_f = slot_logits.float()
+    log_probs = F.log_softmax(logits_f, dim=-1).masked_fill(~slot_mask, 0.0)
+    if smoothing <= 0.0:
+        return -log_probs.gather(1, target_slot.unsqueeze(1)).squeeze(1)
+    legal = slot_mask.float()
+    legal_cnt = legal.sum(dim=-1, keepdim=True).clamp_min(1.0)
+    smooth_target = legal * (smoothing / legal_cnt)
+    smooth_target.scatter_add_(
+        1,
+        target_slot.unsqueeze(1),
+        torch.full((len(target_slot), 1), 1.0 - smoothing, device=logits_f.device),
+    )
+    return -(smooth_target * log_probs).sum(dim=-1)
+
+
+def gaussian_grid_loss(
+    grid_logits: torch.Tensor,
+    target_idx: torch.Tensor,
+    grid_mask: torch.Tensor,
+    sigma: float = 1.5,
+) -> torch.Tensor:
+    """Per-sample cross-entropy against a 2D Gaussian soft target centered at target_idx (masked to legal grid_mask)."""
+    logits_f = grid_logits.float()
+    if sigma <= 0.0:
+        return F.cross_entropy(logits_f, target_idx, reduction="none")
+    device = logits_f.device
+    coords = torch.arange(GRID_SIZE, device=device, dtype=torch.float32)
+    tr = (target_idx // GRID_SIZE).float().unsqueeze(1)
+    tc = (target_idx % GRID_SIZE).float().unsqueeze(1)
+    dist2 = (coords.unsqueeze(0) - tr).square().unsqueeze(2) + (coords.unsqueeze(0) - tc).square().unsqueeze(1)
+    soft = (torch.exp(-0.5 * dist2 / (sigma * sigma)) * grid_mask.float()).flatten(1)
+    soft = soft / soft.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+    log_probs = F.log_softmax(logits_f, dim=-1).masked_fill(~grid_mask.flatten(1), 0.0)
+    return -(soft * log_probs).sum(dim=-1)
+
+
+def evaluate(
+    model: FactorizedBattlePolicy,
+    loader: DataLoader,
+    device: torch.device,
+    grid_sigma: float = 1.5,
+) -> dict[str, float]:
     model.eval()
     tot_loss = 0.0
     tot_n = 0
@@ -31,19 +79,22 @@ def evaluate(model: FactorizedBattlePolicy, loader: DataLoader, device: torch.de
 
     with torch.no_grad():
         for batch in loader:
-            s_map = batch["s_map"].to(device)
-            s_vec = batch["s_vec"].to(device)
-            slot_mask = batch["slot_mask"].to(device)
-            grid_mask = batch["grid_mask"].to(device)
-            a_slot = batch["a_slot"].to(device)
-            a_grid_idx = batch["a_grid_idx"].to(device)
-            is_spatial = batch["is_spatial"].to(device)
-            ep_return = batch["ep_return"].to(device)
+            s_map = batch["s_map"].to(device, non_blocking=True)
+            s_vec = batch["s_vec"].to(device, non_blocking=True)
+            slot_mask = batch["slot_mask"].to(device, non_blocking=True)
+            grid_mask = batch["grid_mask"].to(device, non_blocking=True)
+            a_slot = batch["a_slot"].to(device, non_blocking=True)
+            a_grid_idx = batch["a_grid_idx"].to(device, non_blocking=True)
+            is_spatial = batch["is_spatial"].to(device, non_blocking=True)
+            ep_return = batch["ep_return"].to(device, non_blocking=True)
 
             slot_logits, grid_logits, value = model(s_map, s_vec, slot_mask, grid_mask, cond_slot=a_slot)
-            l_slot = F.cross_entropy(slot_logits, a_slot)
-            if (is_spatial > 0.5).any():
-                l_grid = F.cross_entropy(grid_logits, a_grid_idx, ignore_index=-100)
+            l_slot = masked_slot_loss(slot_logits, a_slot, slot_mask, smoothing=0.0).mean()
+            sp_mask = is_spatial > 0.5
+            if sp_mask.any():
+                l_grid = gaussian_grid_loss(
+                    grid_logits[sp_mask], a_grid_idx[sp_mask], grid_mask[sp_mask], sigma=grid_sigma
+                ).mean()
             else:
                 l_grid = torch.tensor(0.0, device=device)
             l_val = F.mse_loss(value, ep_return)
@@ -60,7 +111,6 @@ def evaluate(model: FactorizedBattlePolicy, loader: DataLoader, device: torch.de
                 act_n += int(non_noop.sum().item())
                 act_ok += int((pred_slot[non_noop] == a_slot[non_noop]).sum().item())
 
-            sp_mask = is_spatial > 0.5
             if sp_mask.any():
                 pg = grid_logits[sp_mask].argmax(dim=-1)
                 tg = a_grid_idx[sp_mask]
@@ -101,6 +151,8 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--awr-beta", type=float, default=2.0, help="AWR outcome weighting temperature (0=uniform BC)")
     parser.add_argument("--action-fraction", type=float, default=0.40, help="Target fraction of non-NoOp frames per batch")
+    parser.add_argument("--grid-sigma", type=float, default=1.5, help="2D Gaussian soft-target sigma in tiles (0=hard 1-hot)")
+    parser.add_argument("--label-smoothing", type=float, default=0.03, help="Legal-slot-only label smoothing for slot_head")
     parser.add_argument("--val-ratio", type=float, default=0.15, help="Fraction of episodes reserved for validation")
     parser.add_argument("--min-destruction", type=int, default=-1, help="Filter out episodes below this destruction %")
     parser.add_argument("--no-d4", action="store_true", help="Disable 8x D4 rotational/flip symmetry augmentation")
@@ -158,6 +210,8 @@ def main() -> None:
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.lr * 0.05)
+    use_amp = device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     best_score = -1e9
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -169,41 +223,46 @@ def main() -> None:
         tr_loss = 0.0
         tr_n = 0
         for batch in train_loader:
-            s_map = batch["s_map"].to(device)
-            s_vec = batch["s_vec"].to(device)
-            slot_mask = batch["slot_mask"].to(device)
-            grid_mask = batch["grid_mask"].to(device)
-            a_slot = batch["a_slot"].to(device)
-            a_grid_idx = batch["a_grid_idx"].to(device)
-            is_spatial = batch["is_spatial"].to(device)
-            ep_return = batch["ep_return"].to(device)
-            awr_w = batch["awr_weight"].to(device)
+            s_map = batch["s_map"].to(device, non_blocking=True)
+            s_vec = batch["s_vec"].to(device, non_blocking=True)
+            slot_mask = batch["slot_mask"].to(device, non_blocking=True)
+            grid_mask = batch["grid_mask"].to(device, non_blocking=True)
+            a_slot = batch["a_slot"].to(device, non_blocking=True)
+            a_grid_idx = batch["a_grid_idx"].to(device, non_blocking=True)
+            is_spatial = batch["is_spatial"].to(device, non_blocking=True)
+            ep_return = batch["ep_return"].to(device, non_blocking=True)
+            awr_w = batch["awr_weight"].to(device, non_blocking=True)
 
-            slot_logits, grid_logits, value = model(s_map, s_vec, slot_mask, grid_mask, cond_slot=a_slot)
-            l_slot_vec = F.cross_entropy(slot_logits, a_slot, reduction="none")
-            l_slot = (l_slot_vec * awr_w).mean()
+            with torch.amp.autocast("cuda", enabled=use_amp):
+                slot_logits, grid_logits, value = model(s_map, s_vec, slot_mask, grid_mask, cond_slot=a_slot)
+                l_slot_vec = masked_slot_loss(slot_logits, a_slot, slot_mask, smoothing=args.label_smoothing)
+                l_slot = (l_slot_vec * awr_w).mean()
 
-            sp_mask = is_spatial > 0.5
-            if sp_mask.any():
-                l_grid_vec = F.cross_entropy(grid_logits[sp_mask], a_grid_idx[sp_mask], reduction="none")
-                l_grid = (l_grid_vec * awr_w[sp_mask]).mean()
-            else:
-                l_grid = torch.tensor(0.0, device=device)
+                sp_mask = is_spatial > 0.5
+                if sp_mask.any():
+                    l_grid_vec = gaussian_grid_loss(
+                        grid_logits[sp_mask], a_grid_idx[sp_mask], grid_mask[sp_mask], sigma=args.grid_sigma
+                    )
+                    l_grid = (l_grid_vec * awr_w[sp_mask]).mean()
+                else:
+                    l_grid = torch.tensor(0.0, device=device)
 
-            l_val = F.mse_loss(value, ep_return)
-            loss = l_slot + 1.2 * l_grid + 0.5 * l_val
+                l_val = F.mse_loss(value.float(), ep_return)
+                loss = l_slot + 1.2 * l_grid + 0.5 * l_val
 
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
 
             bs = len(a_slot)
             tr_loss += float(loss.item()) * bs
             tr_n += bs
 
         sched.step()
-        val_m = evaluate(model, val_loader, device)
+        val_m = evaluate(model, val_loader, device, grid_sigma=args.grid_sigma)
         dt = time.monotonic() - t0
         # Composite validation score: prioritize accurate non-NoOp slot selection + accurate spatial targeting
         score = 0.45 * val_m["act_acc"] + 0.35 * val_m["grid_near3"] + 0.20 * val_m["slot_acc"] - 0.15 * val_m["loss"]
