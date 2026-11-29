@@ -97,15 +97,15 @@ class BattleTrajectoryDataset(Dataset):
         for path in npz_paths:
             try:
                 data = np.load(path, allow_pickle=False)
-                s_sp = data["S_spatial"].astype(np.float32)  # (T, 8, 44, 44)
+                s_sp = data["S_spatial"].astype(np.float16)  # (T, 8, 44, 44) stored in fp16 to halve host RAM
                 s_gl = data["S_global"].astype(np.float32)   # (T, 22)
                 if len(s_sp) == 0:
                     continue
                 t_len = len(s_sp)
                 if "S_extra" in data:
-                    s_ex = data["S_extra"].astype(np.float32)
+                    s_ex = data["S_extra"].astype(np.float16)
                 else:
-                    s_ex = np.zeros((t_len, 5, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+                    s_ex = np.zeros((t_len, 5, GRID_SIZE, GRID_SIZE), dtype=np.float16)
                 if "hero_hps" in data:
                     h_hp = data["hero_hps"].astype(np.float32)
                 else:
@@ -192,7 +192,7 @@ class BattleTrajectoryDataset(Dataset):
             grid_target = -100  # PyTorch CrossEntropyLoss ignore_index
 
         return {
-            "s_map": torch.from_numpy(s_map),
+            "s_map": torch.from_numpy(s_map.astype(np.float32, copy=False)),
             "s_vec": torch.from_numpy(s_vec),
             "slot_mask": torch.from_numpy(slot_mask),
             "grid_mask": torch.from_numpy(grid_mask),
@@ -204,7 +204,10 @@ class BattleTrajectoryDataset(Dataset):
         }
 
     def make_balanced_sampler(self, action_fraction: float = 0.40) -> WeightedRandomSampler:
-        """Build a WeightedRandomSampler that balances rare non-NoOp action frames vs abundant No-Op frames."""
+        """Build a WeightedRandomSampler that balances rare non-NoOp action frames vs abundant No-Op frames.
+
+        Episode outcome weighting (AWR) is applied directly in the training loss so `awr_beta` is never double-counted.
+        """
         is_action = np.array(
             [self.episodes[ep_i]["a_slot"][st_i] != 0 for ep_i, st_i in self.index],
             dtype=bool,
@@ -216,9 +219,6 @@ class BattleTrajectoryDataset(Dataset):
             w_act = action_fraction / float(n_act)
             w_noop = (1.0 - action_fraction) / float(n_noop)
             weights = np.where(is_action, w_act, w_noop)
-        # Scale by episode AWR weight so high-destruction / 3-star battles are sampled proportionally more often
-        awr = np.array([self.episodes[ep_i]["awr_weight"] for ep_i, _ in self.index], dtype=np.float64)
-        weights = weights * awr
         return WeightedRandomSampler(
             weights=torch.from_numpy(weights),
             num_samples=len(weights),
