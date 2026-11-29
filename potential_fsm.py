@@ -395,6 +395,7 @@ class PotentialFieldFSM:
     last_endgame_dump_at: float = field(default=-99.0, init=False)
     active_spells: list[dict] = field(default_factory=list, init=False)
     yellow_seen_at: float | None = field(default=None, init=False)
+    yellow_last_at: float = field(default=-99.0, init=False)
     bar_history: list[tuple[float, int]] = field(default_factory=list, init=False)
     hero_hp_history: dict[int, list[tuple[float, float]]] = field(default_factory=dict, init=False)
     pending_queue: list[tuple[int, tuple[int, int], str]] = field(default_factory=list, init=False)
@@ -521,28 +522,30 @@ class PotentialFieldFSM:
         bar_low_hp = (
             primary is not None
             and primary.get("source") == "health_bars"
-            and len(bars) >= 4
+            and len(bars) >= 3
             and yellow_cnt >= 3
             and (yellow_cnt / len(bars)) >= 0.40
         )
         mass_low_hp = (
             primary is not None
             and primary.get("source") in ("health_bars", "single_bar", "warden_anchor")
-            and yellow_cnt >= 3
-            and hurt_mass >= 320.0
-            and hurt_ratio >= 0.50
+            and yellow_cnt >= 2
+            and hurt_mass >= 280.0
+            and hurt_ratio >= 0.48
         )
         low_hp_now = bar_low_hp or mass_low_hp
+        # Burrow-proof sustain timer: Miners briefly dip underground (1-2 frames) so keep yellow_seen_at alive
+        # across <=0.30s gaps instead of resetting to zero, and trigger cleanly after >=0.22s sustained damage!
         if low_hp_now:
             if self.yellow_seen_at is None:
                 self.yellow_seen_at = now
-        else:
+            self.yellow_last_at = now
+        elif (now - self.yellow_last_at) > 0.30:
             self.yellow_seen_at = None
-        # Require true sustained multi-bar damage (>= 0.35s continuous) so 1-frame explosion sparks never trigger Heal!
         sustained_low_hp = (
             low_hp_now
             and (self.yellow_seen_at is not None)
-            and ((now - self.yellow_seen_at) >= 0.35)
+            and ((now - self.yellow_seen_at) >= 0.22)
         )
         warden_hp, warden_hp_drop = self._update_hero_hp_drop(
             now, SLOTS["grand_warden"], (hero_hps or {}).get(SLOTS["grand_warden"])
@@ -830,22 +833,29 @@ class PotentialFieldFSM:
                     if float(getattr(b, "hp_frac", 1.0)) >= 0.35
                     and math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1]) <= 8.5
                 ]
-                # Pure splash-lock + substantial swarm yellow-HP decision (NEVER waste Heal on only 1-2 yellow bars!):
-                # 1) Under real unfrozen splash (splash_score >= 2.4): require >=4 yellow/red bars >=48%
-                #    (or stacked >=3 yellow/red bars + hurt_mass >= 360 & hurt_ratio >= 0.55) sustained >=0.35s.
-                # 2) Without heavy splash (<2.4, e.g. Giant Bomb): require >=6 yellow/red bars >=55%
-                #    (or stacked >=4 yellow/red bars + hurt_mass >= 450 & hurt_ratio >= 0.60) sustained >=0.35s.
-                # 3) Lethal unfrozen multi-splash killzone (splash_score >= 3.6, >=4 active bars): proactive Heal!
-                splash_damaged = sustained_low_hp and (
-                    (yellow_cnt >= 4 and (yellow_cnt / max(1, len(bars))) >= 0.48)
-                    or (yellow_cnt >= 3 and hurt_mass >= 360.0 and hurt_ratio >= 0.55)
+                # Balanced Goldilocks splash-lock + swarm-HP decision (burrow-proof, never holds Heals while army dies):
+                # 1) Under ANY real unfrozen splash tower (splash_score >= 2.0): trigger on >=3 yellow/red bars (>=40%)
+                #    or stacked >=2 yellow/red + hurt_mass >= 280 (>=48%), OR sharp troop drop under splash!
+                # 2) Without heavy splash (<2.0, e.g. Giant Bomb / death bomb): trigger on >=4 yellow/red bars (>=48%)
+                #    or stacked >=3 yellow/red + hurt_mass >= 320 (>=52%).
+                # 3) Heavy unfrozen multi-splash killzone (splash_score >= 3.2, >=3 active bars): proactive Heal!
+                peak_b_heal = max((cnt for _, cnt in self.bar_history), default=0)
+                sudden_drop_under_splash = (
+                    splash_score >= 1.8 and peak_b_heal >= 6 and len(bars) <= peak_b_heal * 0.60 and yellow_cnt >= 2
                 )
+                splash_damaged = (
+                    sustained_low_hp
+                    and (
+                        (yellow_cnt >= 3 and (yellow_cnt / max(1, len(bars))) >= 0.40)
+                        or (yellow_cnt >= 2 and hurt_mass >= 280.0 and hurt_ratio >= 0.48)
+                    )
+                ) or sudden_drop_under_splash
                 burst_damaged = sustained_low_hp and (
-                    (yellow_cnt >= 6 and (yellow_cnt / max(1, len(bars))) >= 0.55)
-                    or (yellow_cnt >= 4 and hurt_mass >= 450.0 and hurt_ratio >= 0.60)
+                    (yellow_cnt >= 4 and (yellow_cnt / max(1, len(bars))) >= 0.48)
+                    or (yellow_cnt >= 3 and hurt_mass >= 320.0 and hurt_ratio >= 0.52)
                 )
                 hp_trigger = (
-                    (has_stay_pocket and splash_score >= 2.4 and splash_damaged)
+                    (has_stay_pocket and splash_score >= 2.0 and splash_damaged)
                     or (burst_damaged and (has_stay_pocket or len(next_healthy_defs) >= 1))
                 )
 
@@ -897,10 +907,10 @@ class PotentialFieldFSM:
                 rc_freeze_now = now < self.rc_ability_end
                 in_splash = (
                     not rc_freeze_now
-                    and heal_cd >= 6.5
-                    and len(bars) >= 4
+                    and heal_cd >= 5.5
+                    and len(bars) >= 3
                     and has_stay_pocket
-                    and splash_score >= 3.6
+                    and splash_score >= 3.2
                 )
                 if not already_healing and (hp_trigger or in_splash):
                     reason = "yellow_health" if hp_trigger else f"splash_score_{splash_score:.1f}"
