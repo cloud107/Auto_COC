@@ -833,19 +833,12 @@ class GuardianTracker:
             key=lambda item: math.hypot((item[0] + item[2] / 2.0) - exp_x, (item[1] + item[3] / 2.0) - exp_y),
         )
         cy = int(by + bh // 2)
-        # On 1200x960 viewport, 1-digit ([5]) is ~8px wide and 2-digit ([10]) is ~12px wide immediately left of bar.
-        # Auto-detect 2-digit [10] badge in [bx-14..bx-8] so the full badge is captured cleanly.
-        left_ext = pre_bgr[max(0, cy - 5):min(VIEWPORT[1], cy + 6), max(0, int(bx) - 14):max(1, int(bx) - 8)]
-        ext_hsv = cv2.cvtColor(left_ext, cv2.COLOR_BGR2HSV) if left_ext.size > 0 else None
-        is_two_digit = (
-            ext_hsv is not None
-            and int(np.count_nonzero((ext_hsv[:, :, 1] <= 85) & (ext_hsv[:, :, 2] >= 175))) >= 4
-        )
-        half_w = 6 if is_two_digit else 4
-        cx = int(bx - (7 if is_two_digit else 6))
+        # Fixed 13x11 crop immediately left of the purple HP bar ([bx-13 .. bx]): cleanly captures BOTH
+        # 1-digit ([1]/[5]) and 2-digit ([10]) Guardian badges on 1200x960 viewport without fragile heuristics!
+        half_w = 6
+        cx = int(bx - 7)
         if not (half_w + 4 <= cx < VIEWPORT[0] - half_w - 4 and 10 <= cy < VIEWPORT[1] - 10):
             return
-        # Tight inner shield+digit crop (9x11 for 1-digit [5], 13x11 for 2-digit [10]) with core mask
         patch_bgr = pre_bgr[cy - 5:cy + 6, cx - half_w:cx + half_w + 1]
         self.tmpl = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY)
         mask = np.zeros_like(self.tmpl)
@@ -853,10 +846,10 @@ class GuardianTracker:
         self.tmpl_mask = mask
         self.badge_pos = np.array([float(cx), float(cy)], dtype=float)
         self.init_badge = self.badge_pos.copy()
-        # Pedestal offset when perched on shrine vs ground-level walking offset (measured +10px X, +41px Y below badge)
+        # Pedestal offset when perched on shrine vs ground-level walking offset (measured +11px X, +41px Y below badge)
         delta = self.shrine_px - self.init_badge
         self.foot_offset = np.array([float(np.clip(delta[0], 0.0, 36.0)), float(np.clip(delta[1], 45.0, 92.0))], dtype=float)
-        self.walk_foot_offset = np.array([12.0 if is_two_digit else 10.0, 41.0], dtype=float)
+        self.walk_foot_offset = np.array([11.0, 41.0], dtype=float)
 
     @staticmethod
     def _has_badge_glyph(patch_bgr) -> bool:
@@ -963,24 +956,23 @@ class GuardianTracker:
                 purple_thin = cv2.subtract(purple, cv2.morphologyEx(purple, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 8))))
                 _, _, stats, _ = cv2.connectedComponentsWithStats(purple_thin)
                 for x_p, y_p, w_p, h_p, area_p in stats[1:]:
-                    if not (10 <= w_p <= 56 and 2 <= h_p <= 7 and w_p >= 2.2 * h_p and area_p >= 0.45 * w_p * h_p):
+                    if not (10 <= w_p <= 56 and 2 <= h_p <= 10 and w_p >= 2.0 * h_p and area_p >= 0.42 * w_p * h_p):
                         continue
-                    # Reject wider hero badges ([100]/[115] for 2-digit [10] Guardian; [60]/[90]/[100]/[115] for 1-digit [5])
-                    # Dynamically positioned past `tw` so 2-digit [10] Smasher NEVER rejects itself!
+                    # Reject wider 3-digit defending Hero badges ([100]/[115]) past `tw`
                     far_left = sub_hsv[max(0, y_p - 4):y_p + h_p + 4, max(0, x_p - tw - 11):max(0, x_p - tw - 2)]
                     if far_left.size > 0:
                         white_far = int(np.count_nonzero((far_left[:, :, 1] <= 80) & (far_left[:, :, 2] >= 185)))
                         if white_far >= 8:
                             continue
-                    u0 = max(0, x_p - tw - 4)
-                    u1 = min(res.shape[1], x_p - tw + 4)
-                    v0 = max(0, y_p + h_p // 2 - th // 2 - 3)
-                    v1 = min(res.shape[0], y_p + h_p // 2 - th // 2 + 4)
+                    u0 = max(0, x_p - tw - 8)
+                    u1 = min(res.shape[1], x_p - tw + 6)
+                    v0 = max(0, y_p + h_p // 2 - th // 2 - 4)
+                    v1 = min(res.shape[0], y_p + h_p // 2 - th // 2 + 5)
                     if u1 <= u0 or v1 <= v0:
                         continue
                     local_res = res[v0:v1, u0:u1]
                     _, lsc, _, (lu, lv) = cv2.minMaxLoc(local_res)
-                    if lsc < 0.70:
+                    if lsc < 0.62:
                         continue
                     u, v_i = u0 + lu, v0 + lv
                     cur_patch = sub_bgr[v_i:v_i + th, u:u + tw]
@@ -1015,15 +1007,15 @@ class GuardianTracker:
                 f_thin = cv2.subtract(f_purple, cv2.morphologyEx(f_purple, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 8))))
                 _, _, fstats, _ = cv2.connectedComponentsWithStats(f_thin)
                 full_gray = cv2.cvtColor(full_bgr, cv2.COLOR_BGR2GRAY)
-                best_global_sc = 0.72
+                best_global_sc = 0.62
                 for x_p, y_p, w_p, h_p, area_p in fstats[1:]:
-                    if not (10 <= w_p <= 56 and 2 <= h_p <= 7 and w_p >= 2.2 * h_p and area_p >= 0.45 * w_p * h_p):
+                    if not (10 <= w_p <= 56 and 2 <= h_p <= 10 and w_p >= 2.0 * h_p and area_p >= 0.42 * w_p * h_p):
                         continue
                     far_l = full_hsv[max(0, y_p - 4):y_p + h_p + 4, max(0, x_p - tw - 11):max(0, x_p - tw - 2)]
                     if far_l.size > 0 and int(np.count_nonzero((far_l[:, :, 1] <= 80) & (far_l[:, :, 2] >= 185))) >= 8:
                         continue
-                    u0, u1 = max(0, x_p - tw - 4), min(full_gray.shape[1] - tw, x_p - tw + 5)
-                    v0, v1 = max(0, y_p + h_p // 2 - th // 2 - 4), min(full_gray.shape[0] - th, y_p + h_p // 2 - th // 2 + 5)
+                    u0, u1 = max(0, x_p - tw - 8), min(full_gray.shape[1] - tw, x_p - tw + 6)
+                    v0, v1 = max(0, y_p + h_p // 2 - th // 2 - 5), min(full_gray.shape[0] - th, y_p + h_p // 2 - th // 2 + 6)
                     if u1 <= u0 or v1 <= v0:
                         continue
                     patch_search = full_gray[v0:v1 + th, u0:u1 + tw]
