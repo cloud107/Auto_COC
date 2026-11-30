@@ -1,0 +1,329 @@
+"""Dual-device automated Friendly Challenge runner for Stage 2 training data & repeatable benchmarks.
+
+Defender device cycles through its saved layout slots (1..9) and posts Friendly Challenges in Clan Chat;
+Attacker device accepts each challenge, runs `run_stage1_fsm.py --ready --full --record-bc` (or a Stage 2
+checkpoint via `--stage2-policy`), records full 10Hz trajectories + per-layout stats, and returns home.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from io import BytesIO
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from capture_realistic_layouts import read_frame, taps, wait_for_phase
+from recognize_hud import BATTLE_REFERENCE, REFERENCE, RESULT_REFERENCE, normalized_image
+
+ROOT = Path(__file__).resolve().parent
+
+# Calibrated 1800x1440 MuMu coordinates (5:4 landscape)
+CLAN_CHAT_TAB = (108, 710)
+FC_GREEN_BTN = (557, 1377)
+FC_CHANGE_LAYOUT_BTN = (362, 664)
+FC_START_BTN = (1472, 664)
+FC_LAYOUT_CARDS = ((320, 520), (800, 520), (1280, 520))
+FC_ARMY_ATTACK_BTN = (1524, 1072)
+RESULT_RETURN_HOME = (902, 1193)
+IDLE_RELOAD_BTN = (590, 835)
+
+
+def _adb_cmd(adb_bin: str, serial: str) -> list[str]:
+    return [adb_bin, "-s", serial]
+
+
+def _screencap_bgr(adb: list[str]) -> np.ndarray:
+    png = subprocess.check_output([*adb, "exec-out", "screencap", "-p"], timeout=10)
+    arr = np.frombuffer(png, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError(f"Failed to decode screencap from {' '.join(adb)}")
+    return img
+
+
+def _is_idle_popup(bgr: np.ndarray) -> bool:
+    """Detect the dark '还在吗？重新载入游戏' idle disconnect modal in the screen center."""
+    h, w = bgr.shape[:2]
+    # Center dark box around (480..1320, 560..870) on 1800x1440 has low brightness & low saturation
+    box = bgr[int(h * 0.40) : int(h * 0.60), int(w * 0.28) : int(w * 0.72)]
+    hsv = cv2.cvtColor(box, cv2.COLOR_BGR2HSV)
+    # Dark slate modal background is ~(31, 35, 42) BGR -> low S (<45), low V (<70) over >= 75% of the center box
+    dark_slate = (hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 15) & (hsv[:, :, 2] < 75)
+    return float(dark_slate.mean()) > 0.70
+
+
+def _is_clan_chat_open(bgr: np.ndarray) -> bool:
+    """Detect whether the left Clan Chat drawer is currently open (dark warm gray panel)."""
+    h, w = bgr.shape[:2]
+    # Sample upper-left chat area inside the drawer (x=100..620, y=140..420)
+    panel = bgr[int(h * 0.10) : int(h * 0.30), int(w * 0.06) : int(w * 0.34)]
+    hsv = cv2.cvtColor(panel, cv2.COLOR_BGR2HSV)
+    # Clan chat background is uniform dark brownish gray (S < 35, V in 35..85)
+    chat_bg = (hsv[:, :, 1] < 38) & (hsv[:, :, 2] >= 35) & (hsv[:, :, 2] <= 90)
+    return float(chat_bg.mean()) > 0.65
+
+
+def _ensure_awake(adb: list[str], label: str) -> np.ndarray:
+    bgr = _screencap_bgr(adb)
+    if _is_idle_popup(bgr):
+        print(f"[{label}] Idle disconnect modal detected -> reloading game...", flush=True)
+        taps(adb, f"input tap {IDLE_RELOAD_BTN[0]} {IDLE_RELOAD_BTN[1]}")
+        time.sleep(9.0)
+        bgr = _screencap_bgr(adb)
+    return bgr
+
+
+def _ensure_chat_open(adb: list[str], label: str) -> np.ndarray:
+    bgr = _ensure_awake(adb, label)
+    if not _is_clan_chat_open(bgr):
+        taps(adb, f"input tap {CLAN_CHAT_TAB[0]} {CLAN_CHAT_TAB[1]}")
+        time.sleep(1.3)
+        bgr = _screencap_bgr(adb)
+    return bgr
+
+
+def _find_chat_attack_button(bgr: np.ndarray) -> tuple[int, int] | None:
+    """Locate the bottom-most red '进攻' button inside the left Clan Chat panel."""
+    h, w = bgr.shape[:2]
+    # Red '进攻' button sits in the right half of the chat drawer: x in [380..640], y in [220..1320]
+    x0, x1 = int(w * 0.21), int(w * 0.36)
+    y0, y1 = int(h * 0.15), int(h * 0.92)
+    roi = bgr[y0:y1, x0:x1]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    red = ((hsv[:, :, 0] <= 10) | (hsv[:, :, 0] >= 170)) & (hsv[:, :, 1] >= 140) & (hsv[:, :, 2] >= 140)
+    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(red.astype(np.uint8), connectivity=8)
+    best: tuple[int, int] | None = None
+    best_y = -1
+    for i in range(1, num_labels):
+        bw, bh, area = stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT], stats[i, cv2.CC_STAT_AREA]
+        # '进攻' button is ~195x70 px (~10000+ red pixels)
+        if bw >= 110 and bh >= 35 and area >= 4500:
+            cx, cy = int(centroids[i][0]) + x0, int(centroids[i][1]) + y0
+            if cy > best_y:
+                best_y = cy
+                best = (cx, cy)
+    return best
+
+
+def defender_issue_challenge(def_adb: list[str], layout_slot: int) -> None:
+    """Have Defender open Friendly Challenge, pick `layout_slot` (1-indexed), and post it to Clan Chat."""
+    _ensure_chat_open(def_adb, "DEF")
+    # Open Friendly Challenge dialog
+    taps(def_adb, f"input tap {FC_GREEN_BTN[0]} {FC_GREEN_BTN[1]}")
+    time.sleep(1.4)
+    # Open layout picker
+    taps(def_adb, f"input tap {FC_CHANGE_LAYOUT_BTN[0]} {FC_CHANGE_LAYOUT_BTN[1]}")
+    time.sleep(1.4)
+    if layout_slot <= 3:
+        cx, cy = FC_LAYOUT_CARDS[layout_slot - 1]
+    else:
+        # Swipe left by ~1 card width (480px) per slot past 3
+        swipes = layout_slot - 3
+        for _ in range(swipes):
+            taps(def_adb, "input swipe 1400 520 920 520 350")
+            time.sleep(0.55)
+        cx, cy = FC_LAYOUT_CARDS[2]
+    taps(def_adb, f"input tap {cx} {cy}")
+    time.sleep(1.1)
+    # Post Friendly Challenge
+    taps(def_adb, f"input tap {FC_START_BTN[0]} {FC_START_BTN[1]}")
+    time.sleep(1.8)
+
+
+def attacker_accept_challenge(atk_adb: list[str], templates: list) -> None:
+    """Have Attacker return home if needed, tap the latest red '进攻' in Clan Chat, and enter pre_deployment."""
+    _, _, phase = read_frame(atk_adb, templates)
+    if phase == "result":
+        taps(atk_adb, f"input tap {RESULT_RETURN_HOME[0]} {RESULT_RETURN_HOME[1]}")
+        time.sleep(3.5)
+    elif phase == "pre_deployment":
+        return
+
+    btn = None
+    for attempt in range(4):
+        bgr = _ensure_chat_open(atk_adb, "ATK")
+        btn = _find_chat_attack_button(bgr)
+        if btn is not None:
+            break
+        # Scroll chat to bottom just in case
+        taps(atk_adb, "input swipe 350 1100 350 400 250")
+        time.sleep(1.0)
+    if btn is None:
+        raise RuntimeError("Could not find red '进攻' Friendly Challenge button in Attacker Clan Chat")
+
+    taps(atk_adb, f"input tap {btn[0]} {btn[1]}")
+    time.sleep(1.6)
+    taps(atk_adb, f"input tap {FC_ARMY_ATTACK_BTN[0]} {FC_ARMY_ATTACK_BTN[1]}")
+    time.sleep(2.5)
+    wait_for_phase(atk_adb, templates, "pre_deployment")
+
+
+def _default_adb() -> str:
+    cfg = ROOT / "config.json"
+    if cfg.exists():
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+        if data.get("adb"):
+            return str(data["adb"])
+    mumu = Path(r"D:\MuMuPlayer\nx_device\15.0\shell\adb.exe")
+    return str(mumu) if mumu.exists() else "adb"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--attacker-serial", default="127.0.0.1:16384", help="ADB serial of attacking device (Dev 1)")
+    parser.add_argument("--defender-serial", default="127.0.0.1:16416", help="ADB serial of defending device (Dev 2)")
+    parser.add_argument("--adb", default=_default_adb(), help="Path to adb executable")
+    parser.add_argument("--layouts", default="1,2,3", help="Comma-separated Defender layout slot indices (1-based)")
+    parser.add_argument("--rounds", type=int, default=1, help="Number of full cycles across --layouts")
+    parser.add_argument("--out-root", type=Path, default=ROOT / "runs" / time.strftime("fc-batch-%Y%m%d-%H%M%S"))
+    parser.add_argument("--record-bc", action="store_true", default=True)
+    parser.add_argument("--no-record-bc", dest="record_bc", action="store_false")
+    parser.add_argument("--record-video", action="store_true", help="Keep annotated mp4 videos")
+    parser.add_argument("--save-clean-frames", action="store_true", help="Save clean unannotated frames")
+    parser.add_argument("--stage2-policy", type=Path, default=None, help="Optional Stage 2 checkpoint .pt")
+    parser.add_argument("--stage2-temp", type=float, default=0.0)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--cooldown", type=float, default=3.0)
+    args = parser.parse_args()
+
+    layouts = [int(x.strip()) for x in args.layouts.split(",") if x.strip()]
+    if not layouts:
+        raise SystemExit("No layout slots specified in --layouts")
+
+    # Ensure both MuMu instances are connected to adb server
+    for ser in (args.attacker_serial, args.defender_serial):
+        subprocess.run([args.adb, "connect", ser], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    atk_adb = _adb_cmd(args.adb, args.attacker_serial)
+    def_adb = _adb_cmd(args.adb, args.defender_serial)
+    templates = [normalized_image(p)[0] for p in (REFERENCE, BATTLE_REFERENCE, RESULT_REFERENCE)]
+
+    args.out_root.mkdir(parents=True, exist_ok=True)
+    summary_path = args.out_root / "fc_summary.json"
+    results: list[dict] = []
+    total = len(layouts) * args.rounds
+    ep_num = 0
+
+    for rnd in range(1, args.rounds + 1):
+        for slot in layouts:
+            ep_num += 1
+            ep_dir = args.out_root / f"layout-{slot:02d}-r{rnd:02d}"
+            print(
+                f"\n[DUAL-FC {ep_num}/{total}] Defender({args.defender_serial}) layout #{slot} -> "
+                f"Attacker({args.attacker_serial}) -> {ep_dir}",
+                flush=True,
+            )
+            t0 = time.monotonic()
+            try:
+                defender_issue_challenge(def_adb, slot)
+                attacker_accept_challenge(atk_adb, templates)
+            except Exception as exc:
+                print(f"[DUAL-FC {ep_num}/{total}] Setup error: {exc}", flush=True)
+                results.append({"episode": ep_num, "layout": slot, "round": rnd, "error": str(exc)})
+                continue
+
+            cmd = [
+                sys.executable,
+                str(ROOT / "run_stage1_fsm.py"),
+                str(ROOT / "captures" / "yolo26s-self-loop"),
+                str(ep_dir),
+                "--ready",
+                "--full",
+                "--adb",
+                args.adb,
+                "--serial",
+                args.attacker_serial,
+                "--device",
+                args.device,
+            ]
+            if args.record_bc:
+                cmd.append("--record-bc")
+            if args.save_clean_frames:
+                cmd.append("--save-clean-frames")
+            if not args.record_video:
+                cmd.append("--no-record-video")
+            if args.stage2_policy:
+                cmd.extend(["--stage2-policy", str(args.stage2_policy), "--stage2-temp", str(args.stage2_temp)])
+
+            proc = subprocess.run(cmd, cwd=str(ROOT))
+            dur = round(time.monotonic() - t0, 1)
+
+            # Return Attacker home cleanly so next Friendly Challenge can be accepted immediately
+            try:
+                _, _, end_phase = read_frame(atk_adb, templates)
+                if end_phase == "result":
+                    taps(atk_adb, f"input tap {RESULT_RETURN_HOME[0]} {RESULT_RETURN_HOME[1]}")
+                    time.sleep(3.2)
+            except Exception:
+                pass
+
+            entry = {
+                "episode": ep_num,
+                "layout": slot,
+                "round": rnd,
+                "dir": str(ep_dir),
+                "returncode": proc.returncode,
+                "duration_s": dur,
+            }
+            rj = ep_dir / "run.json"
+            if rj.exists():
+                data = json.loads(rj.read_text(encoding="utf-8"))
+                entry["final_stars"] = data.get("final_stars")
+                entry["final_destruction"] = data.get("final_destruction")
+                entry["bc_steps"] = data.get("bc_steps_recorded")
+                entry["guardian"] = (data.get("guardian") or {}).get("name")
+                entry["side"] = (data.get("plan") or {}).get("side")
+            results.append(entry)
+
+            # Aggregate overall + per-layout metrics
+            per_layout: dict[str, dict] = {}
+            for s in layouts:
+                sub = [r for r in results if r.get("layout") == s and isinstance(r.get("final_destruction"), int)]
+                if sub:
+                    ds = [r["final_destruction"] for r in sub]
+                    st = [r["final_stars"] for r in sub if isinstance(r.get("final_stars"), int)]
+                    per_layout[f"layout_{s:02d}"] = {
+                        "battles": len(sub),
+                        "mean_destruction": round(sum(ds) / len(ds), 1),
+                        "three_stars": sum(1 for v in st if v == 3),
+                        "destructions": ds,
+                    }
+            valid_d = [r["final_destruction"] for r in results if isinstance(r.get("final_destruction"), int)]
+            valid_s = [r["final_stars"] for r in results if isinstance(r.get("final_stars"), int)]
+            three = sum(1 for v in valid_s if v == 3)
+            summary = {
+                "attacker_serial": args.attacker_serial,
+                "defender_serial": args.defender_serial,
+                "mode": "stage2" if args.stage2_policy else "stage1",
+                "stage2_policy": str(args.stage2_policy) if args.stage2_policy else None,
+                "completed": len(results),
+                "target": total,
+                "mean_destruction": round(sum(valid_d) / len(valid_d), 1) if valid_d else None,
+                "mean_stars": round(sum(valid_s) / len(valid_s), 2) if valid_s else None,
+                "three_star_count": three,
+                "per_layout": per_layout,
+                "episodes": results,
+            }
+            summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            print(
+                f"[DUAL-FC {ep_num}/{total}] layout=#{slot} rc={proc.returncode} dur={dur}s "
+                f"stars={entry.get('final_stars')} dest={entry.get('final_destruction')}% "
+                f"bc_steps={entry.get('bc_steps')} guardian={entry.get('guardian')} "
+                f"| overall_avg={summary['mean_destruction']}% 3-stars={three}/{len(valid_s)}",
+                flush=True,
+            )
+            if ep_num < total:
+                time.sleep(args.cooldown)
+
+    print(f"\nDual-device Friendly Challenge batch complete! Summary -> {summary_path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

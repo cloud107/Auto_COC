@@ -24,7 +24,7 @@ from battle_grid_state import (
     detect_firespitter_orientations,
     detect_xbow_modes,
 )
-from capture_realistic_layouts import read_frame, taps, wait_for_phase
+from capture_realistic_layouts import read_frame, taps, wait_for_phase, zoom_out
 from dragon_ice_block import BattleCamera, DefenseFire, DragonTracker, IceBlockPolicy, VIEWPORT, battlefield_frame
 from export_yolo_layout import predict_layout
 from grid_projection import projection_for_viewport
@@ -49,6 +49,7 @@ from recognize_hud import (
 )
 
 ROOT = Path(__file__).resolve().parent
+_HUD_BAR_DX: int = 0
 
 
 def hero_hp_fraction(image: Image.Image, slot: int) -> float:
@@ -58,7 +59,7 @@ def hero_hp_fraction(image: Image.Image, slot: int) -> float:
     y=719..724 (1000x800 normalized HUD) stays green/yellow/red (and flashes red during Phoenix!)
     while alive, and drops to 0.0 once truly KO'd (avoiding portrait top pixels at y>=725).
     """
-    x = CARD_CENTERS[slot - 1]
+    x = CARD_CENTERS[slot - 1] + _HUD_BAR_DX
     strip = np.asarray(image.crop((x - 20, 719, x + 20, 724)).convert("RGB"))
     hsv = cv2.cvtColor(strip, cv2.COLOR_RGB2HSV)
     h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
@@ -79,7 +80,7 @@ def hero_is_alive(image: Image.Image, slot: int) -> bool:
 
 def spell_slot_available(image: Image.Image, slot: int) -> bool:
     """Return True if a spell card in the normalized 1000x800 HUD is still colored (unspent) vs grayscale (x0)."""
-    x = CARD_CENTERS[slot - 1]
+    x = CARD_CENTERS[slot - 1] + _HUD_BAR_DX
     crop = np.asarray(image.crop((x - 16, 732, x + 16, 782)).convert("RGB"))
     hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
     return float(hsv[:, :, 1].mean()) >= 45.0 and float(hsv[:, :, 2].mean()) >= 120.0
@@ -96,6 +97,9 @@ def run_stage1(adb, args):
 
     model = YOLO(str(args.weights), task="detect")
     if args.ready:
+        wait_for_phase(adb, templates, "pre_deployment")
+        zoom_out(args.zoom_result, adb=adb)
+        time.sleep(0.35)
         png, image = wait_for_phase(adb, templates, "pre_deployment")
     else:
         png, image = collect_predeployment(adb, templates, args.zoom_result, args.commands_open)
@@ -214,8 +218,12 @@ def run_stage1(adb, args):
         video_recorder.write_still(opening_vis, seconds=2.5)
 
     hud = recognize(image, viewport, *templates)
+    global _HUD_BAR_DX
+    _HUD_BAR_DX = int(hud.get("bar_dx", 0))
     available = {c["slot"]: c for c in hud.get("cards", []) if c["matches_reference"]}
-    card_counts = {slot: (c["remaining"] or 1) for slot, c in available.items()}
+    _default_counts = {1: 4, 2: 2, 3: 2, 4: 2, 5: 2, 6: 1, 7: 1, 8: 1, 9: 1, 10: 1, 11: 2, 12: 1, 13: 1, 14: 2, 15: 1, 16: 1}
+    card_counts = {slot: (c["remaining"] or _default_counts.get(slot, 1)) for slot, c in available.items()}
+    print(f"[HUD] bar_dx={_HUD_BAR_DX} matched={len(available)}/16 cards", flush=True)
     hero_states = [0, 0, 0, 0]  # [Dragon, Queen, Warden, RC]
 
     def tile_to_screen(cell, transform=None):

@@ -16,7 +16,8 @@ BATTLE_MARKERS = ((25, 673, 135, 700), (434, 15, 566, 34), (934, 553, 978, 594))
 RESULT_MARKERS = ((435, 641, 570, 686), (244, 318, 278, 360), (727, 324, 757, 364))
 CARD_CENTERS = (107, 157, 208, 259, 310, 374, 430, 480, 531, 581, 642, 692, 742, 792, 842, 892)
 MAX_MARKER_ERROR = 32
-MAX_CARD_ERROR = 34
+MAX_CARD_ERROR = 38
+BAR_SHIFT_ANCHORS = (0, 2, 10, 13)  # Miner, Ice Golem, Heal, Ice Block (stable across 16/17/18/19-card bars)
 QUANTITY_SLOTS = frozenset((1, 2, 3, 4, 5, 11, 12, 13, 14, 15, 16))
 BRIGHT_PIXEL = [0] * 185 + [255] * 71
 COUNT_BITS = getattr(int, "bit_count", lambda value: bin(value).count("1"))
@@ -65,6 +66,34 @@ def read_quantity(image, center, templates):
     return None
 
 
+def detect_bar_shift(image, reference):
+    """Detect uniform horizontal shift (in 1000x800 px) when extra CC spells widen the centered bottom card bar."""
+    def anchor_err(dx):
+        errs = []
+        for idx in BAR_SHIFT_ANCHORS:
+            ref_x = CARD_CENTERS[idx]
+            x = ref_x + dx
+            if x - 13 < 0 or x + 13 > NORMALIZED_SIZE[0]:
+                return 999.0
+            errs.append(patch_error(image.crop((x - 13, 746, x + 13, 770)), reference.crop((ref_x - 13, 746, ref_x + 13, 770))))
+        return sum(errs) / len(errs)
+
+    err0 = anchor_err(0)
+    if err0 <= 16.0:
+        return 0
+    best_dx, best_err = 0, err0
+    for coarse in (-84, -56, -28, 28, 56):
+        e = anchor_err(coarse)
+        if e < best_err:
+            best_dx, best_err = coarse, e
+    # Fine refinement around best coarse shift
+    for cand in range(best_dx - 4, best_dx + 5):
+        e = anchor_err(cand)
+        if e < best_err:
+            best_dx, best_err = cand, e
+    return best_dx if best_err <= MAX_CARD_ERROR else 0
+
+
 def recognize(image, size, reference, battle_reference, result_reference):
     candidates = (
         ("pre_deployment", reference, DEPLOYMENT_MARKERS),
@@ -86,11 +115,26 @@ def recognize(image, size, reference, battle_reference, result_reference):
     }
     if phase in ("pre_deployment", "battle"):
         width, height = size
+        bar_dx = detect_bar_shift(image, reference)
+        result["bar_dx"] = bar_dx
         cards = []
         quantities = quantity_templates(reference, battle_reference)
-        for index, x in enumerate(CARD_CENTERS, start=1):
-            box = (x - 13, 746, x + 13, 770)
-            error = patch_error(image.crop(box), reference.crop(box))
+        for index, ref_x in enumerate(CARD_CENTERS, start=1):
+            base_x = ref_x + bar_dx
+            tmpl_patch = reference.crop((ref_x - 13, 746, ref_x + 13, 770))
+            best_x = base_x
+            if base_x - 13 < 0 or base_x + 13 > NORMALIZED_SIZE[0]:
+                error = 999.0
+            else:
+                error = patch_error(image.crop((base_x - 13, 746, base_x + 13, 770)), tmpl_patch)
+            if error > 18.0:
+                for cand_x in range(base_x - 4, base_x + 5):
+                    if cand_x == base_x or cand_x - 13 < 0 or cand_x + 13 > NORMALIZED_SIZE[0]:
+                        continue
+                    e = patch_error(image.crop((cand_x - 13, 746, cand_x + 13, 770)), tmpl_patch)
+                    if e < error:
+                        error, best_x = e, cand_x
+            x = best_x
             matches = error <= MAX_CARD_ERROR
             remaining = None
             if matches and index in QUANTITY_SLOTS:
