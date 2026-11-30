@@ -70,7 +70,23 @@ def _is_clan_chat_open(bgr: np.ndarray) -> bool:
     return float(chat_bg.mean()) > 0.65
 
 
+GAME_PACKAGE = "com.atrasis.live"
+GAME_ACTIVITY = "com.atrasis.live/com.atrasis.main.AtrasisGameApp"
+
+
+def _ensure_game_foreground(adb: list[str], label: str) -> None:
+    """Bring Atrasis Ultimate back to the foreground if Chrome or another app stole focus."""
+    out = subprocess.check_output([*adb, "shell", "dumpsys", "window"], timeout=10, text=True, errors="ignore")
+    focused = [line for line in out.splitlines() if "mCurrentFocus" in line or "mFocusedApp" in line]
+    if any(GAME_PACKAGE in line for line in focused):
+        return
+    print(f"[{label}] {GAME_PACKAGE} not in foreground -> bringing game to front...", flush=True)
+    subprocess.run([*adb, "shell", "am", "start", "-n", GAME_ACTIVITY], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(5.0)
+
+
 def _ensure_awake(adb: list[str], label: str) -> np.ndarray:
+    _ensure_game_foreground(adb, label)
     bgr = _screencap_bgr(adb)
     if _is_idle_popup(bgr):
         print(f"[{label}] Idle disconnect modal detected -> reloading game...", flush=True)
@@ -139,6 +155,7 @@ def defender_issue_challenge(def_adb: list[str], layout_slot: int) -> None:
 
 def attacker_accept_challenge(atk_adb: list[str], templates: list) -> None:
     """Have Attacker return home if needed, tap the latest red '进攻' in Clan Chat, and enter pre_deployment."""
+    _ensure_awake(atk_adb, "ATK")
     _, _, phase = read_frame(atk_adb, templates)
     if phase == "result":
         taps(atk_adb, f"input tap {RESULT_RETURN_HOME[0]} {RESULT_RETURN_HOME[1]}")
