@@ -223,7 +223,9 @@ def run_stage1(adb, args):
     print(f"[HUD] bar_dx={_HUD_BAR_DX} matched={len(available)}/16 cards", flush=True)
     hero_states = [0, 0, 0, 0]  # [Dragon, Queen, Warden, RC]
 
-    def tile_to_screen(cell, transform=None):
+    def tile_to_screen(cell, transform=None, deploy: bool = False):
+        if deploy:
+            cell = encoder.raw_lawn_map.get((int(round(cell[0])), int(round(cell[1]))), cell)
         vp = encoder.tile_to_viewport((cell[0] + 0.5, cell[1] + 0.5), transform=transform)
         return (round(float(vp[0]) * viewport[0] / VIEWPORT[0]), round(float(vp[1]) * viewport[1] / VIEWPORT[1]))
 
@@ -264,7 +266,7 @@ def run_stage1(adb, args):
         return {
             "name": name,
             "commands": [
-                {"unit": u, "slot": CARDS[u], "points": [tile_to_screen(c) for c in cells]}
+                {"unit": u, "slot": CARDS[u], "points": [tile_to_screen(c, deploy=True) for c in cells]}
                 for u, cells in unit_cells
             ],
             "status": "preview",
@@ -312,7 +314,7 @@ def run_stage1(adb, args):
     after_dragon.save(args.output / "dragon_flank.png")
     stage_card_changes(dragon_stage, image, after_dragon, viewport, templates, persist)
 
-    sx, sy = tile_to_screen(plan["dragon_flank"])
+    sx, sy = tile_to_screen(plan["dragon_flank"], deploy=True)
     dragon_seed = (sx * VIEWPORT[0] / viewport[0], sy * VIEWPORT[1] / viewport[1])
     dragon_tracker = DragonTracker(dragon_seed, pre_bgr=pre_bgr)
     ice_policy = IceBlockPolicy(args.ice_block_cooldown)
@@ -527,7 +529,7 @@ def run_stage1(adb, args):
             {
                 "unit": u,
                 "slot": CARDS[u],
-                "points": [tile_to_screen(c) for c in cells],
+                "points": [tile_to_screen(c, deploy=True) for c in cells],
                 **({"pause_after": 0.65} if u == "miner_squad" else {}),
             }
             for u, cells in (
@@ -871,7 +873,7 @@ def run_stage1(adb, args):
                             revive_attempts += 1
                     elif act.grid is not None:
                         target_vp = encoder.tile_to_viewport((act.grid[0] + 0.5, act.grid[1] + 0.5), transform=tr)
-                        px, py = tile_to_screen(act.grid, transform=tr)
+                        px, py = tile_to_screen(act.grid, transform=tr, deploy=(act.kind == "deploy"))
                         tap_gap = "0.08" if act.slot == SLOTS["totem_spell"] else "0.14"
                         taps(adb, f"input tap {sx} {sy}; sleep {tap_gap}; input tap {px} {py}")
                         card_counts[act.slot] = max(0, card_counts.get(act.slot, 0) - 1)

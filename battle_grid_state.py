@@ -346,14 +346,25 @@ class BattlefieldGridEncoder:
 
         # Ch 7: Legal outer-lawn deployment mask from normalized 1000x800 pre-deployment screenshot
         self.deployable_mask = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
+        self.raw_lawn_map: dict[tuple[int, int], tuple[int, int]] = {}
         norm_pre = pre_image.convert("RGB")
         if norm_pre.size != (1000, 800):
             norm_pre = norm_pre.resize((1000, 800))
-        cells, self.lawn_bounds = outer_lawn_cells(norm_pre, grid, padding=2)
+        cells, self.lawn_bounds = outer_lawn_cells(norm_pre, grid, padding=3)
         for col, row in cells:
             c = max(0, min(GRID_SIZE - 1, int(col)))
             r = max(0, min(GRID_SIZE - 1, int(row)))
             self.deployable_mask[r, c] = 1.0
+            # Keep the outer-most unclamped legal grass tile for each clamped border index so troop taps
+            # always land OUTSIDE the red deployment boundary rather than on outer-edge buildings!
+            prev = self.raw_lawn_map.get((c, r))
+            if prev is None:
+                self.raw_lawn_map[(c, r)] = (int(col), int(row))
+            else:
+                cur_d = abs(int(col) - c) + abs(int(row) - r)
+                prv_d = abs(prev[0] - c) + abs(prev[1] - r)
+                if cur_d > prv_d:
+                    self.raw_lawn_map[(c, r)] = (int(col), int(row))
 
         # Fallback zero-label non-defense heuristic ONLY when using an older 24-class defense-only YOLO
         if len(self.non_defense_buildings) < 10:

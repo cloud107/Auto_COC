@@ -61,12 +61,12 @@ def outer_lawn_cells(image, projection, *, padding=0):
         for column in range(-padding, GRID_SIZE + padding):
             c, r = column+.5, row+.5
             outside = math.hypot(max(left-c, c-right, 0), max(top-r, r-bottom, 0))
-            if not .70 <= outside <= 2.8:
+            if not 1.15 <= outside <= 3.2:
                 continue
             x, y = map(round, projection.grid_to_pixel(c, r))
-            if 12 <= x < width-12 and 75 <= y < height*.82:
+            if 18 <= x < width-18 and 75 <= y < height*.82:
                 fallback_cells.append((column, row))
-                if grass[y-5:y+6, x-5:x+6].mean() >= .88:
+                if grass[y-5:y+6, x-5:x+6].mean() >= .85:
                     cells.append((column, row))
     if len(cells) < 20:
         return fallback_cells, boundary
