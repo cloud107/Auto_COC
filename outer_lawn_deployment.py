@@ -71,7 +71,7 @@ def outer_lawn_cells(image, projection, *, padding=0):
         for column in range(-padding, GRID_SIZE + padding):
             c, r = column+.5, row+.5
             outside = math.hypot(max(left-c, c-right, 0), max(top-r, r-bottom, 0))
-            if not 1.25 <= outside <= 2.9:
+            if not 1.25 <= outside <= 4.3:
                 continue
             x, y = map(round, projection.grid_to_pixel(c, r))
             if 18 <= x < width-18 and 75 <= y < height*.82:
