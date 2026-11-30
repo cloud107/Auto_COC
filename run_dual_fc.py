@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from capture_realistic_layouts import read_frame, taps, wait_for_phase
+from capture_realistic_layouts import leave_battle, read_frame, taps, wait_for_phase
 from recognize_hud import BATTLE_REFERENCE, REFERENCE, RESULT_REFERENCE, normalized_image
 
 ROOT = Path(__file__).resolve().parent
@@ -153,15 +153,23 @@ def defender_issue_challenge(def_adb: list[str], layout_slot: int) -> None:
     time.sleep(1.8)
 
 
-def attacker_accept_challenge(atk_adb: list[str], templates: list) -> None:
-    """Have Attacker return home if needed, tap the latest red '进攻' in Clan Chat, and enter pre_deployment."""
+def attacker_return_home(atk_adb: list[str], templates: list) -> None:
+    """Ensure Attacker leaves any active battle/result screen cleanly back to Home Village."""
     _ensure_awake(atk_adb, "ATK")
     _, _, phase = read_frame(atk_adb, templates)
+    if phase in ("pre_deployment", "battle"):
+        print(f"[ATK] Leaving lingering {phase} screen...", flush=True)
+        leave_battle(atk_adb, templates)
+        time.sleep(1.5)
+        _, _, phase = read_frame(atk_adb, templates)
     if phase == "result":
         taps(atk_adb, f"input tap {RESULT_RETURN_HOME[0]} {RESULT_RETURN_HOME[1]}")
         time.sleep(3.5)
-    elif phase == "pre_deployment":
-        return
+
+
+def attacker_accept_challenge(atk_adb: list[str], templates: list) -> None:
+    """Have Attacker return home if needed, tap the latest red '进攻' in Clan Chat, and enter pre_deployment."""
+    attacker_return_home(atk_adb, templates)
 
     btn = None
     for attempt in range(4):
@@ -274,10 +282,7 @@ def main() -> None:
 
             # Return Attacker home cleanly so next Friendly Challenge can be accepted immediately
             try:
-                _, _, end_phase = read_frame(atk_adb, templates)
-                if end_phase == "result":
-                    taps(atk_adb, f"input tap {RESULT_RETURN_HOME[0]} {RESULT_RETURN_HOME[1]}")
-                    time.sleep(3.2)
+                attacker_return_home(atk_adb, templates)
             except Exception:
                 pass
 

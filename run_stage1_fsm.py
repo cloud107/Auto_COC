@@ -97,9 +97,6 @@ def run_stage1(adb, args):
 
     model = YOLO(str(args.weights), task="detect")
     if args.ready:
-        wait_for_phase(adb, templates, "pre_deployment")
-        zoom_out(args.zoom_result, adb=adb)
-        time.sleep(0.35)
         png, image = wait_for_phase(adb, templates, "pre_deployment")
     else:
         png, image = collect_predeployment(adb, templates, args.zoom_result, args.commands_open)
