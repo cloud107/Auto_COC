@@ -32,7 +32,8 @@ FC_START_BTN = (1472, 664)
 FC_LAYOUT_CARDS = ((320, 520), (800, 520), (1280, 520))
 FC_ARMY_ATTACK_BTN = (1524, 1072)
 RESULT_RETURN_HOME = (902, 1193)
-IDLE_RELOAD_BTN = (590, 835)
+# (515, 835) lands directly on both "重试" (disconnect) and "重新载入游戏" (idle timeout)
+IDLE_RELOAD_BTN = (515, 835)
 
 
 def _adb_cmd(adb_bin: str, serial: str) -> list[str]:
@@ -88,8 +89,10 @@ def _ensure_game_foreground(adb: list[str], label: str) -> None:
 def _ensure_awake(adb: list[str], label: str) -> np.ndarray:
     _ensure_game_foreground(adb, label)
     bgr = _screencap_bgr(adb)
-    if _is_idle_popup(bgr):
-        print(f"[{label}] Idle disconnect modal detected -> reloading game...", flush=True)
+    for attempt in range(3):
+        if not _is_idle_popup(bgr):
+            break
+        print(f"[{label}] Disconnect/idle modal detected (attempt {attempt + 1}/3) -> tapping reload...", flush=True)
         taps(adb, f"input tap {IDLE_RELOAD_BTN[0]} {IDLE_RELOAD_BTN[1]}")
         time.sleep(9.0)
         bgr = _screencap_bgr(adb)
