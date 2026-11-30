@@ -351,7 +351,7 @@ class BattlefieldGridEncoder:
         norm_pre = pre_image.convert("RGB")
         if norm_pre.size != (1000, 800):
             norm_pre = norm_pre.resize((1000, 800))
-        cells, self.lawn_bounds = outer_lawn_cells(norm_pre, grid, padding=5)
+        cells, self.lawn_bounds = outer_lawn_cells(norm_pre, grid, padding=6)
         for col, row in cells:
             c = max(0, min(GRID_SIZE - 1, int(col)))
             r = max(0, min(GRID_SIZE - 1, int(row)))
