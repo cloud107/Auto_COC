@@ -66,14 +66,13 @@ def _is_idle_popup(bgr: np.ndarray) -> bool:
 
 
 def _is_clan_chat_open(bgr: np.ndarray) -> bool:
-    """Detect whether the left Clan Chat drawer is currently open (dark warm gray panel)."""
+    """Detect whether the left Clan Chat drawer is currently open via its orange '<' close tab (x=43..48%, y=42..52%)."""
     h, w = bgr.shape[:2]
-    # Sample upper-left chat area inside the drawer (x=100..620, y=140..420)
-    panel = bgr[int(h * 0.10) : int(h * 0.30), int(w * 0.06) : int(w * 0.34)]
-    hsv = cv2.cvtColor(panel, cv2.COLOR_BGR2HSV)
-    # Clan chat background is uniform dark brownish gray (S < 35, V in 35..85)
-    chat_bg = (hsv[:, :, 1] < 38) & (hsv[:, :, 2] >= 35) & (hsv[:, :, 2] <= 90)
-    return float(chat_bg.mean()) > 0.65
+    # Bright orange '<' drawer tab sits at x=774..864, y=605..748 on 1800x1440 (invariant to chat message scroll!)
+    tab = bgr[int(h * 0.42) : int(h * 0.52), int(w * 0.43) : int(w * 0.48)]
+    hsv = cv2.cvtColor(tab, cv2.COLOR_BGR2HSV)
+    orange = (hsv[:, :, 0] >= 10) & (hsv[:, :, 0] <= 26) & (hsv[:, :, 1] >= 160) & (hsv[:, :, 2] >= 160)
+    return float(orange.mean()) > 0.35
 
 
 GAME_PACKAGE = "com.atrasis.live"
