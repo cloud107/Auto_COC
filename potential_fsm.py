@@ -375,17 +375,17 @@ HEAL_SPLASH_WEIGHTS = {
 # Defense threat weights for CC Overgrowth Spell pocket selection (7-tile radius, ~26s silence).
 OVERGROWTH_THREAT_WEIGHTS = {
     "monolith": 5.0,
-    "scattershot": 4.0,
-    "inferno_tower": 3.5,
+    "scattershot": 4.2,
+    "spell_tower": 4.2,
+    "inferno_tower": 4.0,
+    "multi_gear_tower": 3.8,
+    "ricochet_cannon": 3.6,
     "firespitter": 3.5,
     "revenge_tower": 3.2,
-    "multi_gear_tower": 3.0,
-    "ricochet_cannon": 3.0,
-    "multi_archer_tower": 2.8,
+    "multi_archer_tower": 3.0,
     "firecracker_tower": 2.8,
     "x_bow": 2.5,
     "super_wizard_tower": 2.5,
-    "spell_tower": 2.5,
     "spiky_tower": 2.0,
     "bomb_tower": 1.6,
     "wizard_tower": 1.5,
@@ -816,8 +816,18 @@ class PotentialFieldFSM:
             ):
                 rage_reason = "rage_core_push"
             if rage_reason is not None:
-                # Lead 1.8 tiles ahead of army_tile toward the core cluster centroid so Miners/Hogs sprint into Rage!
-                if core_near:
+                # Lead strongly toward alive Town Hall (or core cluster centroid) so the 5-tile Rage ring covers both
+                # the pushing army AND the Town Hall / core defenses rather than trailing behind the army!
+                th_alive = next((b for b in alive_defs if b.name == "town_hall"), None)
+                if th_alive is not None and math.hypot(
+                    float(army_tile[0] - th_alive.tile[0]), float(army_tile[1] - th_alive.tile[1])
+                ) <= 12.5:
+                    if core_near:
+                        core_c = np.mean([b.tile for b in core_near], axis=0)
+                        anchor = 0.65 * th_alive.tile + 0.35 * core_c
+                    else:
+                        anchor = th_alive.tile
+                elif core_near:
                     anchor = np.mean([b.tile for b in core_near], axis=0)
                 elif guardian_tile is not None:
                     anchor = np.asarray(guardian_tile, dtype=float)
@@ -825,7 +835,7 @@ class PotentialFieldFSM:
                     anchor = np.array([22.0, 22.0], dtype=float)
                 dv = anchor - army_tile
                 dn = float(np.linalg.norm(dv))
-                lead = (dv / dn) * min(1.8, dn * 0.5) if dn > 0.5 else np.zeros(2)
+                lead = (dv / dn) * min(3.0, max(0.0, dn - 0.5)) if dn > 0.5 else np.zeros(2)
                 gx = int(np.clip(round(float(army_tile[0] + lead[0])), 2, GRID_SIZE - 3))
                 gy = int(np.clip(round(float(army_tile[1] + lead[1])), 2, GRID_SIZE - 3))
                 _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], rage_slot)
@@ -899,12 +909,18 @@ class PotentialFieldFSM:
                     best_cand = None
                     best_score = 0.0
                     best_cnt = 0
+                    best_covered: list = []
                     for cand in cands:
                         # Strict anti-core-block safety:
                         # 1) >= 9.0t from army (never lock current fight)
                         # 2) >= 8.5t from core_anchor / alive Town Hall (NEVER lock the core we should burst with Rage+Tome!)
                         # 3) Off to the side (|perp| >= 6.5t) OR far behind core (fwd_proj >= 9.0t) so it never blocks forward pathing!
                         if math.hypot(float(cand[0] - army_tile[0]), float(cand[1] - army_tile[1])) < 9.0:
+                            continue
+                        # Also reject any candidate that overlaps a spread-out wing of our own army in Ch 4 (main_army)!
+                        cx_i = int(np.clip(round(float(cand[0])), 0, GRID_SIZE - 1))
+                        cy_i = int(np.clip(round(float(cand[1])), 0, GRID_SIZE - 1))
+                        if float(spatial[4, max(0, cy_i - 5) : cy_i + 6, max(0, cx_i - 5) : cx_i + 6].max()) >= 0.35:
                             continue
                         if math.hypot(float(cand[0] - core_anchor[0]), float(cand[1] - core_anchor[1])) < 8.5:
                             continue
@@ -916,31 +932,40 @@ class PotentialFieldFSM:
                         if perp_off < 6.5 and fwd_off < 9.0:
                             continue
                         cov_w = 0.0
-                        cov_cnt = 0
+                        cov_defs = []
                         core_overlap_penalty = 0.0
                         for b in alive_defs:
                             if math.hypot(float(b.tile[0] - cand[0]), float(b.tile[1] - cand[1])) <= 6.8:
                                 cov_w += OVERGROWTH_THREAT_WEIGHTS.get(b.name, 1.0)
-                                cov_cnt += 1
+                                cov_defs.append(b)
                                 if math.hypot(float(b.tile[0] - core_anchor[0]), float(b.tile[1] - core_anchor[1])) <= 5.5:
                                     core_overlap_penalty += 5.0
                                 if math.hypot(float(b.tile[0] - army_tile[0]), float(b.tile[1] - army_tile[1])) <= 7.8:
                                     core_overlap_penalty += 4.0
                         sc = cov_w - core_overlap_penalty
-                        if cov_cnt >= 3 and sc > best_score:
+                        if len(cov_defs) >= 3 and sc > best_score:
                             best_score = sc
-                            best_cnt = cov_cnt
+                            best_cnt = len(cov_defs)
                             best_cand = cand
+                            best_covered = cov_defs
 
                     min_threat = 6.5 if two_pockets else 9.0
-                    if best_cand is not None and best_score >= min_threat:
-                        gx = int(np.clip(round(float(best_cand[0])), 2, GRID_SIZE - 3))
-                        gy = int(np.clip(round(float(best_cand[1])), 2, GRID_SIZE - 3))
-                        _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], og_slot)
-                        self.record_spell(now, og_slot, (gx, gy))
-                        return FactorizedAction(
-                            og_slot, (gx, gy), "spell", f"{og_reason}_n{best_cnt}", self.phase, slot_mask, gmask
+                    if best_cand is not None and best_score >= min_threat and best_covered:
+                        # Timing gate: wait until the army is actually about to enter the covered pocket's firing range
+                        # (within eff_range + 3.5t) so we don't burn half of Overgrowth's 26s while still far away!
+                        min_range_margin = min(
+                            math.hypot(float(army_tile[0] - b.tile[0]), float(army_tile[1] - b.tile[1]))
+                            - max(8.0, min(float(b.outer_range) if b.outer_range > 0 else 9.5, 13.0))
+                            for b in best_covered
                         )
+                        if min_range_margin <= 3.5:
+                            gx = int(np.clip(round(float(best_cand[0])), 2, GRID_SIZE - 3))
+                            gy = int(np.clip(round(float(best_cand[1])), 2, GRID_SIZE - 3))
+                            _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], og_slot)
+                            self.record_spell(now, og_slot, (gx, gy))
+                            return FactorizedAction(
+                                og_slot, (gx, gy), "spell", f"{og_reason}_n{best_cnt}", self.phase, slot_mask, gmask
+                            )
 
         # --- 3a. Closed-loop Freeze Spell BEFORE Healing Spell so freezing a key splash tower prevents wasting Heal! ---
         freeze_slot = SLOTS["freeze_spell"]
