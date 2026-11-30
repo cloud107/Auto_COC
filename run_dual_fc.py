@@ -50,14 +50,19 @@ def _screencap_bgr(adb: list[str]) -> np.ndarray:
 
 
 def _is_idle_popup(bgr: np.ndarray) -> bool:
-    """Detect the dark '还在吗？重新载入游戏' idle disconnect modal in the screen center."""
+    """Detect the dark '还在吗？重新载入游戏' or '连接中断/重试' modal in the screen center."""
     h, w = bgr.shape[:2]
-    # Center dark box around (480..1320, 560..870) on 1800x1440 has low brightness & low saturation
-    box = bgr[int(h * 0.40) : int(h * 0.60), int(w * 0.28) : int(w * 0.72)]
-    hsv = cv2.cvtColor(box, cv2.COLOR_BGR2HSV)
-    # Dark slate modal background is ~(31, 35, 42) BGR -> low S (<45), low V (<70) over >= 75% of the center box
-    dark_slate = (hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 15) & (hsv[:, :, 2] < 75)
-    return float(dark_slate.mean()) > 0.70
+    # Sample the empty right-hand dark slate region of the modal (y=54..61%, x=46..74%) -> 100% uniform slate (30..45 BGR)
+    box = bgr[int(h * 0.54) : int(h * 0.61), int(w * 0.46) : int(w * 0.74)]
+    b_ch, g_ch, r_ch = box[:, :, 0].astype(np.int16), box[:, :, 1].astype(np.int16), box[:, :, 2].astype(np.int16)
+    # Exact modal background is cool dark slate ~(38, 33, 28) BGR with tiny channel spread and very low variance
+    is_slate = (
+        (b_ch >= 24) & (b_ch <= 58)
+        & (g_ch >= 20) & (g_ch <= 50)
+        & (r_ch >= 16) & (r_ch <= 46)
+        & (np.abs(b_ch - r_ch) <= 18)
+    )
+    return float(is_slate.mean()) > 0.85
 
 
 def _is_clan_chat_open(bgr: np.ndarray) -> bool:
