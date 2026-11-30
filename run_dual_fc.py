@@ -136,7 +136,14 @@ def _find_chat_attack_button(bgr: np.ndarray) -> tuple[int, int] | None:
 
 
 def defender_issue_challenge(def_adb: list[str], layout_slot: int) -> None:
-    """Have Defender open Friendly Challenge, pick `layout_slot` (1-indexed), and post it to Clan Chat."""
+    """Have Defender open Friendly Challenge, pick `layout_slot` (1..9), and post it to Clan Chat.
+
+    Calibrated zero-drift scroll positions on 1800x1440 (9 total slots: 1..3 Home Village, 4..9 War Base):
+      - Slots 1..3 (left wall, no scroll): x = 320, 800, 1280
+      - Slots 4..5 (1 swipe 1400->920 350ms): x = 930, 1405
+      - Slot  6    (1 slow swipe 1620->180 1000ms): x = 575
+      - Slots 7..9 (5 swipes to right wall): x = 525, 1005, 1485
+    """
     _ensure_chat_open(def_adb, "DEF")
     # Open Friendly Challenge dialog
     taps(def_adb, f"input tap {FC_GREEN_BTN[0]} {FC_GREEN_BTN[1]}")
@@ -146,13 +153,22 @@ def defender_issue_challenge(def_adb: list[str], layout_slot: int) -> None:
     time.sleep(1.4)
     if layout_slot <= 3:
         cx, cy = FC_LAYOUT_CARDS[layout_slot - 1]
+    elif layout_slot in (4, 5):
+        taps(def_adb, "input swipe 1400 520 920 520 350")
+        time.sleep(0.75)
+        cx, cy = (930, 520) if layout_slot == 4 else (1405, 520)
+    elif layout_slot == 6:
+        taps(def_adb, "input swipe 1620 520 180 520 1000")
+        time.sleep(0.80)
+        cx, cy = (575, 520)
     else:
-        # Swipe left by ~1 card width (480px) per slot past 3
-        swipes = layout_slot - 3
-        for _ in range(swipes):
-            taps(def_adb, "input swipe 1400 520 920 520 350")
-            time.sleep(0.55)
-        cx, cy = FC_LAYOUT_CARDS[2]
+        # Hard right-wall anchor for slots 7, 8, 9 (zero cumulative drift)
+        for _ in range(5):
+            taps(def_adb, "input swipe 1400 520 700 520 300")
+            time.sleep(0.35)
+        time.sleep(0.45)
+        right_cards = {7: (525, 520), 8: (1005, 520), 9: (1485, 520)}
+        cx, cy = right_cards.get(layout_slot, (1485, 520))
     taps(def_adb, f"input tap {cx} {cy}")
     time.sleep(1.1)
     # Post Friendly Challenge
