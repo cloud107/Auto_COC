@@ -274,12 +274,20 @@ def main() -> None:
                 flush=True,
             )
             t0 = time.monotonic()
-            try:
-                defender_issue_challenge(def_adb, slot)
-                attacker_accept_challenge(atk_adb, templates)
-            except Exception as exc:
-                print(f"[DUAL-FC {ep_num}/{total}] Setup error: {exc}", flush=True)
-                results.append({"episode": ep_num, "layout": slot, "round": rnd, "error": str(exc)})
+            setup_ok = False
+            last_exc = None
+            for setup_try in range(2):
+                try:
+                    defender_issue_challenge(def_adb, slot)
+                    attacker_accept_challenge(atk_adb, templates)
+                    setup_ok = True
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    print(f"[DUAL-FC {ep_num}/{total}] Setup attempt {setup_try + 1}/2 failed: {exc}", flush=True)
+                    time.sleep(2.0)
+            if not setup_ok:
+                results.append({"episode": ep_num, "layout": slot, "round": rnd, "error": str(last_exc)})
                 continue
 
             cmd = [
