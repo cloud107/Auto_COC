@@ -832,36 +832,38 @@ class PotentialFieldFSM:
                 self.record_spell(now, rage_slot, (gx, gy))
                 return FactorizedAction(rage_slot, (gx, gy), "spell", rage_reason, self.phase, slot_mask, gmask)
 
-        # --- 2c. CC Overgrowth Spell (Slot 18): isolate one back-end defense pocket while clearing core + other pocket! ---
+        # --- 2c. CC Overgrowth Spell (Slot 18): isolate a SIDE/BACK-END defense pocket, NEVER the core itself! ---
         og_slot = SLOTS["overgrowth_spell"]
         if (
             self.enable_overgrowth
             and slot_mask[og_slot]
             and army_tile is not None
-            and 13.0 <= now <= 46.0
+            and 14.0 <= now <= 46.0
             and len(alive_defs) >= 7
         ):
             base_center = np.array([22.0, 22.0], dtype=float)
             th_b = next((b for b in alive_defs if b.name == "town_hall"), None)
             th_tile = th_b.tile if th_b is not None else None
             core_anchor = th_tile if th_tile is not None else base_center
-            # Wait until main army is actually entering/engaging the core (<=12.5t from TH/center), never on the outer rim!
-            near_core = math.hypot(float(army_tile[0] - core_anchor[0]), float(army_tile[1] - core_anchor[1])) <= 12.5
+            # Wait until main army is actually entering/engaging the core (<=12.0t from TH/center), never on the outer rim!
+            near_core = math.hypot(float(army_tile[0] - core_anchor[0]), float(army_tile[1] - core_anchor[1])) <= 12.0
             if near_core:
                 fwd = core_anchor - army_tile
                 fn = float(np.linalg.norm(fwd))
                 fwd = (fwd / fn) if fn > 1.0 else np.array([0.0, -1.0], dtype=float)
                 perp = np.array([-fwd[1], fwd[0]], dtype=float)
 
-                # Only consider distant surviving defenses (>=8.0t from army AND outside the immediate core)
+                # Only consider outer/flank/back-end defenses WELL OUTSIDE the core (>=8.5t from army AND >=7.5t from core_anchor)
+                # so Overgrowth NEVER freezes the core that Warden Tome + CC Rage should burst through!
                 dist_defs = [
                     b for b in alive_defs
                     if b.name != "town_hall"
                     and not self._is_overgrown(b.tile, now)
-                    and math.hypot(float(b.tile[0] - army_tile[0]), float(b.tile[1] - army_tile[1])) >= 8.0
+                    and math.hypot(float(b.tile[0] - army_tile[0]), float(b.tile[1] - army_tile[1])) >= 8.5
+                    and math.hypot(float(b.tile[0] - core_anchor[0]), float(b.tile[1] - core_anchor[1])) >= 7.5
                 ]
-                left_defs = [b for b in dist_defs if float(np.dot(b.tile - army_tile, perp)) >= 2.0]
-                right_defs = [b for b in dist_defs if float(np.dot(b.tile - army_tile, perp)) <= -2.0]
+                left_defs = [b for b in dist_defs if float(np.dot(b.tile - core_anchor, perp)) >= 4.0]
+                right_defs = [b for b in dist_defs if float(np.dot(b.tile - core_anchor, perp)) <= -4.0]
                 left_w = sum(OVERGROWTH_THREAT_WEIGHTS.get(b.name, 1.0) for b in left_defs)
                 right_w = sum(OVERGROWTH_THREAT_WEIGHTS.get(b.name, 1.0) for b in right_defs)
                 two_pockets = (len(left_defs) >= 2 and len(right_defs) >= 2 and min(left_w, right_w) >= 4.0)
@@ -869,18 +871,18 @@ class PotentialFieldFSM:
                 chosen_pocket = None
                 og_reason = None
                 if two_pockets:
-                    # Silence the deadlier / slightly further pocket so the army finishes core + closer pocket without crossfire
+                    # Silence the deadlier / slightly further side pocket so the army finishes core + closer pocket without crossfire
                     left_dist = sum(math.hypot(float(b.tile[0] - army_tile[0]), float(b.tile[1] - army_tile[1])) for b in left_defs) / len(left_defs)
                     right_dist = sum(math.hypot(float(b.tile[0] - army_tile[0]), float(b.tile[1] - army_tile[1])) for b in right_defs) / len(right_defs)
                     if (left_w + 0.15 * left_dist) >= (right_w + 0.15 * right_dist):
                         chosen_pocket = left_defs
-                        og_reason = "overgrowth_split_left_pocket"
+                        og_reason = "overgrowth_flank_left_pocket"
                     else:
                         chosen_pocket = right_defs
-                        og_reason = "overgrowth_split_right_pocket"
-                elif now >= 20.0 and len(dist_defs) >= 5:
+                        og_reason = "overgrowth_flank_right_pocket"
+                elif now >= 20.0 and len(dist_defs) >= 4:
                     chosen_pocket = dist_defs
-                    og_reason = "overgrowth_distant_cluster"
+                    og_reason = "overgrowth_outer_cluster"
 
                 if chosen_pocket:
                     cands: list[np.ndarray] = [b.tile for b in chosen_pocket]
@@ -898,21 +900,33 @@ class PotentialFieldFSM:
                     best_score = 0.0
                     best_cnt = 0
                     for cand in cands:
-                        # Strict safety: 7-tile Overgrowth must NEVER cover the army's immediate fight or an alive Town Hall!
-                        if math.hypot(float(cand[0] - army_tile[0]), float(cand[1] - army_tile[1])) < 8.5:
+                        # Strict anti-core-block safety:
+                        # 1) >= 9.0t from army (never lock current fight)
+                        # 2) >= 8.5t from core_anchor / alive Town Hall (NEVER lock the core we should burst with Rage+Tome!)
+                        # 3) Off to the side (|perp| >= 6.5t) OR far behind core (fwd_proj >= 9.0t) so it never blocks forward pathing!
+                        if math.hypot(float(cand[0] - army_tile[0]), float(cand[1] - army_tile[1])) < 9.0:
                             continue
-                        if th_tile is not None and math.hypot(float(cand[0] - th_tile[0]), float(cand[1] - th_tile[1])) < 7.5:
+                        if math.hypot(float(cand[0] - core_anchor[0]), float(cand[1] - core_anchor[1])) < 8.5:
+                            continue
+                        if th_tile is not None and math.hypot(float(cand[0] - th_tile[0]), float(cand[1] - th_tile[1])) < 8.5:
+                            continue
+                        rel_core = cand - core_anchor
+                        perp_off = abs(float(np.dot(rel_core, perp)))
+                        fwd_off = float(np.dot(rel_core, fwd))
+                        if perp_off < 6.5 and fwd_off < 9.0:
                             continue
                         cov_w = 0.0
                         cov_cnt = 0
-                        near_army_penalty = 0.0
+                        core_overlap_penalty = 0.0
                         for b in alive_defs:
                             if math.hypot(float(b.tile[0] - cand[0]), float(b.tile[1] - cand[1])) <= 6.8:
                                 cov_w += OVERGROWTH_THREAT_WEIGHTS.get(b.name, 1.0)
                                 cov_cnt += 1
-                                if math.hypot(float(b.tile[0] - army_tile[0]), float(b.tile[1] - army_tile[1])) <= 7.5:
-                                    near_army_penalty += 3.0
-                        sc = cov_w - near_army_penalty
+                                if math.hypot(float(b.tile[0] - core_anchor[0]), float(b.tile[1] - core_anchor[1])) <= 5.5:
+                                    core_overlap_penalty += 5.0
+                                if math.hypot(float(b.tile[0] - army_tile[0]), float(b.tile[1] - army_tile[1])) <= 7.8:
+                                    core_overlap_penalty += 4.0
+                        sc = cov_w - core_overlap_penalty
                         if cov_cnt >= 3 and sc > best_score:
                             best_score = sc
                             best_cnt = cov_cnt
