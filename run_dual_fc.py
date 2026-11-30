@@ -160,10 +160,15 @@ def attacker_return_home(atk_adb: list[str], templates: list) -> None:
     """Ensure Attacker leaves any active battle/result screen cleanly back to Home Village."""
     _ensure_awake(atk_adb, "ATK")
     _, _, phase = read_frame(atk_adb, templates)
-    if phase in ("pre_deployment", "battle"):
-        print(f"[ATK] Leaving lingering {phase} screen...", flush=True)
+    if phase == "pre_deployment":
+        print("[ATK] Leaving lingering pre_deployment screen...", flush=True)
+        taps(atk_adb, "input tap 143 1238")
+        time.sleep(2.5)
+        _, _, phase = read_frame(atk_adb, templates)
+    elif phase == "battle":
+        print("[ATK] Leaving lingering battle screen...", flush=True)
         leave_battle(atk_adb, templates)
-        time.sleep(1.5)
+        time.sleep(1.8)
         _, _, phase = read_frame(atk_adb, templates)
     if phase == "result":
         taps(atk_adb, f"input tap {RESULT_RETURN_HOME[0]} {RESULT_RETURN_HOME[1]}")

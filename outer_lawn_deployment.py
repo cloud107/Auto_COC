@@ -38,12 +38,11 @@ def red_boundary(image, projection):
         if key not in edges or length > edges[key][0]:
             edges[key] = (length, coordinate)
 
-    if len(edges) != 4:
-        return None, hsv
-    bounds = tuple(edges[axis, side][1] for axis in range(2) for side in range(2))
+    defaults = {(0, 0): 0.0, (0, 1): float(GRID_SIZE), (1, 0): 0.0, (1, 1): float(GRID_SIZE)}
+    bounds = tuple(edges[axis, side][1] if (axis, side) in edges else defaults[(axis, side)] for axis in range(2) for side in range(2))
     left, right, top, bottom = bounds
     if not (35 < right-left < 47 and 35 < bottom-top < 47):
-        return None, hsv
+        return (0.0, float(GRID_SIZE), 0.0, float(GRID_SIZE)), hsv
     return bounds, hsv
 
 
@@ -51,11 +50,12 @@ def outer_lawn_cells(image, projection, *, padding=0):
     """Return grid cells and red-boundary coordinates in the normalized game frame."""
     boundary, hsv = red_boundary(np.asarray(image.convert("RGB")), projection)
     if boundary is None:
-        return [], None
+        boundary = (0.0, float(GRID_SIZE), 0.0, float(GRID_SIZE))
     left, right, top, bottom = boundary
     hue, saturation, value = cv2.split(hsv)
     grass = (hue >= 31) & (hue <= 59) & (saturation >= 85) & (value >= 112)
     cells = []
+    fallback_cells = []
     height, width = grass.shape
     for row in range(-padding, GRID_SIZE + padding):
         for column in range(-padding, GRID_SIZE + padding):
@@ -64,9 +64,12 @@ def outer_lawn_cells(image, projection, *, padding=0):
             if not .70 <= outside <= 2.8:
                 continue
             x, y = map(round, projection.grid_to_pixel(c, r))
-            if (12 <= x < width-12 and 75 <= y < height*.82
-                    and grass[y-5:y+6, x-5:x+6].mean() >= .88):
-                cells.append((column, row))
+            if 12 <= x < width-12 and 75 <= y < height*.82:
+                fallback_cells.append((column, row))
+                if grass[y-5:y+6, x-5:x+6].mean() >= .88:
+                    cells.append((column, row))
+    if len(cells) < 20:
+        return fallback_cells, boundary
     return cells, boundary
 
 
