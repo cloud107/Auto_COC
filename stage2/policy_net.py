@@ -43,7 +43,7 @@ class FactorizedBattlePolicy(nn.Module):
     def __init__(
         self,
         in_map_channels: int = 13,
-        in_vec_dim: int = 26,
+        in_vec_dim: int = 28,
         hidden_ch: int = 64,
         global_dim: int = 128,
         num_slots: int = NUM_SLOTS,

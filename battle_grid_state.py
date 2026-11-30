@@ -74,7 +74,8 @@ NON_DEFENSE_CLASSES = {
     "squad_barracks",
 }
 
-NUM_SLOTS = 16
+# 16 base army slots + 2 optional Clan Castle spells (17=CC Rage, 18=CC Overgrowth)
+NUM_SLOTS = 18
 
 
 def _defense_range(profile: dict) -> tuple[float, float]:

@@ -27,9 +27,11 @@ SLOTS = {
     "ice_block": 14,
     "poison_spell": 15,
     "revive_spell": 16,
+    "rage_spell": 17,        # Clan Castle Rage Spell
+    "overgrowth_spell": 18,  # Clan Castle Overgrowth Spell
 }
 
-SPELL_SLOTS = {11, 12, 13, 14, 15, 16}
+SPELL_SLOTS = {11, 12, 13, 14, 15, 16, 17, 18}
 HERO_SLOTS = {7, 8, 9, 10}
 
 
@@ -370,6 +372,25 @@ HEAL_SPLASH_WEIGHTS = {
     "mortar": 0.4,
 }
 
+# Defense threat weights for CC Overgrowth Spell pocket selection (7-tile radius, ~26s silence).
+OVERGROWTH_THREAT_WEIGHTS = {
+    "monolith": 5.0,
+    "scattershot": 4.0,
+    "inferno_tower": 3.5,
+    "firespitter": 3.5,
+    "revenge_tower": 3.2,
+    "multi_gear_tower": 3.0,
+    "ricochet_cannon": 3.0,
+    "multi_archer_tower": 2.8,
+    "firecracker_tower": 2.8,
+    "x_bow": 2.5,
+    "super_wizard_tower": 2.5,
+    "spell_tower": 2.5,
+    "spiky_tower": 2.0,
+    "bomb_tower": 1.6,
+    "wizard_tower": 1.5,
+}
+
 
 @dataclass
 class PotentialFieldFSM:
@@ -384,6 +405,8 @@ class PotentialFieldFSM:
     enable_rc_ability: bool = False
     enable_cleanup: bool = False
     enable_revive: bool = False
+    enable_rage: bool = True
+    enable_overgrowth: bool = True
     phase: str = field(default="SCOUT_AND_FUNNEL", init=False)
     plan: dict | None = field(default=None, init=False)
     entry_center: tuple[float, float] | None = field(default=None, init=False)
@@ -438,6 +461,26 @@ class PotentialFieldFSM:
                 "slot": slot, "tile": np.asarray(tile, dtype=float),
                 "radius": 3.5, "duration": 5.5, "end": now + 5.5,
             })
+        elif slot == SLOTS["rage_spell"]:
+            self.active_spells.append({
+                "slot": slot, "tile": np.asarray(tile, dtype=float),
+                "radius": 5.0, "duration": 18.0, "end": now + 18.0,
+            })
+        elif slot == SLOTS["overgrowth_spell"]:
+            self.active_spells.append({
+                "slot": slot, "tile": np.asarray(tile, dtype=float),
+                "radius": 7.0, "duration": 26.0, "end": now + 26.0,
+            })
+
+    def _is_overgrown(self, tile: np.ndarray, now: float) -> bool:
+        """Return True if `tile` is currently silenced/invisible inside an active CC Overgrowth Spell."""
+        og_slot = SLOTS["overgrowth_spell"]
+        return any(
+            sp["slot"] == og_slot
+            and now < sp["end"]
+            and math.hypot(float(tile[0]) - float(sp["tile"][0]), float(tile[1]) - float(sp["tile"][1])) <= 7.2
+            for sp in self.active_spells
+        )
 
     def _update_hero_hp_drop(self, now: float, slot: int, hp: float | None) -> tuple[float | None, float]:
         """Track rolling 1.6s HUD HP history for a hero and return (current_hp, recent_drop)."""
@@ -750,6 +793,145 @@ class PotentialFieldFSM:
                     reason = "core_timely_tome"
                 return FactorizedAction(warden_slot, None, "hero_ability", reason, self.phase, slot_mask, None)
 
+        # --- 2b. CC Rage Spell (Slot 17): pair with Grand Warden Eternal Tome in the core to melt heavy defenses! ---
+        rage_slot = SLOTS["rage_spell"]
+        if self.enable_rage and slot_mask[rage_slot] and army_tile is not None:
+            tome_just_fired = (now < self.warden_tome_end) and ((now - (self.warden_tome_end - 7.5)) <= 4.5)
+            core_near = [
+                b for b in alive_defs
+                if (b.is_core or b.name == "town_hall")
+                and not self._is_overgrown(b.tile, now)
+                and math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1]) <= 8.5
+            ]
+            th_or_heavy_near = any(
+                b.name in ("town_hall", "monolith", "scattershot", "inferno_tower", "firespitter")
+                for b in core_near
+            )
+            rage_reason = None
+            if tome_just_fired and (len(core_near) >= 1 or now >= 8.0):
+                rage_reason = "rage_with_warden_tome"
+            elif now >= 15.0 and (
+                len(core_near) >= 3
+                or (th_or_heavy_near and len(core_near) >= 2 and hero_states[2] != 1)
+            ):
+                rage_reason = "rage_core_push"
+            if rage_reason is not None:
+                # Lead 1.8 tiles ahead of army_tile toward the core cluster centroid so Miners/Hogs sprint into Rage!
+                if core_near:
+                    anchor = np.mean([b.tile for b in core_near], axis=0)
+                elif guardian_tile is not None:
+                    anchor = np.asarray(guardian_tile, dtype=float)
+                else:
+                    anchor = np.array([22.0, 22.0], dtype=float)
+                dv = anchor - army_tile
+                dn = float(np.linalg.norm(dv))
+                lead = (dv / dn) * min(1.8, dn * 0.5) if dn > 0.5 else np.zeros(2)
+                gx = int(np.clip(round(float(army_tile[0] + lead[0])), 2, GRID_SIZE - 3))
+                gy = int(np.clip(round(float(army_tile[1] + lead[1])), 2, GRID_SIZE - 3))
+                _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], rage_slot)
+                self.record_spell(now, rage_slot, (gx, gy))
+                return FactorizedAction(rage_slot, (gx, gy), "spell", rage_reason, self.phase, slot_mask, gmask)
+
+        # --- 2c. CC Overgrowth Spell (Slot 18): isolate one back-end defense pocket while clearing core + other pocket! ---
+        og_slot = SLOTS["overgrowth_spell"]
+        if (
+            self.enable_overgrowth
+            and slot_mask[og_slot]
+            and army_tile is not None
+            and 9.0 <= now <= 46.0
+            and len(alive_defs) >= 7
+        ):
+            base_center = np.array([22.0, 22.0], dtype=float)
+            near_core = (math.hypot(float(army_tile[0] - 22.0), float(army_tile[1] - 22.0)) <= 16.5) or (
+                now >= 13.0 and pushed_deep
+            )
+            if near_core:
+                th_b = next((b for b in alive_defs if b.name == "town_hall"), None)
+                th_tile = th_b.tile if th_b is not None else None
+                fwd_target = th_tile if th_tile is not None else base_center
+                fwd = fwd_target - army_tile
+                fn = float(np.linalg.norm(fwd))
+                fwd = (fwd / fn) if fn > 1.0 else np.array([0.0, -1.0], dtype=float)
+                perp = np.array([-fwd[1], fwd[0]], dtype=float)
+
+                # Only consider distant surviving defenses (>=8.0t from army) so we never freeze the army's active targets
+                dist_defs = [
+                    b for b in alive_defs
+                    if not self._is_overgrown(b.tile, now)
+                    and math.hypot(float(b.tile[0] - army_tile[0]), float(b.tile[1] - army_tile[1])) >= 8.0
+                ]
+                left_defs = [b for b in dist_defs if float(np.dot(b.tile - army_tile, perp)) >= 1.5]
+                right_defs = [b for b in dist_defs if float(np.dot(b.tile - army_tile, perp)) <= -1.5]
+                left_w = sum(OVERGROWTH_THREAT_WEIGHTS.get(b.name, 1.0) for b in left_defs)
+                right_w = sum(OVERGROWTH_THREAT_WEIGHTS.get(b.name, 1.0) for b in right_defs)
+                two_pockets = (len(left_defs) >= 2 and len(right_defs) >= 2 and min(left_w, right_w) >= 4.0)
+
+                chosen_pocket = None
+                og_reason = None
+                if two_pockets:
+                    # Silence the deadlier / slightly further pocket so the army finishes core + closer pocket without crossfire
+                    left_dist = sum(math.hypot(float(b.tile[0] - army_tile[0]), float(b.tile[1] - army_tile[1])) for b in left_defs) / len(left_defs)
+                    right_dist = sum(math.hypot(float(b.tile[0] - army_tile[0]), float(b.tile[1] - army_tile[1])) for b in right_defs) / len(right_defs)
+                    if (left_w + 0.15 * left_dist) >= (right_w + 0.15 * right_dist):
+                        chosen_pocket = left_defs
+                        og_reason = "overgrowth_split_left_pocket"
+                    else:
+                        chosen_pocket = right_defs
+                        og_reason = "overgrowth_split_right_pocket"
+                elif now >= 18.0 and len(dist_defs) >= 5:
+                    chosen_pocket = dist_defs
+                    og_reason = "overgrowth_distant_cluster"
+
+                if chosen_pocket:
+                    cands: list[np.ndarray] = [b.tile for b in chosen_pocket]
+                    ws = np.array([OVERGROWTH_THREAT_WEIGHTS.get(b.name, 1.0) for b in chosen_pocket], dtype=float)
+                    cands.append(np.average([b.tile for b in chosen_pocket], axis=0, weights=ws))
+                    for i in range(min(len(chosen_pocket), 8)):
+                        for j in range(i + 1, min(len(chosen_pocket), 8)):
+                            if math.hypot(
+                                float(chosen_pocket[i].tile[0] - chosen_pocket[j].tile[0]),
+                                float(chosen_pocket[i].tile[1] - chosen_pocket[j].tile[1]),
+                            ) <= 13.0:
+                                cands.append(0.5 * (chosen_pocket[i].tile + chosen_pocket[j].tile))
+
+                    best_cand = None
+                    best_score = 0.0
+                    best_cnt = 0
+                    for cand in cands:
+                        # Strict safety: 7-tile Overgrowth must NEVER cover the army's immediate fight or active TH target!
+                        if math.hypot(float(cand[0] - army_tile[0]), float(cand[1] - army_tile[1])) < 8.2:
+                            continue
+                        if (
+                            th_tile is not None
+                            and math.hypot(float(th_tile[0] - army_tile[0]), float(th_tile[1] - army_tile[1])) <= 10.0
+                            and math.hypot(float(cand[0] - th_tile[0]), float(cand[1] - th_tile[1])) < 7.2
+                        ):
+                            continue
+                        cov_w = 0.0
+                        cov_cnt = 0
+                        near_army_penalty = 0.0
+                        for b in alive_defs:
+                            if math.hypot(float(b.tile[0] - cand[0]), float(b.tile[1] - cand[1])) <= 6.8:
+                                cov_w += OVERGROWTH_THREAT_WEIGHTS.get(b.name, 1.0)
+                                cov_cnt += 1
+                                if math.hypot(float(b.tile[0] - army_tile[0]), float(b.tile[1] - army_tile[1])) <= 7.2:
+                                    near_army_penalty += 3.0
+                        sc = cov_w - near_army_penalty
+                        if cov_cnt >= 3 and sc > best_score:
+                            best_score = sc
+                            best_cnt = cov_cnt
+                            best_cand = cand
+
+                    min_threat = 6.5 if two_pockets else 9.0
+                    if best_cand is not None and best_score >= min_threat:
+                        gx = int(np.clip(round(float(best_cand[0])), 2, GRID_SIZE - 3))
+                        gy = int(np.clip(round(float(best_cand[1])), 2, GRID_SIZE - 3))
+                        _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], og_slot)
+                        self.record_spell(now, og_slot, (gx, gy))
+                        return FactorizedAction(
+                            og_slot, (gx, gy), "spell", f"{og_reason}_n{best_cnt}", self.phase, slot_mask, gmask
+                        )
+
         # --- 3a. Closed-loop Freeze Spell BEFORE Healing Spell so freezing a key splash tower prevents wasting Heal! ---
         freeze_slot = SLOTS["freeze_spell"]
         if self.enable_freeze and slot_mask[freeze_slot] and army_tile is not None:
@@ -757,7 +939,7 @@ class PotentialFieldFSM:
             best_prio = 0.0
             for b in state.get("alive_buildings", []):
                 prio = FREEZE_PRIORITY_DEFENSES.get(b.name, 0.0)
-                if prio <= 0 or float(getattr(b, "hp_frac", 1.0)) < 0.25:
+                if prio <= 0 or float(getattr(b, "hp_frac", 1.0)) < 0.25 or self._is_overgrown(b.tile, now):
                     continue
                 dist = math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1])
                 eff_range = b.outer_range if b.outer_range > 0 else 8.0
@@ -796,10 +978,11 @@ class PotentialFieldFSM:
             if primary.get("source") == "health_bars" and len(bars) >= 3:
                 alive = alive_defs
                 freeze_slot_id = SLOTS["freeze_spell"]
-                # Exclude defenses currently frozen by an active Freeze Spell from splash_score!
+                # Exclude defenses currently frozen by an active Freeze or Overgrowth Spell from splash_score!
                 unfrozen_alive = [
                     b for b in alive
-                    if not any(
+                    if not self._is_overgrown(b.tile, now)
+                    and not any(
                         sp["slot"] == freeze_slot_id
                         and math.hypot(b.tile[0] - sp["tile"][0], b.tile[1] - sp["tile"][1]) <= 3.6
                         for sp in self.active_spells
@@ -1079,6 +1262,15 @@ class PotentialFieldFSM:
                     return FactorizedAction(
                         poison_slot, (gx, gy), "spell", f"endgame_poison_{p_lbl}", self.phase, slot_mask, gmask
                     )
+
+            # 6d2. Leftover CC Rage Spell near endgame (never dump Overgrowth late — freezing last buildings causes time-fail!)
+            if self.enable_rage and slot_mask[rage_slot] and army_tile is not None and (len(alive_defs) >= 1 or now >= 55.0):
+                gx = int(np.clip(round(float(army_tile[0])), 2, GRID_SIZE - 3))
+                gy = int(np.clip(round(float(army_tile[1])), 2, GRID_SIZE - 3))
+                _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], rage_slot)
+                self.record_spell(now, rage_slot, (gx, gy))
+                self.last_endgame_dump_at = now
+                return FactorizedAction(rage_slot, (gx, gy), "spell", "endgame_rage", self.phase, slot_mask, gmask)
 
             # 6e. Unspent RC / Warden abilities near endgame (still respecting stagger!)
             if self.enable_rc_ability and hero_states[3] == 1 and now >= self.warden_tome_end and (len(alive_defs) >= 1 or now >= 55.0):

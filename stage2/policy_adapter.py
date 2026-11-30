@@ -34,10 +34,10 @@ class Stage2PolicyAgent:
         cfg = ckpt.get("config", {})
         self.model = FactorizedBattlePolicy(
             in_map_channels=cfg.get("in_map_channels", 13),
-            in_vec_dim=cfg.get("in_vec_dim", 26),
+            in_vec_dim=cfg.get("in_vec_dim", 28),
             hidden_ch=cfg.get("hidden_ch", 64),
             global_dim=cfg.get("global_dim", 128),
-            num_slots=cfg.get("num_slots", 16),
+            num_slots=cfg.get("num_slots", 18),
         ).to(self.device)
         self.model.load_state_dict(ckpt["model_state"])
         self.model.eval()
@@ -107,11 +107,15 @@ class Stage2PolicyAgent:
         s_map_np = np.concatenate([spatial.astype(np.float32), extra], axis=0)[None, ...]
         hps = hero_hps or {}
         hp_vec = np.array([float(hps.get(s, 0.0)) for s in (7, 8, 9, 10)], dtype=np.float32)
-        s_vec_np = np.concatenate([state["global"].astype(np.float32), hp_vec], axis=0)[None, ...]
+        g_vec = state["global"].astype(np.float32)
+        if self.model.in_vec_dim == 26 and len(g_vec) == 24:
+            g_vec = np.concatenate([g_vec[:18], g_vec[20:]], axis=0)
+        s_vec_np = np.concatenate([g_vec, hp_vec], axis=0)[None, ...]
+        sm_use = slot_mask[: self.model.num_slots + 1]
 
         s_map_t = torch.from_numpy(s_map_np).to(self.device)
         s_vec_t = torch.from_numpy(s_vec_np).to(self.device)
-        slot_mask_t = torch.from_numpy(slot_mask[None, ...]).to(self.device)
+        slot_mask_t = torch.from_numpy(sm_use[None, ...]).to(self.device)
 
         def grid_mask_fn(chosen_slot: int) -> torch.Tensor:
             _, gm = compute_action_masks(card_counts, hero_states, spatial[7], chosen_slot)

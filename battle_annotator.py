@@ -22,6 +22,8 @@ SLOT_LABELS = {
     14: "ICE BLOCK",
     15: "POISON SPELL",
     16: "REVIVE SPELL",
+    17: "CC RAGE",
+    18: "CC OVERGROWTH",
 }
 
 TRACK_COLORS = {

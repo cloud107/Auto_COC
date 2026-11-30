@@ -146,6 +146,33 @@ def recognize(image, size, reference, battle_reference, result_reference):
                 "remaining": remaining,
                 "appearance_error": round(error, 2),
             })
+        # Detect Clan Castle spells to the right of Slot 16 (Totem): Slot 17=CC Rage (purple), Slot 18=CC Overgrowth (green-gold)
+        slot16_x = CARD_CENTERS[15] + bar_dx
+        found_cc_slots = set()
+        for cc_offset in (62, 112):
+            cx = slot16_x + cc_offset
+            if cx + 13 > NORMALIZED_SIZE[0]:
+                continue
+            patch = image.crop((cx - 13, 742, cx + 13, 778))
+            mean_r, mean_g, mean_b = ImageStat.Stat(patch).mean[:3]
+            brightness = (mean_r + mean_g + mean_b) / 3.0
+            if brightness < 95.0:
+                continue  # dark grass / empty bar space
+            cc_slot = None
+            if (mean_b - mean_g) >= 18.0 and mean_b >= 125.0 and 17 not in found_cc_slots:
+                cc_slot = 17  # CC Rage Spell (purple bottle)
+            elif (mean_g - mean_b) >= 10.0 and (mean_r + mean_g) * 0.5 >= 120.0 and 18 not in found_cc_slots:
+                cc_slot = 18  # CC Overgrowth Spell (green-gold roots bottle)
+            if cc_slot is not None:
+                found_cc_slots.add(cc_slot)
+                rem_cc = read_quantity(image, cx, quantities)
+                cards.append({
+                    "slot": cc_slot,
+                    "center": [round(cx * width / 1000), round(760 * height / 800)],
+                    "matches_reference": True,
+                    "remaining": rem_cc if rem_cc is not None else 1,
+                    "appearance_error": 0.0,
+                })
         result["reference_cards_matched"] = sum(card["matches_reference"] for card in cards)
         result["cards"] = cards
     return result

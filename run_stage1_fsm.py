@@ -218,9 +218,13 @@ def run_stage1(adb, args):
     global _HUD_BAR_DX
     _HUD_BAR_DX = int(hud.get("bar_dx", 0))
     available = {c["slot"]: c for c in hud.get("cards", []) if c["matches_reference"]}
-    _default_counts = {1: 4, 2: 2, 3: 2, 4: 2, 5: 2, 6: 1, 7: 1, 8: 1, 9: 1, 10: 1, 11: 2, 12: 1, 13: 1, 14: 2, 15: 1, 16: 1}
+    _default_counts = {
+        1: 4, 2: 2, 3: 2, 4: 2, 5: 2, 6: 1, 7: 1, 8: 1, 9: 1, 10: 1,
+        11: 2, 12: 1, 13: 1, 14: 2, 15: 1, 16: 1, 17: 1, 18: 1,
+    }
     card_counts = {slot: (c["remaining"] or _default_counts.get(slot, 1)) for slot, c in available.items()}
-    print(f"[HUD] bar_dx={_HUD_BAR_DX} matched={len(available)}/16 cards", flush=True)
+    cc_found = [s for s in (17, 18) if s in available]
+    print(f"[HUD] bar_dx={_HUD_BAR_DX} matched={len(available)} cards cc_spells={cc_found}", flush=True)
     hero_states = [0, 0, 0, 0]  # [Dragon, Queen, Warden, RC]
 
     def tile_to_screen(cell, transform=None, deploy: bool = False):
@@ -824,7 +828,7 @@ def run_stage1(adb, args):
                     fallen_hero_slot=fallen_target, live_guardian_tile=live_guardian_tile,
                     active_spells=fsm.active_spells, hero_hps=hero_hps, phase=fsm.phase,
                 )
-                if act.slot in (SLOTS["healing_spell"], SLOTS["freeze_spell"]) and act.grid is not None:
+                if act.slot in (SLOTS["healing_spell"], SLOTS["freeze_spell"], SLOTS["rage_spell"], SLOTS["overgrowth_spell"]) and act.grid is not None:
                     fsm.record_spell(elapsed_main, act.slot, act.grid)
             else:
                 act = fsm.step(

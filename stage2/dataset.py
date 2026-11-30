@@ -11,10 +11,11 @@ import torch
 from torch.utils.data import Dataset, WeightedRandomSampler
 
 GRID_SIZE = 44
-NUM_SLOTS = 16
-# Slots whose action specifies a 44x44 map tile (deployable troops + spells; excludes 0=noop, heroes 7..10 abilities,
-# and HUD-portrait revive where a_grid[1] < 0)
-SPATIAL_ACTION_SLOTS = frozenset({1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16})
+NUM_SLOTS = 18
+GLOBAL_VEC_DIM = 24  # 2 (time, dest) + 18 (card_counts) + 4 (hero_states)
+# Slots whose action specifies a 44x44 map tile (deployable troops + spells incl. CC Rage 17 & Overgrowth 18;
+# excludes 0=noop, heroes 7..10 abilities, and HUD-portrait revive where a_grid[1] < 0)
+SPATIAL_ACTION_SLOTS = frozenset({1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16, 17, 18})
 
 
 def episode_return(final_destruction: int | float | None, final_stars: int | float | None) -> float:
@@ -98,10 +99,16 @@ class BattleTrajectoryDataset(Dataset):
             try:
                 data = np.load(path, allow_pickle=False)
                 s_sp = data["S_spatial"].astype(np.float16)  # (T, 8, 44, 44) stored in fp16 to halve host RAM
-                s_gl = data["S_global"].astype(np.float32)   # (T, 22)
+                s_gl = data["S_global"].astype(np.float32)   # (T, 22) legacy or (T, 24) with CC spells
                 if len(s_sp) == 0:
                     continue
                 t_len = len(s_sp)
+                if s_gl.shape[1] < GLOBAL_VEC_DIM:
+                    # Legacy 16-slot layout: [time, dest, counts(16), hero_states(4)] -> insert 2 zeros for CC slots 17..18
+                    s_gl = np.concatenate(
+                        [s_gl[:, :18], np.zeros((t_len, GLOBAL_VEC_DIM - s_gl.shape[1]), dtype=np.float32), s_gl[:, 18:]],
+                        axis=1,
+                    )
                 if "S_extra" in data:
                     s_ex = data["S_extra"].astype(np.float16)
                 else:
@@ -112,6 +119,9 @@ class BattleTrajectoryDataset(Dataset):
                     h_hp = np.zeros((t_len, 4), dtype=np.float32)
 
                 slot_mask = data["slot_mask"].astype(bool)
+                if slot_mask.shape[1] < NUM_SLOTS + 1:
+                    pad_w = (NUM_SLOTS + 1) - slot_mask.shape[1]
+                    slot_mask = np.concatenate([slot_mask, np.zeros((t_len, pad_w), dtype=bool)], axis=1)
                 grid_mask = data["grid_mask"].astype(bool)
                 a_slot = data["a_slot"].astype(np.int64)
                 a_grid = data["a_grid"].astype(np.int64)
