@@ -60,7 +60,7 @@ def read_result(image, work_dir):
     crop = image.crop(RESULT_NUMBER_BOX)
     pixels = list(crop.get_flattened_data() if hasattr(crop, "get_flattened_data") else crop.getdata())
     estimates = []
-    for index, threshold in enumerate((135, 138, 125)):
+    for index, threshold in enumerate((135, 138, 125, 145, 155)):
         mask = Image.new("L", crop.size)
         mask.putdata([
             0 if g > threshold and g > r + 12 and g > b + 55 else 255
@@ -83,6 +83,10 @@ def read_result(image, work_dir):
         estimates.append(val)
         if index == 1 and estimates[0] is not None and estimates[0] == estimates[1]:
             return estimates[0]
+        if index >= 2 and val is not None and estimates.count(val) >= 2:
+            return val
+        if index >= 3 and val is not None:
+            return val
     valid = [v for v in estimates if v is not None]
     if not valid:
         return 100 if read_stars(image) == 3 else None

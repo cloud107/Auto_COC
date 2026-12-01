@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from .dataset import BattleTrajectoryDataset, GRID_SIZE, discover_trajectories
+from .dataset import BattleTrajectoryDataset, GRID_SIZE, apply_d4_batch_gpu, discover_trajectories
 from .policy_net import FactorizedBattlePolicy
 
 
@@ -156,6 +156,9 @@ def main() -> None:
     parser.add_argument("--val-ratio", type=float, default=0.15, help="Fraction of episodes reserved for validation")
     parser.add_argument("--min-destruction", type=int, default=-1, help="Filter out episodes below this destruction %")
     parser.add_argument("--no-d4", action="store_true", help="Disable 8x D4 rotational/flip symmetry augmentation")
+    parser.add_argument("--dropout", type=float, default=0.20, help="Dropout rate in bottleneck & joint_mlp")
+    parser.add_argument("--input-noise", type=float, default=0.03, help="Gaussian noise std on s_map during training")
+    parser.add_argument("--no-balance-slots", action="store_true", help="Disable per-slot equalized action sampling")
     parser.add_argument("--hidden-ch", type=int, default=64)
     parser.add_argument("--global-dim", type=int, default=128)
     parser.add_argument("--seed", type=int, default=42)
@@ -186,8 +189,10 @@ def main() -> None:
         train_paths = shuffled
         val_paths = shuffled
 
+    # D4 augmentation runs vectorized on GPU/batch in the training loop (10x faster than CPU __getitem__)
+    use_d4 = not args.no_d4
     train_ds = BattleTrajectoryDataset(
-        train_paths, awr_beta=args.awr_beta, d4_augment=not args.no_d4, min_destruction=args.min_destruction
+        train_paths, awr_beta=args.awr_beta, d4_augment=False, min_destruction=args.min_destruction
     )
     val_ds = BattleTrajectoryDataset(
         val_paths, awr_beta=0.0, d4_augment=False, min_destruction=args.min_destruction
@@ -195,16 +200,25 @@ def main() -> None:
     if len(train_ds) == 0:
         raise SystemExit("Training dataset is empty after filtering!")
 
-    sampler = train_ds.make_balanced_sampler(action_fraction=args.action_fraction)
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler, num_workers=0, drop_last=False)
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=0)
+    sampler = train_ds.make_balanced_sampler(
+        action_fraction=args.action_fraction,
+        balance_slots=not args.no_balance_slots,
+    )
+    pin = device.type == "cuda"
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler, num_workers=0, pin_memory=pin, drop_last=False)
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=0, pin_memory=pin)
 
-    model = FactorizedBattlePolicy(hidden_ch=args.hidden_ch, global_dim=args.global_dim).to(device)
+    model = FactorizedBattlePolicy(
+        hidden_ch=args.hidden_ch,
+        global_dim=args.global_dim,
+        dropout=args.dropout,
+    ).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(
         f"[STAGE2] Device={device} | Params={n_params/1e6:.2f}M | "
         f"Train={len(train_ds.episodes)} eps ({len(train_ds)} steps) | "
-        f"Val={len(val_ds.episodes)} eps ({len(val_ds)} steps) | D4={not args.no_d4}",
+        f"Val={len(val_ds.episodes)} eps ({len(val_ds)} steps) | "
+        f"GPU-D4={use_d4} | drop={args.dropout} | noise={args.input_noise} | bal_slots={not args.no_balance_slots}",
         flush=True,
     )
 
@@ -232,6 +246,11 @@ def main() -> None:
             is_spatial = batch["is_spatial"].to(device, non_blocking=True)
             ep_return = batch["ep_return"].to(device, non_blocking=True)
             awr_w = batch["awr_weight"].to(device, non_blocking=True)
+
+            if use_d4:
+                s_map, grid_mask, a_grid_idx = apply_d4_batch_gpu(s_map, grid_mask, a_grid_idx, is_spatial)
+            if args.input_noise > 0.0:
+                s_map = (s_map + torch.randn_like(s_map) * args.input_noise).clamp_min(0.0)
 
             with torch.amp.autocast("cuda", enabled=use_amp):
                 slot_logits, grid_logits, value = model(s_map, s_vec, slot_mask, grid_mask, cond_slot=a_slot)

@@ -47,6 +47,7 @@ class FactorizedBattlePolicy(nn.Module):
         hidden_ch: int = 64,
         global_dim: int = 128,
         num_slots: int = NUM_SLOTS,
+        dropout: float = 0.0,
     ):
         super().__init__()
         self.in_map_channels = in_map_channels
@@ -54,6 +55,9 @@ class FactorizedBattlePolicy(nn.Module):
         self.hidden_ch = hidden_ch
         self.global_dim = global_dim
         self.num_slots = num_slots
+        self.dropout_p = float(dropout)
+        self.spatial_drop = nn.Dropout2d(p=min(0.25, self.dropout_p * 0.7)) if self.dropout_p > 0.0 else nn.Identity()
+        self.feat_drop = nn.Dropout(p=self.dropout_p) if self.dropout_p > 0.0 else nn.Identity()
 
         # Fixed CoordConv (x, y in [-1, 1]) registered as buffer so it moves automatically with .to(device)
         ys = torch.linspace(-1.0, 1.0, GRID_SIZE).view(1, 1, GRID_SIZE, 1).expand(1, 1, GRID_SIZE, GRID_SIZE)
@@ -121,7 +125,7 @@ class FactorizedBattlePolicy(nn.Module):
 
         f1 = self.enc1(self.stem(x), g_emb)                       # (B, C, 44, 44)
         f2 = self.enc2(F.silu(self.down1(f1)), g_emb)             # (B, 2C, 22, 22)
-        fb = self.bottleneck(F.silu(self.down2(f2)), g_emb)       # (B, 2C, 11, 11)
+        fb = self.spatial_drop(self.bottleneck(F.silu(self.down2(f2)), g_emb))  # (B, 2C, 11, 11)
 
         u2 = F.interpolate(fb, size=f2.shape[-2:], mode="bilinear", align_corners=False)
         d2 = self.dec2(F.silu(self.up2(torch.cat([u2, f2], dim=1))), g_emb)
@@ -130,7 +134,7 @@ class FactorizedBattlePolicy(nn.Module):
 
         pool_avg = fb.mean(dim=(2, 3))                            # (B, 2C)
         pool_max = fb.amax(dim=(2, 3))                            # (B, 2C)
-        joint_z = self.joint_mlp(torch.cat([g_emb, pool_avg, pool_max], dim=-1))
+        joint_z = self.feat_drop(self.joint_mlp(torch.cat([g_emb, pool_avg, pool_max], dim=-1)))
         return f_map, joint_z, g_emb
 
     def forward(
