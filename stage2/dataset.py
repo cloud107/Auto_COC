@@ -137,6 +137,16 @@ class BattleTrajectoryDataset(Dataset):
                     dest_eff = float(dest)
                 ret = episode_return(dest_eff, stars if stars >= 0 else None)
 
+                # Guard against pre-fix recordings where fsm.step() appended the just-cast Heal (slot 11)
+                # or Freeze (slot 12) to active_spells BEFORE recorder.add() splatted s_ex[:, 3] / s_ex[:, 4].
+                # Replacing the action frame's channel with t-1 restores the exact pre-action state!
+                s_ex = s_ex.copy()
+                for t_i in range(t_len):
+                    if a_slot[t_i] == 11:
+                        s_ex[t_i, 3] = s_ex[t_i - 1, 3] if t_i > 0 else 0.0
+                    elif a_slot[t_i] == 12:
+                        s_ex[t_i, 4] = s_ex[t_i - 1, 4] if t_i > 0 else 0.0
+
                 s_map = np.concatenate([s_sp, s_ex], axis=1)   # (T, 13, 44, 44)
                 s_vec = np.concatenate([s_gl, h_hp], axis=1)   # (T, 26)
                 ep_idx = len(self.episodes)

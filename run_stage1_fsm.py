@@ -820,6 +820,7 @@ def run_stage1(adb, args):
                 SLOTS["grand_warden"]: warden_hud_hp,
                 SLOTS["royal_champion"]: rc_hud_hp,
             }
+            pre_active_spells = list(fsm.active_spells)
             if stage2_agent is not None:
                 fsm.active_spells = [sp for sp in fsm.active_spells if elapsed_main < sp["end"]]
                 act = stage2_agent.step(
@@ -843,7 +844,7 @@ def run_stage1(adb, args):
                     army_groups=groups,
                     live_guardian_tile=live_guardian_tile,
                     enemy_hero_tiles=enemy_tiles,
-                    active_spells=fsm.active_spells,
+                    active_spells=pre_active_spells,
                     hero_hps=hero_hps,
                 )
             if clean_dir is not None and (elapsed_main - last_clean_save) >= 1.5:
