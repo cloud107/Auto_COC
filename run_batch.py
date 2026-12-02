@@ -95,6 +95,20 @@ def main():
         if idx < args.episodes:
             time.sleep(args.cooldown)
 
+    if any((Path(r["dir"]) / "run.json").exists() for r in results if "dir" in r):
+        try:
+            from plot_army_hp import save_batch_summary_grid
+
+            grid_path = save_batch_summary_grid(
+                args.out_root,
+                out_path=args.out_root / "summary_grid.png",
+                title=f"Army HP Summary - {args.out_root.name}",
+            )
+            if grid_path is not None:
+                print(f"[PLOT] Saved batch summary grid -> {grid_path}", flush=True)
+        except Exception as exc:
+            print(f"[PLOT] Warning: failed to save batch summary_grid.png: {exc}", flush=True)
+
     print(f"\nBatch complete! Summary written to {summary_path}", flush=True)
 
 

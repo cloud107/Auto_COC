@@ -627,6 +627,9 @@ def run_stage1(adb, args):
             clean_dir.mkdir(parents=True, exist_ok=True)
         last_clean_save = -99.0
         clean_idx = 0
+        army_hp_trace: list[dict] = []
+        army_mass_raw: list[float] = []
+        last_hp_trace_t = -99.0
         for sample in frames:
             ts, img, frame, phase, capture_ms, source = sample
             if ts - finished >= 150:
@@ -847,6 +850,23 @@ def run_stage1(adb, args):
                     active_spells=pre_active_spells,
                     hero_hps=hero_hps,
                 )
+            # Record compact live main-army HP telemetry (always active, even with --no-record-bc)
+            if (elapsed_main - last_hp_trace_t) >= 0.20 or act.slot != 0:
+                last_hp_trace_t = elapsed_main
+                hm = groups[0].get("hp_mass", {}) if groups else {}
+                bc = hm.get("bar_counts", {})
+                raw_army_mass = float(state["spatial"][4].sum())
+                dest_est = float(np.clip(state["global"][1], 0.0, 1.0))
+                army_mass_raw.append(raw_army_mass)
+                army_hp_trace.append({
+                    "t": round(float(elapsed_main), 2),
+                    "hurt_ratio": round(float(hm.get("hurt_ratio", 0.0)), 3),
+                    "green": round(float(bc.get("green", 0.0)), 2),
+                    "yellow": round(float(bc.get("yellow", 0.0)), 2),
+                    "red": round(float(bc.get("red", 0.0)), 2),
+                    "army_ratio": None,
+                    "destruction": round(dest_est, 3),
+                })
             if clean_dir is not None and (elapsed_main - last_clean_save) >= 1.5:
                 clean_idx += 1
                 last_clean_save = elapsed_main
@@ -945,7 +965,31 @@ def run_stage1(adb, args):
         report["bc_steps_recorded"] = saved
     if video_recorder is not None:
         video_recorder.close()
+    if army_hp_trace:
+        peak_army_mass = max(army_mass_raw) if army_mass_raw else 0.0
+        if peak_army_mass > 1e-6:
+            for pt, raw_m in zip(army_hp_trace, army_mass_raw):
+                pt["army_ratio"] = round(raw_m / peak_army_mass, 3)
+        report["army_hp_trace"] = army_hp_trace
     persist()
+    if army_hp_trace:
+        try:
+            from plot_army_hp import save_battle_hp_chart
+
+            chart_path = save_battle_hp_chart(
+                args.output,
+                hp_trace=army_hp_trace,
+                actions=report.get("actions"),
+                title_meta={
+                    "stars": report.get("final_stars"),
+                    "destruction": report.get("final_destruction"),
+                    "name": args.output.name,
+                },
+            )
+            if chart_path is not None:
+                print(f"[PLOT] Saved army HP curve -> {chart_path}", flush=True)
+        except Exception as exc:
+            print(f"[PLOT] Warning: failed to save army_hp_curve.png: {exc}", flush=True)
     print(report_path, flush=True)
 
 
