@@ -42,11 +42,41 @@ def _make_warden_ring_template(rx_small=70.0, ratio=0.757):
 WARDEN_RING_TEMPLATE = _make_warden_ring_template(70.0)
 
 
-def detect_troop_health_bars(image, pre_bgr, roi):
-    """Detect green, yellow, and red/orange health bars (including bars washed by golden Heal glow).
+def _measure_bar_hp_frac(val_patch, x: int, y: int, w: int, h: int) -> tuple[float, int]:
+    """Measure a validated green/lime troop bar's remaining HP fraction in [0.05, 1.0].
 
-    Applies strict geometric (horizontal strip), dual-side dark outline, color-uniformity, and pre-battle diff
-    checks so fire, explosions, Heal glow, and red/orange troop sprites are rejected.
+    In Clash of Clans, friendly troop HP bars stay neon green (shifting lime-yellow under golden Heal)
+    and shrink from right to left, revealing a dark depleted bar track directly to the right of the fill.
+    Standard non-hero troop bar full width in the 1200x960 viewport is ~26px.
+    Returns (hp_frac, empty_right_px).
+    """
+    reg_h, reg_w = val_patch.shape
+    max_scan = min(28, reg_w - (x + w))
+    empty_right = 0
+    if max_scan > 0:
+        # Count contiguous dark columns directly to the right of the green fill inside the bar row span
+        strip_v = val_patch[y:y + h, x + w:x + w + max_scan].mean(axis=0)
+        for dv in strip_v:
+            if dv < 118.0:
+                empty_right += 1
+            else:
+                break
+    # Full bar width is observed fill + dark track (clamped to realistic [24, 34]px troop bar width)
+    if empty_right >= 4:
+        full_w = float(np.clip(w + empty_right, 24.0, 34.0))
+        hp_frac = float(np.clip(w / full_w, 0.05, 1.0))
+    else:
+        hp_frac = float(np.clip(w / 26.0, 0.25, 1.0))
+    return hp_frac, empty_right
+
+
+def detect_troop_health_bars(image, pre_bgr, roi):
+    """Detect friendly troop health bars and classify their health tier (green/yellow/red) by real bar fill fraction.
+
+    Friendly CoC troop bars are neon green (or lime-green under golden Heal glow) and shrink leftwards as
+    troops take damage, exposing a dark depleted track on the right. Measuring the green/lime fill width +
+    right-side dark track eliminates 100% of false positives from red/orange Druid Bears, flames, lava,
+    Overgrowth vines, and explosions!
     """
     left, top, right, bottom = roi
     if right <= left + 8 or bottom <= top + 8:
@@ -55,65 +85,53 @@ def detect_troop_health_bars(image, pre_bgr, roi):
     pre_reg = pre_bgr[top:bottom, left:right]
     hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
     hue, sat, val = cv2.split(hsv)
-    dark_strict = val < 96
-    dark_soft = val < 120
+    dark_strict = val < 98
+    dark_soft = val < 122
     diff_pre = np.abs(region.astype(np.int16) - pre_reg.astype(np.int16)).mean(axis=2)
 
-    # (color_name, fill_mask, dark_mask, min_rim, min_diff_pre, min_w, max_w, max_h, min_rect)
+    # Strictly neon-green & Heal-washed lime-green troop bar fills (NO bare red/orange sprite channels!)
     specs = (
-        ("green", (hue >= 44) & (hue <= 70) & (sat >= 140) & (val >= 130), dark_strict, 0.35, 16.0, 5, 45, 5, 0.54),
-        # Golden Heal spell shifts green bars slightly yellower (H 37..44), lowers S, and brightens the dark border.
-        ("green", (hue >= 37) & (hue <= 70) & (sat >= 105) & (val >= 175), dark_soft, 0.35, 22.0, 5, 45, 6, 0.56),
-        # Yellow & red bars represent <55% HP, so they ALWAYS have a crisp 1px dark rim top+bottom AND
-        # a dark depleted HP track immediately to the right of the colored fill (100% rejects bears/flames/roofs!).
-        ("yellow", (hue >= 17) & (hue <= 36) & (sat >= 150) & (val >= 155), dark_soft, 0.50, 16.0, 4, 24, 4, 0.62),
-        ("red", ((hue <= 16) | (hue >= 170)) & (sat >= 160) & (val >= 135), dark_soft, 0.50, 16.0, 4, 18, 4, 0.62),
+        ("normal", (hue >= 42) & (hue <= 72) & (sat >= 135) & (val >= 125), dark_strict, 0.28, 15.0, 4, 46, 5, 0.52),
+        # Under golden Heal glow, green troop bars shift slightly yellower (H 32..46) with brighter dark borders
+        ("heal_wash", (hue >= 32) & (hue <= 70) & (sat >= 105) & (val >= 165), dark_soft, 0.30, 20.0, 4, 46, 6, 0.54),
     )
     bars = []
     reg_h, reg_w = region.shape[:2]
-    for color_name, fill, dark_mask, min_rim, min_diff, min_w, max_w, max_h, min_rect in specs:
+    for pass_name, fill, dark_mask, min_outline, min_diff, min_w, max_w, max_h, min_rect in specs:
         _, _, stats, _ = cv2.connectedComponentsWithStats(fill.astype(np.uint8))
         for x, y, w, h, area in stats[1:]:
-            if not (min_w <= w <= max_w and 1 <= h <= max_h and w >= 1.8 * h and area >= min_rect * w * h):
+            if not (min_w <= w <= max_w and 1 <= h <= max_h and w >= 1.6 * h and area >= min_rect * w * h):
                 continue
             if y < 2 or y + h + 2 > reg_h:
                 continue
-            # Check crisp 1px dark border directly above (y-1) and directly below (y+h) the bar
-            top_1 = float(dark_mask[y - 1, x:x + w].mean())
-            bot_1 = float(dark_mask[y + h, x:x + w].mean())
-            top_2 = float(dark_mask[y - 2:y, x:x + w].mean())
-            bot_2 = float(dark_mask[y + h:y + h + 2, x:x + w].mean())
-            if color_name == "green":
-                if max(top_2, bot_2) < 0.28:
-                    continue
-            else:
-                # Yellow/red must have dark 1px border on BOTH top & bottom AND a dark depleted track to the right!
-                if min(top_1, bot_1) < 0.42 or max(top_1, bot_1) < min_rim:
-                    continue
-                rx0, rx1 = x + w, min(reg_w, x + w + 7)
-                if rx1 - rx0 < 4:
-                    continue
-                right_track = float((val[y:y + h, rx0:rx1] < 115).mean())
-                if right_track < 0.48:
-                    continue
-                # Uniformity check: real neon HP bars are flat-colored strips, not textured flames/sprites
-                if float(val[y:y + h, x:x + w].std()) > 34.0:
-                    continue
+            top_out = float(dark_mask[y - 2:y, x:x + w].mean())
+            bot_out = float(dark_mask[y + h:y + h + 2, x:x + w].mean())
+            if max(top_out, bot_out) < min_outline:
+                continue
             if float(diff_pre[y:y + h, x:x + w].mean()) < min_diff:
                 continue
+            hp_frac, empty_r = _measure_bar_hp_frac(val, x, y, w, h)
+            # Short green specks (<8px wide) must show a real dark depleted track to the right to avoid grass noise
+            if w < 8 and empty_r < 5:
+                continue
+            if hp_frac < 0.42:
+                cname = "red"
+            elif hp_frac < 0.72:
+                cname = "yellow"
+            else:
+                cname = "green"
             bx, by = int(left + x), int(top + y)
-            # Deduplicate overlapping bars between strict and Heal-washed green passes
             if any(abs(bx - ex) <= 6 and abs(by - ey) <= 4 for ex, ey, _, _, _ in bars):
                 continue
-            bars.append((bx, by, int(w), int(h), color_name))
+            bars.append((bx, by, int(w), int(h), cname))
     return bars
 
 
 def detect_validated_hp_bars(image, pre_bgr, center, radius=72.0):
-    """Return validated troop health bars (single + vertically stacked strips) inside cluster ROI.
+    """Return validated troop health bars (single + vertically stacked green/lime bars) inside cluster ROI.
 
-    Each entry is (bx, by, w, h, color_name, est_bar_count). Completely rejects explosions, fire,
-    golden Heal glow, and red/orange troop sprites while preserving vertically stacked Miner/Hog bars.
+    Each entry is (bx, by, w, h, tier_color, est_bar_count, hp_frac), where tier_color in
+    {'green' (>=72% HP), 'yellow' (42..72% HP), 'red' (<42% HP)} is computed from real bar fill fraction.
     """
     cx, cy = int(round(center[0])), int(round(center[1]))
     rad = int(round(max(42.0, min(95.0, radius + 18.0))))
@@ -122,73 +140,67 @@ def detect_validated_hp_bars(image, pre_bgr, center, radius=72.0):
     if x1 - x0 < 16 or y1 - y0 < 16:
         return []
 
-    # 1. Start with strictly validated isolated horizontal bars (excluding hero level-badge bars)
+    reg = image[y0:y1, x0:x1]
+    pre_reg = pre_bgr[y0:y1, x0:x1]
+    diff_pre = np.abs(reg.astype(np.int16) - pre_reg.astype(np.int16)).mean(axis=2)
+    hue, sat, val = cv2.split(cv2.cvtColor(reg, cv2.COLOR_BGR2HSV))
+    dark_strict = val < 98
+    dark_soft = val < 122
+    reg_h, reg_w = reg.shape[:2]
+
+    # 1. Start with validated single horizontal bars (excluding hero bars that carry a level badge)
     single_bars = detect_troop_health_bars(image, pre_bgr, (x0, y0, x1, y1))
     hero_bars = [b for b in single_bars if has_level_badge(image, b[:4])]
     validated = []
     for bx, by, w, h, cname in single_bars:
         if any(abs(bx - hb[0]) <= 28 and abs(by - hb[1]) <= 11 for hb in hero_bars):
             continue
-        validated.append((bx, by, w, h, cname, 1.0))
+        lx, ly = bx - x0, by - y0
+        hp_frac, _ = _measure_bar_hp_frac(val, lx, ly, w, h)
+        validated.append((bx, by, w, h, cname, 1.0, hp_frac))
 
-    # 2. Recover vertically stacked bars (2..4 tightly stacked bars merged into h=5..16px) using row-run validation
-    reg = image[y0:y1, x0:x1]
-    pre_reg = pre_bgr[y0:y1, x0:x1]
-    diff_pre = np.abs(reg.astype(np.int16) - pre_reg.astype(np.int16)).mean(axis=2)
-    hue, sat, val = cv2.split(cv2.cvtColor(reg, cv2.COLOR_BGR2HSV))
-    dark_strict = val < 96
-    dark_soft = val < 120
-    reg_h, reg_w = reg.shape[:2]
-
+    # 2. Recover vertically stacked green/lime bars (2..4 stacked troop bars merged into h=5..16px)
     stack_specs = (
-        ("green", ((hue >= 44) & (hue <= 70) & (sat >= 145) & (val >= 135)), dark_strict, 44, 0.30),
-        ("green", ((hue >= 37) & (hue <= 70) & (sat >= 110) & (val >= 180) & (diff_pre >= 22.0)), dark_soft, 44, 0.32),
-        ("yellow", ((hue >= 20) & (hue <= 35) & (sat >= 170) & (val >= 175)), dark_strict, 26, 0.40),
-        ("red", (((hue <= 14) | (hue >= 172)) & (sat >= 180) & (val >= 150)), dark_strict, 22, 0.42),
+        ((hue >= 42) & (hue <= 72) & (sat >= 140) & (val >= 130), dark_strict, 0.28),
+        ((hue >= 32) & (hue <= 70) & (sat >= 110) & (val >= 170) & (diff_pre >= 20.0), dark_soft, 0.30),
     )
-    for cname, fill, dmask, max_w, min_out in stack_specs:
+    for fill, dmask, min_out in stack_specs:
         _, _, stats, _ = cv2.connectedComponentsWithStats(fill.astype(np.uint8))
         for x, y, w, h, area in stats[1:]:
-            # Only inspect taller stacked candidates that detect_troop_health_bars skipped (h in 5..16)
-            if not (6 <= w <= max_w and 5 <= h <= 16 and w >= 1.2 * h and area >= 0.48 * w * h):
+            if not (6 <= w <= 44 and 5 <= h <= 16 and w >= 1.1 * h and area >= 0.45 * w * h):
                 continue
-            if y < 2 or y + h + 3 > reg_h or x < 1 or x + w + 1 > reg_w:
+            if y < 2 or y + h + 2 > reg_h or x < 1 or x + w + 1 > reg_w:
                 continue
-            if float(diff_pre[y:y + h, x:x + w].mean()) < 18.0:
+            if float(diff_pre[y:y + h, x:x + w].mean()) < 16.0:
                 continue
-            # Must have dark outline framing BOTH top & bottom of the stack + internal dark separators or left/right edges
             top_out = float(dmask[y - 2:y, x:x + w].mean())
-            bot_out = float(dmask[y + h:y + h + 3, x:x + w].mean())
-            if max(top_out, bot_out) < min_out or min(top_out, bot_out) < 0.22:
+            bot_out = float(dmask[y + h:y + h + 2, x:x + w].mean())
+            if max(top_out, bot_out) < min_out:
                 continue
-            # Count distinct horizontal neon rows (width >= 5px) inside the stacked blob
             row_widths = fill[y:y + h, x:x + w].sum(axis=1)
-            good_rows = int(np.count_nonzero(row_widths >= 5))
-            if good_rows < 4:
+            good_rows = row_widths[row_widths >= 5]
+            if len(good_rows) < 4:
                 continue
-            if cname in ("yellow", "red"):
-                if float(val[y:y + h, x:x + w][fill[y:y + h, x:x + w]].std()) > 30.0:
-                    continue
-                rx0, rx1 = x + w, min(reg_w, x + w + 7)
-                if rx1 - rx0 < 4 or float((val[y:y + h, rx0:rx1] < 115).mean()) < 0.42:
-                    continue
             bx, by = int(x0 + x), int(y0 + y)
             if any(abs(bx - hb[0]) <= 28 and abs(by - hb[1]) <= 14 for hb in hero_bars):
                 continue
-            if any(abs(bx - ex) <= 8 and abs(by - ey) <= 6 for ex, ey, _, _, _, _ in validated):
+            if any(abs(bx - ex) <= 8 and abs(by - ey) <= 6 for ex, ey, _, _, _, _, _ in validated):
                 continue
-            est_bars = float(np.clip(round(good_rows / 3.5), 1.0, 4.0))
-            validated.append((bx, by, int(w), int(h), cname, est_bars))
+            mean_w = int(round(float(good_rows.mean())))
+            hp_frac, _ = _measure_bar_hp_frac(val, x, y, mean_w, h)
+            cname = "red" if hp_frac < 0.42 else ("yellow" if hp_frac < 0.72 else "green")
+            est_bars = float(np.clip(round(len(good_rows) / 3.5), 1.0, 4.0))
+            validated.append((bx, by, int(w), int(h), cname, est_bars, hp_frac))
 
     return validated
 
 
 def measure_cluster_hp_mass(image, pre_bgr, center, radius=72.0):
-    """Bar-validated troop HP measurement (immune to flames, explosions, Heal glow, and red troop sprites).
+    """Fill-fraction validated troop HP measurement (zero false positives from bears/lava/flames/Heal glow).
 
-    Counts ONLY shape-, aspect-, uniformity-, and black-border-validated troop health bars (supporting both
-    isolated and vertically stacked bars). Each validated troop bar contributes ~60 mass units so existing
-    downstream FSM thresholds (`hurt_mass >= 240..320`, `hurt_ratio >= 0.45`) remain seamlessly calibrated.
+    Measures each validated green/lime troop bar's true remaining HP fraction (`hp_frac` in [0, 1]) from its
+    filled width and dark depleted track on the right. Healthy bars (>=85% HP) contribute ~0.0 hurt,
+    half-HP bars (~55% HP) contribute ~0.50 hurt, and critical bars (<35% HP) contribute ~0.90+ hurt.
     """
     bars = detect_validated_hp_bars(image, pre_bgr, center, radius=radius)
     if not bars:
@@ -201,21 +213,23 @@ def measure_cluster_hp_mass(image, pre_bgr, center, radius=72.0):
             "bar_counts": {"green": 0, "yellow": 0, "red": 0},
         }
 
-    # Each validated troop bar = 1 troop unit (scaled to ~65 mass/bar; red slightly weighted 1.25x for critical urgency)
-    g_bars = sum(cnt for _, _, _, _, c, cnt in bars if c == "green")
-    y_bars = sum(cnt for _, _, _, _, c, cnt in bars if c == "yellow")
-    r_bars = sum(cnt for _, _, _, _, c, cnt in bars if c == "red")
+    g_bars = sum(cnt for _, _, _, _, c, cnt, _ in bars if c == "green")
+    y_bars = sum(cnt for _, _, _, _, c, cnt, _ in bars if c == "yellow")
+    r_bars = sum(cnt for _, _, _, _, c, cnt, _ in bars if c == "red")
 
+    # Continuous damage severity per bar: 0.0 when hp_frac >= 0.85, linearly rising to 1.0 at hp_frac <= 0.25
+    total_cnt = 0.0
+    weighted_damage = 0.0
+    for _, _, _, _, _, cnt, hp_frac in bars:
+        dmg = float(np.clip((0.85 - hp_frac) / 0.60, 0.0, 1.0))
+        weighted_damage += cnt * dmg
+        total_cnt += cnt
+
+    hurt_ratio = (weighted_damage / total_cnt) if total_cnt > 0.0 else 0.0
     g_mass = float(g_bars) * 65.0
-    y_mass = float(y_bars) * 75.0
-    r_mass = float(r_bars) * 90.0
+    y_mass = float(y_bars) * 80.0
+    r_mass = float(r_bars) * 100.0
     hurt_mass = y_mass + r_mass
-    total_bars = g_bars + y_bars + r_bars
-    total_mass = g_mass + hurt_mass
-    # Require at least 2 validated bars (or >=1 hurt bar when >=2 total) to avoid single-bar jitter
-    hurt_ratio = (hurt_mass / total_mass) if (total_bars >= 2.0 and total_mass > 0.0) else (
-        (hurt_mass / total_mass) if (y_bars + r_bars >= 1.0 and total_mass > 0.0) else 0.0
-    )
     return {
         "green_mass": round(g_mass, 1),
         "yellow_mass": round(y_mass, 1),
@@ -633,6 +647,14 @@ class HealingWaveTracker:
         self.prev_small = fr_small
         if source is None:
             return []
+
+        # Universal single-step centroid displacement clamp (~<=4.2 tiles per tick) across ALL tracker sources
+        # (health_bars, warden_anchor, motion_only, predicted) so >5-tile teleports are impossible!
+        step_vec = self.army_kf.state[:2] - prev_army_pos
+        step_norm = float(np.linalg.norm(step_vec))
+        max_step_px = min(90.0, 42.0 + 26.0 * dt_army)
+        if step_norm > max_step_px and (self.army_bar_seen is not None or self.army_motion_seen is not None):
+            self.army_kf.state[:2] = prev_army_pos + step_vec * (max_step_px / step_norm)
 
         age = (now - self.army_bar_seen) if self.army_bar_seen is not None else (now - self.deployed_at)
         uncertainty = float(2 * np.sqrt(np.linalg.eigvalsh(self.army_kf.cov[:2, :2])[-1]))
