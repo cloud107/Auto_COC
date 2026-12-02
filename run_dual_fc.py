@@ -186,6 +186,24 @@ def _find_chat_attack_button(bgr: np.ndarray, chat_mode: str = "clan") -> tuple[
     return best
 
 
+def _is_challenge_already_played(bgr: np.ndarray, atk_btn: tuple[int, int]) -> bool:
+    """Detect the bright blue replay '▶' button in row 1 directly below the red '进攻' button.
+
+    Fresh Friendly Challenge cards have an empty brown row 1 (blue fraction ~0.000); already-attacked
+    cards display a bright cyan/blue replay button directly below '进攻' (blue fraction ~0.12-0.30).
+    """
+    h, w = bgr.shape[:2]
+    cx, cy = atk_btn
+    x0, x1 = max(0, cx - 20), min(w, cx + 145)
+    y0, y1 = max(0, cy + 45), min(h, cy + 175)
+    if x1 <= x0 or y1 <= y0:
+        return False
+    roi = bgr[y0:y1, x0:x1]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    blue = (hsv[:, :, 0] >= 92) & (hsv[:, :, 0] <= 118) & (hsv[:, :, 1] >= 130) & (hsv[:, :, 2] >= 130)
+    return float(blue.mean()) >= 0.06
+
+
 def defender_issue_challenge(def_adb: list[str], layout_slot: int, chat_mode: str = "clan") -> None:
     """Have Defender open Friendly Challenge, pick `layout_slot` (1..9), and post it to Clan/Group Chat.
 
@@ -263,6 +281,8 @@ def attacker_accept_challenge(atk_adb: list[str], templates: list, chat_mode: st
         time.sleep(1.0)
     if btn is None:
         raise RuntimeError(f"Could not find red '进攻' Friendly Challenge button in Attacker {chat_mode} chat")
+    if _is_challenge_already_played(bgr, btn):
+        raise RuntimeError("Latest Friendly Challenge card already has a replay (stale layout) — re-issuing")
 
     taps(atk_adb, f"input tap {btn[0]} {btn[1]}")
     time.sleep(1.6)

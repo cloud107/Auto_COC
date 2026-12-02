@@ -1,13 +1,25 @@
-"""Offline & Iterative Self-Play RL fine-tuning (AWR + Frozen BC KL Anchor) for Stage 2 FactorizedBattlePolicy.
+"""Step-Level Credit-Assignment RL Fine-Tuning (Dense Rewards + GAE + AWR + Frozen BC KL Anchor).
 
-Designed for sample-efficient Clash of Clans self-improvement beyond Stage 1 teacher ceiling:
-  1. Warm-starts from a trained BC checkpoint (`--init-ckpt`, e.g. models/stage2-fc18-v3.pt).
-  2. Keeps a frozen copy of the BC reference policy (`ref_model`) and penalizes masked slot KL divergence
-     KL(pi_ref || pi_theta) so the policy never collapses or forgets rare spells on small rollout batches.
-  3. Computes Critic-baselined & per-layout-centered advantage A_t = R_ep - V_ref(s_t) so 3-star breakthroughs
-     get up to `max_weight` (e.g. 6.0x) gradient while low-destruction / 0-star mistakes are down-weighted.
-  4. Supports mixing original BC teacher trajectories (`--bc-dirs`) with new Stage 2 exploratory rollouts
-     (`--rl-dirs`, collected with `--stage2-temp 0.20..0.30 --record-bc`) via `--rl-mix-ratio`.
+Solves the single-episode credit-assignment problem instead of grading every action with one flat final score:
+  1. Per-Step Dense Environment Reward r_env[t] (10Hz):
+       - Live destruction gain:       +0.80 * max(0, dest[t+1] - dest[t])
+       - Town Hall demolition event:  +0.25 when s_map[t, 0] (TH) drops from alive -> dead
+       - Core defense demolition:     +0.25 * normalized drop in s_map[:, 1] (core defense mass)
+       - Terminal star & dest bonus:  +0.65 (3*), +0.15 (2*), -0.25 (0*) + 0.20 * (final_dest / 100)
+  2. Action-Window Local Credit r_act[t] (measured over the 5-6s window immediately after each action):
+       - Heal (slot 11):        +0.28 * (hurt_before - hurt_after) if it genuinely heals hurt troops & army lives;
+                                -0.15 if wasted on healthy troops (<0.15) or fails to lower hurt_ratio
+       - Rage (17) / Warden(9): +0.25 * burst (dest gain + core wipe + TH kill + Warden survival in 6s);
+                                -0.12 if zero progress or Warden dies within 3s
+       - Overgrowth(18)/Frz(12):+0.20 if army stays alive (>=60% mass) AND keeps advancing (+dest);
+                                -0.18 if army stalls (e.g. Overgrowth froze core!) or gets wiped (<30% mass)
+       - RC (10) / Revive (16): +0.16 if target hero survives 5s and contributes progress; -0.12 if instant KO
+  3. True Step-Level GAE(gamma=0.992, lam=0.95) using Frozen Reference Critic V_ref(s_t):
+       delta_t = r_total[t] + gamma * V_ref(s_{t+1}) - V_ref(s_t)
+       A_t^GAE = sum_{l>=0} (gamma * lam)^l * delta_{t+l}
+     Blended with normalized episode-outcome advantage so BOTH local spell quality AND 3-star victory drive AWR weights:
+       w_t = clip(exp(A_t / beta), min_weight, max_weight)
+  4. Frozen BC Reference KL Anchor KL(pi_ref || pi_theta) prevents catastrophic forgetting on small rollout batches.
 """
 
 from __future__ import annotations
@@ -15,7 +27,6 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-import math
 import random
 import re
 import time
@@ -27,12 +38,25 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from .dataset import BattleTrajectoryDataset, GRID_SIZE, apply_d4_batch_gpu, discover_trajectories
+from .eval_offline import SLOT_NAMES
 from .policy_net import FactorizedBattlePolicy
 from .train_bc import evaluate, gaussian_grid_loss, masked_slot_loss
 
 
+def rl_terminal_bonus(dest: float, stars: int) -> float:
+    """Terminal star + final destruction reward added at the final tick t = T-1."""
+    r = 0.20 * (float(dest) / 100.0)
+    if stars >= 3:
+        r += 0.65
+    elif stars == 2:
+        r += 0.15
+    elif stars == 0:
+        r -= 0.25
+    return r
+
+
 def rl_episode_return(dest: float, stars: int) -> float:
-    """Sharper outcome reward for RL fine-tuning emphasizing 3-star conversion and penalizing 0-star wipes."""
+    """Scalar episode outcome return for per-layout baseline centering."""
     r = float(dest) / 100.0
     if stars >= 3:
         r += 0.65
@@ -44,9 +68,237 @@ def rl_episode_return(dest: float, stars: int) -> float:
 
 
 def _layout_key(path_str: str) -> str | None:
-    """Extract canonical layout id (e.g. 'layout-05') from episode path for per-layout baseline centering."""
     m = re.search(r"(layout-\d+)", path_str.replace("\\", "/"))
     return m.group(1) if m else None
+
+
+def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Extract per-step dense rewards r_env[t] and action-window local credit r_act[t] from 10Hz telemetry.
+
+    Returns (r_env, r_act), each shape (T,) float32.
+    """
+    s_map = ep["s_map"].astype(np.float32)  # (T, 13, 44, 44)
+    s_vec = ep["s_vec"].astype(np.float32)  # (T, 28)
+    a_slot = ep["a_slot"]                   # (T,)
+    t_len = len(a_slot)
+
+    r_env = np.zeros(t_len, dtype=np.float32)
+    r_act = np.zeros(t_len, dtype=np.float32)
+    if t_len == 0:
+        return r_env, r_act
+
+    # 1. Per-frame telemetry series
+    dest_live = np.clip(s_vec[:, 1], 0.0, 1.0)
+    # Enforce monotonic live destruction curve to eliminate single-frame perception jitter
+    dest_mono = np.maximum.accumulate(dest_live)
+    th_alive = s_map[:, 0].max(axis=(1, 2)) > 0.25
+    core_mass = s_map[:, 1].sum(axis=(1, 2))
+    core_mass_mono = np.minimum.accumulate(core_mass)
+    core_init = max(float(core_mass_mono[0]), 1e-3)
+    army_mass = s_map[:, 4].sum(axis=(1, 2))
+    hurt_curve = s_map[:, 8].max(axis=(1, 2))
+    # Hero HPs in s_vec[:, 24:28] = [Dragon(7), Queen(8), Warden(9), RC(10)]
+    hero_hps = s_vec[:, 24:28] if s_vec.shape[1] >= 28 else np.zeros((t_len, 4), dtype=np.float32)
+
+    # 2. Dense environment step rewards
+    if t_len > 1:
+        d_dest = np.maximum(0.0, dest_mono[1:] - dest_mono[:-1])
+        r_env[:-1] += 0.80 * d_dest
+        d_core = np.maximum(0.0, core_mass_mono[:-1] - core_mass_mono[1:]) / core_init
+        r_env[:-1] += 0.25 * d_core
+        th_killed = th_alive[:-1] & (~th_alive[1:])
+        if th_killed.any():
+            first_kill = int(np.flatnonzero(th_killed)[0])
+            r_env[first_kill] += 0.25
+
+    r_env[-1] += rl_terminal_bonus(ep["dest"], ep["stars"])
+
+    # 3. Action-specific local credit over the immediate 5-6s post-action window (50-60 frames at 10Hz)
+    for t in range(t_len):
+        s = int(a_slot[t])
+        if s == 0:
+            continue
+        t_end5 = min(t_len - 1, t + 50)
+        t_end6 = min(t_len - 1, t + 60)
+        dest_gain_6s = float(dest_mono[t_end6] - dest_mono[t])
+        core_drop_6s = float(max(0.0, core_mass_mono[t] - core_mass_mono[t_end6])) / core_init
+        th_fell_6s = bool(th_alive[t] and (not th_alive[t_end6]))
+        army_t = max(float(army_mass[t]), 1e-3)
+        army_ratio_5s = float(army_mass[t_end5]) / army_t
+
+        if s == 11:  # Healing Spell: reward real hurt_ratio reduction & army preservation
+            h_before = float(hurt_curve[max(0, t - 3) : t + 1].mean())
+            lo_a, hi_a = min(t_len - 1, t + 15), min(t_len, t + 45)
+            h_after = float(hurt_curve[lo_a:hi_a].mean()) if hi_a > lo_a else h_before
+            army_alive_after = float(army_mass[lo_a:hi_a].mean()) > 0.5 if hi_a > lo_a else True
+            if h_before < 0.15:
+                r_act[t] = -0.15  # Wasted Heal on healthy troops
+            elif (h_before - h_after) >= 0.12 and army_alive_after:
+                r_act[t] = float(np.clip(0.32 * (h_before - h_after), 0.05, 0.28))
+            elif h_after >= h_before + 0.05 or (not army_alive_after):
+                r_act[t] = -0.12  # Missed army or troops wiped under Heal
+            else:
+                r_act[t] = 0.02
+
+        elif s in (9, 17):  # Grand Warden Tome (9) / CC Rage (17): reward core burst + Warden survival
+            burst = 1.4 * dest_gain_6s + 0.8 * core_drop_6s + (0.20 if th_fell_6s else 0.0)
+            warden_alive_3s = float(hero_hps[min(t_len - 1, t + 30), 2]) > 0.05
+            if burst >= 0.12 or th_fell_6s:
+                r_act[t] = float(np.clip(burst, 0.08, 0.35))
+            elif s == 9 and (not warden_alive_3s):
+                r_act[t] = -0.14  # Late Tome / Warden died immediately
+            elif dest_gain_6s < 0.02:
+                r_act[t] = -0.10  # Low-impact cast
+            else:
+                r_act[t] = float(np.clip(burst - 0.04, -0.05, 0.15))
+
+        elif s in (12, 18):  # Freeze (12) / CC Overgrowth (18): reward army preservation + continued advance
+            if dest_gain_6s < 0.02:
+                # Stalled push (classic symptom of Overgrowth freezing the core!)
+                r_act[t] = -0.18 if s == 18 else -0.10
+            elif army_ratio_5s < 0.30:
+                r_act[t] = -0.14
+            else:
+                r_act[t] = float(np.clip(0.8 * dest_gain_6s + 0.10 * min(1.0, army_ratio_5s), 0.04, 0.24))
+
+        elif s in (10, 16):  # Royal Champion Ability (10) / Revive Spell (16)
+            hero_col = 3 if s == 10 else 0  # RC=col3, Dragon Duke=col0
+            alive_5s = float(hero_hps[t_end5, hero_col]) > 0.05
+            if alive_5s and dest_gain_6s >= 0.04:
+                r_act[t] = float(np.clip(0.10 + 0.6 * dest_gain_6s, 0.08, 0.22))
+            elif not alive_5s:
+                r_act[t] = -0.12
+            else:
+                r_act[t] = 0.03
+
+        elif s in (13, 15):  # Totem (13) / Poison (15): reward army preservation & push past Guardian
+            if army_ratio_5s >= 0.45 and dest_gain_6s >= 0.04:
+                r_act[t] = float(np.clip(0.06 + 0.6 * dest_gain_6s, 0.05, 0.20))
+            elif army_ratio_5s < 0.25:
+                r_act[t] = -0.10
+
+    return r_env, r_act
+
+
+@torch.no_grad()
+def assign_step_credit_and_gae(
+    ds: BattleTrajectoryDataset,
+    ref_model: FactorizedBattlePolicy,
+    device: torch.device,
+    *,
+    gamma: float = 0.992,
+    gae_lambda: float = 0.95,
+    beta: float = 0.80,
+    min_weight: float = 0.10,
+    max_weight: float = 6.0,
+    step_mix: float = 0.70,
+    verbose: bool = True,
+) -> dict[str, float]:
+    """Compute step-level discounted returns G_t, GAE advantages A_t, and per-step AWR weights for every episode."""
+    ref_model.eval()
+    by_layout: dict[str, list[float]] = {}
+    all_ep_rets: list[float] = []
+    for ep in ds.episodes:
+        r_ep = rl_episode_return(ep["dest"], ep["stars"])
+        ep["ep_outcome_ret"] = r_ep
+        all_ep_rets.append(r_ep)
+        lk = _layout_key(ep["path"])
+        if lk is not None:
+            by_layout.setdefault(lk, []).append(r_ep)
+    global_mean = float(np.mean(all_ep_rets)) if all_ep_rets else 0.0
+
+    # First pass: compute dense rewards, reference values V_ref(s_t), discounted returns G_t, and raw GAE A_t
+    all_act_gae: list[float] = []
+    all_act_ep_adv: list[float] = []
+    slot_credit_log: dict[int, list[tuple[float, float, float, str]]] = {}
+
+    for ep in ds.episodes:
+        r_env, r_act = compute_dense_step_rewards(ep)
+        r_tot = r_env + r_act
+        t_len = len(r_tot)
+
+        # Evaluate frozen reference Critic V_ref(s_t) in chunks on GPU
+        v_ref = np.zeros(t_len, dtype=np.float32)
+        s_map_np = ep["s_map"]
+        s_vec_np = ep["s_vec"]
+        for start in range(0, t_len, 256):
+            end = min(t_len, start + 256)
+            sm = torch.from_numpy(s_map_np[start:end].astype(np.float32)).to(device)
+            sv = torch.from_numpy(s_vec_np[start:end].astype(np.float32)).to(device)
+            _, joint_z, _ = ref_model.encode(sm, sv)
+            v_ref[start:end] = ref_model.value_head(joint_z).squeeze(-1).float().cpu().numpy()
+
+        # Backward pass for true discounted return G_t and GAE(gamma, lambda)
+        g_ret = np.zeros(t_len, dtype=np.float32)
+        gae = np.zeros(t_len, dtype=np.float32)
+        running_g = 0.0
+        running_gae = 0.0
+        for t in range(t_len - 1, -1, -1):
+            next_v = float(v_ref[t + 1]) if t + 1 < t_len else 0.0
+            running_g = float(r_tot[t]) + gamma * running_g
+            g_ret[t] = running_g
+            delta = float(r_tot[t]) + gamma * next_v - float(v_ref[t])
+            running_gae = delta + gamma * gae_lambda * running_gae
+            gae[t] = running_gae
+
+        lk = _layout_key(ep["path"])
+        base = float(np.mean(by_layout[lk])) if (lk is not None and len(by_layout.get(lk, [])) >= 2) else global_mean
+        ep_adv = ep["ep_outcome_ret"] - base
+
+        ep["step_returns"] = g_ret
+        ep["raw_gae"] = gae
+        ep["r_act"] = r_act
+        ep["ep_adv"] = ep_adv
+
+        act_idx = np.flatnonzero(ep["a_slot"] != 0)
+        for ti in act_idx:
+            all_act_gae.append(float(gae[ti]))
+            all_act_ep_adv.append(float(ep_adv))
+
+    gae_mean = float(np.mean(all_act_gae)) if all_act_gae else 0.0
+    gae_std = max(float(np.std(all_act_gae)), 1e-4) if all_act_gae else 1.0
+    ep_mean = float(np.mean(all_act_ep_adv)) if all_act_ep_adv else 0.0
+    ep_std = max(float(np.std(all_act_ep_adv)), 1e-4) if all_act_ep_adv else 1.0
+
+    # Second pass: normalize & blend step-level GAE with episode-level advantage -> per-step AWR weight w_t
+    for ep in ds.episodes:
+        gae_norm = (ep["raw_gae"] - gae_mean) / gae_std
+        ep_norm = (ep["ep_adv"] - ep_mean) / ep_std
+        # Add extra emphasis on immediate action-window credit r_act[t] for action ticks
+        blended_adv = step_mix * gae_norm + (1.0 - step_mix) * ep_norm + 2.0 * ep["r_act"]
+        blended_adv = np.clip(blended_adv, -2.5, 3.0)
+        w = np.clip(np.exp(blended_adv / max(beta, 1e-3)), min_weight, max_weight).astype(np.float32)
+        ep["step_weights"] = w
+
+        short_name = "/".join(Path(ep["path"]).parts[-3:-1])
+        for ti in np.flatnonzero(ep["a_slot"] != 0):
+            s = int(ep["a_slot"][ti])
+            slot_credit_log.setdefault(s, []).append(
+                (float(w[ti]), float(ep["r_act"][ti]), float(ep["dest"]), short_name)
+            )
+
+    if verbose and slot_credit_log:
+        print("\n[CREDIT-ASSIGNMENT] Per-slot step-level weight & local credit spread across training episodes:")
+        print(f"  {'Slot':<4} {'Name':<17} {'N':>3} | {'r_act(min/avg/max)':<21} | {'AWR_w(min/avg/max)':<21} | {'Pos/Neg':>7}")
+        for s in sorted(slot_credit_log):
+            recs = slot_credit_log[s]
+            ws = [x[0] for x in recs]
+            rs = [x[1] for x in recs]
+            n_pos = sum(1 for x in ws if x >= 1.15)
+            n_neg = sum(1 for x in ws if x <= 0.85)
+            print(
+                f"  {s:<4} {SLOT_NAMES.get(s, '?'):<17} {len(recs):>3} | "
+                f"{min(rs):+6.2f}/{np.mean(rs):+6.2f}/{max(rs):+6.2f} | "
+                f"{min(ws):5.2f} / {np.mean(ws):5.2f} / {max(ws):5.2f} | "
+                f"{n_pos:>3}/{n_neg:<3}"
+            )
+        print("", flush=True)
+
+    return {
+        "mean_return": round(global_mean, 4),
+        "gae_std": round(gae_std, 4),
+        "n_action_frames": len(all_act_gae),
+    }
 
 
 def masked_kl_ref_to_theta(
@@ -106,53 +358,30 @@ def build_rl_sampler(
     )
 
 
-def assign_rl_returns(ds: BattleTrajectoryDataset) -> dict[str, float]:
-    """Recompute RL episode returns and per-layout baseline stats in-place."""
-    by_layout: dict[str, list[float]] = {}
-    all_rets: list[float] = []
-    for ep in ds.episodes:
-        r = rl_episode_return(ep["dest"], ep["stars"])
-        ep["ret"] = r
-        all_rets.append(r)
-        lk = _layout_key(ep["path"])
-        if lk is not None:
-            by_layout.setdefault(lk, []).append(r)
-
-    global_mean = float(np.mean(all_rets)) if all_rets else 0.0
-    for ep in ds.episodes:
-        lk = _layout_key(ep["path"])
-        if lk is not None and len(by_layout.get(lk, [])) >= 2:
-            ep["layout_baseline"] = float(np.mean(by_layout[lk]))
-        else:
-            ep["layout_baseline"] = global_mean
-    return {
-        "mean_return": round(global_mean, 4),
-        "max_return": round(max(all_rets), 4) if all_rets else 0.0,
-        "min_return": round(min(all_rets), 4) if all_rets else 0.0,
-    }
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--init-ckpt", type=Path, required=True, help="Warm-start BC/RL checkpoint (.pt)")
     parser.add_argument("--bc-dirs", type=Path, nargs="*", default=[], help="Anchor BC trajectory dirs")
     parser.add_argument("--rl-dirs", type=Path, nargs="*", default=[], help="Exploratory Stage 2 RL rollout dirs")
     parser.add_argument("--out", type=Path, default=Path("models/stage2-rl-policy.pt"))
-    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-4, help="Lower LR than BC for stable RL fine-tuning")
     parser.add_argument("--weight-decay", type=float, default=1e-3)
-    parser.add_argument("--beta", type=float, default=0.35, help="AWR temperature (smaller = sharper focus on 3-star wins)")
+    parser.add_argument("--gamma", type=float, default=0.992, help="Per-tick discount factor at 10Hz (~0.92 per second)")
+    parser.add_argument("--gae-lambda", type=float, default=0.95, help="GAE trace decay lambda")
+    parser.add_argument("--step-mix", type=float, default=0.70, help="Weight on step-level GAE vs episode outcome advantage")
+    parser.add_argument("--beta", type=float, default=0.80, help="AWR temperature on normalized advantage")
     parser.add_argument("--max-weight", type=float, default=6.0, help="Upper clip on exp(A/beta) advantage weight")
-    parser.add_argument("--kl-coef", type=float, default=0.15, help="Frozen BC reference KL regularization weight")
+    parser.add_argument("--kl-coef", type=float, default=0.18, help="Frozen BC reference KL regularization weight")
     parser.add_argument("--critic-coef", type=float, default=0.50, help="Value head MSE loss weight")
     parser.add_argument("--grid-sigma", type=float, default=1.5)
     parser.add_argument("--action-fraction", type=float, default=0.45)
-    parser.add_argument("--rl-mix-ratio", type=float, default=0.65, help="Fraction of batch sampled from --rl-dirs when both provided")
+    parser.add_argument("--rl-mix-ratio", type=float, default=0.60, help="Fraction of batch sampled from --rl-dirs")
     parser.add_argument("--dropout", type=float, default=0.20)
     parser.add_argument("--input-noise", type=float, default=0.03)
     parser.add_argument("--val-ratio", type=float, default=0.15)
-    parser.add_argument("--min-destruction", type=int, default=30, help="Keep low-dest runs as negative-advantage RL signal")
+    parser.add_argument("--min-destruction", type=int, default=30)
     parser.add_argument("--no-d4", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="auto")
@@ -189,19 +418,6 @@ def main() -> None:
     if len(train_ds) == 0:
         raise SystemExit("Empty RL training dataset after filtering!")
 
-    ret_stats = assign_rl_returns(train_ds)
-    assign_rl_returns(val_ds)
-    is_rl_ep = [str(Path(ep["path"]).resolve()) in rl_set for ep in train_ds.episodes]
-
-    sampler = build_rl_sampler(
-        train_ds,
-        is_rl_ep,
-        action_fraction=args.action_fraction,
-        rl_mix_ratio=args.rl_mix_ratio,
-    )
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler, num_workers=0, drop_last=False)
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=0)
-
     ckpt = torch.load(args.init_ckpt, map_location=device, weights_only=False)
     cfg = ckpt.get("config", {})
     model = FactorizedBattlePolicy(
@@ -214,11 +430,44 @@ def main() -> None:
     ).to(device)
     model.load_state_dict(ckpt["model_state"])
 
-    # Frozen BC reference anchor for KL regularization and Critic baseline V_ref(s)
+    # Frozen reference policy + Critic for KL regularization and GAE step-level advantage
     ref_model = copy.deepcopy(model).to(device)
     ref_model.eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
+
+    credit_stats = assign_step_credit_and_gae(
+        train_ds,
+        ref_model,
+        device,
+        gamma=args.gamma,
+        gae_lambda=args.gae_lambda,
+        beta=args.beta,
+        max_weight=args.max_weight,
+        step_mix=args.step_mix,
+        verbose=True,
+    )
+    assign_step_credit_and_gae(
+        val_ds,
+        ref_model,
+        device,
+        gamma=args.gamma,
+        gae_lambda=args.gae_lambda,
+        beta=args.beta,
+        max_weight=args.max_weight,
+        step_mix=args.step_mix,
+        verbose=False,
+    )
+
+    is_rl_ep = [str(Path(ep["path"]).resolve()) in rl_set for ep in train_ds.episodes]
+    sampler = build_rl_sampler(
+        train_ds,
+        is_rl_ep,
+        action_fraction=args.action_fraction,
+        rl_mix_ratio=args.rl_mix_ratio,
+    )
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler, num_workers=0, drop_last=False)
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=0)
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.lr * 0.1)
@@ -229,9 +478,9 @@ def main() -> None:
     n_rl_eps = sum(is_rl_ep)
     n_bc_eps = len(is_rl_ep) - n_rl_eps
     print(
-        f"[STAGE2-RL] Device={device} | Init={args.init_ckpt.name} | "
+        f"[STAGE2-RL-GAE] Device={device} | Init={args.init_ckpt.name} | "
         f"Train={len(train_ds.episodes)} eps (BC={n_bc_eps}, RL={n_rl_eps}, {len(train_ds)} steps) | "
-        f"Val={len(val_ds.episodes)} eps | R_stats={ret_stats} | beta={args.beta} kl={args.kl_coef}",
+        f"Val={len(val_ds.episodes)} eps | Credit={credit_stats} | gamma={args.gamma} lam={args.gae_lambda} kl={args.kl_coef}",
         flush=True,
     )
 
@@ -251,7 +500,6 @@ def main() -> None:
         model.train()
         tr_loss = 0.0
         tr_kl = 0.0
-        tr_w = 0.0
         tr_n = 0
 
         for batch in train_loader:
@@ -262,7 +510,10 @@ def main() -> None:
             a_slot = batch["a_slot"].to(device, non_blocking=True)
             a_grid_idx = batch["a_grid_idx"].to(device, non_blocking=True)
             is_spatial = batch["is_spatial"].to(device, non_blocking=True)
-            ep_return = batch["ep_return"].to(device, non_blocking=True)
+            step_return = batch["ep_return"].to(device, non_blocking=True)
+            awr_w = batch["awr_weight"].to(device, non_blocking=True)
+            # Normalize batch AWR weights so effective LR stays consistent
+            awr_w = awr_w / awr_w.mean().clamp_min(1e-6)
 
             if use_d4:
                 s_map, grid_mask, a_grid_idx = apply_d4_batch_gpu(s_map, grid_mask, a_grid_idx, is_spatial)
@@ -272,11 +523,7 @@ def main() -> None:
                 s_map_in = s_map
 
             with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
-                ref_slot_logits, _, ref_val = ref_model(s_map, s_vec, slot_mask, grid_mask, cond_slot=a_slot)
-                adv = (ep_return - ref_val.float()).clamp(-1.0, 1.5)
-                awr_w = torch.exp(adv / max(args.beta, 1e-3)).clamp(0.05, args.max_weight)
-                # Normalize batch weights so effective LR stays constant across epochs
-                awr_w = awr_w / awr_w.mean().clamp_min(1e-6)
+                ref_slot_logits, _, _ = ref_model(s_map, s_vec, slot_mask, grid_mask, cond_slot=a_slot)
 
             with torch.amp.autocast("cuda", enabled=use_amp):
                 slot_logits, grid_logits, value = model(s_map_in, s_vec, slot_mask, grid_mask, cond_slot=a_slot)
@@ -294,7 +541,7 @@ def main() -> None:
                     l_grid = torch.tensor(0.0, device=device)
 
                 l_kl = masked_kl_ref_to_theta(ref_slot_logits, slot_logits, slot_mask).mean()
-                l_val = F.mse_loss(value.float(), ep_return)
+                l_val = F.mse_loss(value.float(), step_return)
                 loss = l_slot + 1.2 * l_grid + args.kl_coef * l_kl + args.critic_coef * l_val
 
             opt.zero_grad(set_to_none=True)
@@ -307,7 +554,6 @@ def main() -> None:
             bs = len(a_slot)
             tr_loss += float(loss.item()) * bs
             tr_kl += float(l_kl.item()) * bs
-            tr_w += float(awr_w.max().item()) * bs
             tr_n += bs
 
         sched.step()
@@ -337,7 +583,15 @@ def main() -> None:
                     "metrics": val_m,
                     "epoch": ep,
                     "init_ckpt": str(args.init_ckpt),
-                    "rl_params": {"beta": args.beta, "kl_coef": args.kl_coef, "max_weight": args.max_weight},
+                    "rl_params": {
+                        "mode": "step_level_gae_awr",
+                        "gamma": args.gamma,
+                        "gae_lambda": args.gae_lambda,
+                        "step_mix": args.step_mix,
+                        "beta": args.beta,
+                        "kl_coef": args.kl_coef,
+                        "max_weight": args.max_weight,
+                    },
                 },
                 args.out,
             )
@@ -351,7 +605,7 @@ def main() -> None:
 
     hist_path = args.out.with_suffix(".metrics.json")
     hist_path.write_text(json.dumps({"best_score": best_score, "history": history}, indent=2) + "\n", encoding="utf-8")
-    print(f"[STAGE2-RL] Saved RL policy -> {args.out} (metrics -> {hist_path})", flush=True)
+    print(f"[STAGE2-RL-GAE] Saved step-credit RL policy -> {args.out} (metrics -> {hist_path})", flush=True)
 
 
 if __name__ == "__main__":

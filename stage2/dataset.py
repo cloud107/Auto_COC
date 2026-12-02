@@ -271,8 +271,12 @@ class BattleTrajectoryDataset(Dataset):
             "a_slot": torch.tensor(a_slot, dtype=torch.long),
             "a_grid_idx": torch.tensor(grid_target, dtype=torch.long),
             "is_spatial": torch.tensor(1.0 if is_spatial else 0.0, dtype=torch.float32),
-            "ep_return": torch.tensor(ep["ret"], dtype=torch.float32),
-            "awr_weight": torch.tensor(ep["awr_weight"], dtype=torch.float32),
+            "ep_return": torch.tensor(
+                float(ep["step_returns"][step_i]) if "step_returns" in ep else ep["ret"], dtype=torch.float32
+            ),
+            "awr_weight": torch.tensor(
+                float(ep["step_weights"][step_i]) if "step_weights" in ep else ep["awr_weight"], dtype=torch.float32
+            ),
         }
 
     def make_balanced_sampler(
