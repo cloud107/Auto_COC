@@ -323,6 +323,8 @@ def main() -> None:
             last_exc = None
             for setup_try in range(2):
                 try:
+                    if args.defender_serial == args.attacker_serial:
+                        attacker_return_home(atk_adb, templates)
                     defender_issue_challenge(def_adb, slot, chat_mode=args.chat_mode)
                     attacker_accept_challenge(atk_adb, templates, chat_mode=args.chat_mode)
                     setup_ok = True
