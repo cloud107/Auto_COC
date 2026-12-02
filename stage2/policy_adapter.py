@@ -129,6 +129,24 @@ class Stage2PolicyAgent:
             temperature=self.temperature,
             min_action_prob=self.min_action_prob,
         )
+        # Revive Spell (slot 16) is rare (1 frame/battle) and already strictly safety-gated by `fallen_hero_slot`
+        # (only non-None when Dragon Duke is KO'd and safe to revive). Trigger if model gives >=0.12 prob or >=45s.
+        if slot == 0 and fallen_hero_slot is not None and slot_mask[SLOTS["revive_spell"]]:
+            with torch.no_grad():
+                _, joint_z, _ = self.model.encode(s_map_t, s_vec_t)
+                sl_rev = self.model.slot_head(joint_z).masked_fill(~slot_mask_t, -1e4)
+                p_rev = float(torch.softmax(sl_rev, dim=-1)[0, SLOTS["revive_spell"]].item())
+            if p_rev >= 0.12 or now >= 45.0:
+                self.last_action_at = now
+                return FactorizedAction(
+                    SLOTS["revive_spell"],
+                    (int(fallen_hero_slot), -1),
+                    "revive_hud",
+                    f"stage2_revive_p={p_rev:.2f}",
+                    phase,
+                    slot_mask,
+                    None,
+                )
         if slot == 0:
             return FactorizedAction(0, None, "noop", f"stage2_noop_v={val_est:.2f}", phase, slot_mask, None)
 

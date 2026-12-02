@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parent
 CLAN_CHAT_TAB = (108, 710)
 FC_GREEN_BTN = (557, 1377)
 GROUP_FC_GREEN_BTN = (1016, 1380)
+GROUP_GLOBE_TAB = (820, 860)  # Bottom globe icon when Clan Chat drawer is open
 GROUP_CL_CIRCLE = (96, 350)
 FC_CHANGE_LAYOUT_BTN = (362, 664)
 FC_START_BTN = (1472, 664)
@@ -119,9 +120,9 @@ def _ensure_chat_open(adb: list[str], label: str, chat_mode: str = "clan") -> np
     if chat_mode == "group":
         if not _is_group_chat_open(bgr):
             if _is_clan_chat_open(bgr):
-                # Switch from Clan Chat tab to middle Group Chat tab, then select first group circle
-                taps(adb, "input tap 820 670")
-                time.sleep(1.0)
+                # Switch from Clan Chat drawer to Global/Group Chat via the bottom Globe icon
+                taps(adb, f"input tap {GROUP_GLOBE_TAB[0]} {GROUP_GLOBE_TAB[1]}")
+                time.sleep(1.2)
                 taps(adb, f"input tap {GROUP_CL_CIRCLE[0]} {GROUP_CL_CIRCLE[1]}")
                 time.sleep(1.0)
             else:
@@ -129,8 +130,8 @@ def _ensure_chat_open(adb: list[str], label: str, chat_mode: str = "clan") -> np
                 time.sleep(1.3)
                 bgr = _screencap_bgr(adb)
                 if _is_clan_chat_open(bgr) and not _is_group_chat_open(bgr):
-                    taps(adb, "input tap 820 670")
-                    time.sleep(1.0)
+                    taps(adb, f"input tap {GROUP_GLOBE_TAB[0]} {GROUP_GLOBE_TAB[1]}")
+                    time.sleep(1.2)
                     taps(adb, f"input tap {GROUP_CL_CIRCLE[0]} {GROUP_CL_CIRCLE[1]}")
                     time.sleep(1.0)
             bgr = _screencap_bgr(adb)
