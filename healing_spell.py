@@ -59,41 +59,48 @@ def detect_troop_health_bars(image, pre_bgr, roi):
     dark_soft = val < 120
     diff_pre = np.abs(region.astype(np.int16) - pre_reg.astype(np.int16)).mean(axis=2)
 
-    # (color_name, fill_mask, dark_mask, min_top_or_bot, min_both_sides, min_diff_pre, max_w, max_h, min_rect)
+    # (color_name, fill_mask, dark_mask, min_rim, min_diff_pre, min_w, max_w, max_h, min_rect)
     specs = (
-        ("green", (hue >= 44) & (hue <= 70) & (sat >= 140) & (val >= 130), dark_strict, 0.30, 0.14, 16.0, 45, 5, 0.54),
+        ("green", (hue >= 44) & (hue <= 70) & (sat >= 140) & (val >= 130), dark_strict, 0.35, 16.0, 5, 45, 5, 0.54),
         # Golden Heal spell shifts green bars slightly yellower (H 37..44), lowers S, and brightens the dark border.
-        ("green", (hue >= 37) & (hue <= 70) & (sat >= 105) & (val >= 175), dark_soft, 0.34, 0.16, 22.0, 45, 6, 0.56),
-        # Yellow & red bars must have crisp black borders on BOTH top & bottom + high rectangularity to reject fire/sparks!
-        ("yellow", (hue >= 20) & (hue <= 35) & (sat >= 165) & (val >= 170), dark_strict, 0.45, 0.28, 18.0, 26, 4, 0.66),
-        ("red", ((hue <= 14) | (hue >= 172)) & (sat >= 175) & (val >= 145), dark_strict, 0.48, 0.30, 18.0, 22, 4, 0.66),
+        ("green", (hue >= 37) & (hue <= 70) & (sat >= 105) & (val >= 175), dark_soft, 0.35, 22.0, 5, 45, 6, 0.56),
+        # Yellow & red bars represent <55% HP, so they ALWAYS have a crisp 1px dark rim top+bottom AND
+        # a dark depleted HP track immediately to the right of the colored fill (100% rejects bears/flames/roofs!).
+        ("yellow", (hue >= 17) & (hue <= 36) & (sat >= 150) & (val >= 155), dark_soft, 0.50, 16.0, 4, 24, 4, 0.62),
+        ("red", ((hue <= 16) | (hue >= 170)) & (sat >= 160) & (val >= 135), dark_soft, 0.50, 16.0, 4, 18, 4, 0.62),
     )
     bars = []
     reg_h, reg_w = region.shape[:2]
-    for color_name, fill, dark_mask, min_hi, min_lo, min_diff, max_w, max_h, min_rect in specs:
+    for color_name, fill, dark_mask, min_rim, min_diff, min_w, max_w, max_h, min_rect in specs:
         _, _, stats, _ = cv2.connectedComponentsWithStats(fill.astype(np.uint8))
         for x, y, w, h, area in stats[1:]:
-            if not (5 <= w <= max_w and 1 <= h <= max_h and w >= 2.0 * h and area >= min_rect * w * h):
+            if not (min_w <= w <= max_w and 1 <= h <= max_h and w >= 1.8 * h and area >= min_rect * w * h):
                 continue
-            if y < 2 or y + h + 3 > reg_h:
+            if y < 2 or y + h + 2 > reg_h:
                 continue
-            top_out = float(dark_mask[y - 2:y, x:x + w].mean())
-            bot_out = float(dark_mask[y + h:y + h + 3, x:x + w].mean())
-            if max(top_out, bot_out) < min_hi or min(top_out, bot_out) < min_lo:
-                continue
+            # Check crisp 1px dark border directly above (y-1) and directly below (y+h) the bar
+            top_1 = float(dark_mask[y - 1, x:x + w].mean())
+            bot_1 = float(dark_mask[y + h, x:x + w].mean())
+            top_2 = float(dark_mask[y - 2:y, x:x + w].mean())
+            bot_2 = float(dark_mask[y + h:y + h + 2, x:x + w].mean())
+            if color_name == "green":
+                if max(top_2, bot_2) < 0.28:
+                    continue
+            else:
+                # Yellow/red must have dark 1px border on BOTH top & bottom AND a dark depleted track to the right!
+                if min(top_1, bot_1) < 0.42 or max(top_1, bot_1) < min_rim:
+                    continue
+                rx0, rx1 = x + w, min(reg_w, x + w + 7)
+                if rx1 - rx0 < 4:
+                    continue
+                right_track = float((val[y:y + h, rx0:rx1] < 115).mean())
+                if right_track < 0.48:
+                    continue
+                # Uniformity check: real neon HP bars are flat-colored strips, not textured flames/sprites
+                if float(val[y:y + h, x:x + w].std()) > 34.0:
+                    continue
             if float(diff_pre[y:y + h, x:x + w].mean()) < min_diff:
                 continue
-            # Uniformity check for yellow/red: real neon HP bars are flat-colored strips, not textured flames/sprites
-            if color_name in ("yellow", "red"):
-                patch_v = val[y:y + h, x:x + w]
-                if float(patch_v.std()) > 32.0:
-                    continue
-                # Reject tiny red/yellow chips embedded inside a much larger glowing red/orange blob (fire/lava/Heal)
-                px0, px1 = max(0, x - 3), min(reg_w, x + w + 3)
-                py0, py1 = max(0, y - 4), min(reg_h, y + h + 4)
-                surround_fill = float(fill[py0:py1, px0:px1].mean())
-                if surround_fill > 0.52:
-                    continue
             bx, by = int(left + x), int(top + y)
             # Deduplicate overlapping bars between strict and Heal-washed green passes
             if any(abs(bx - ex) <= 6 and abs(by - ey) <= 4 for ex, ey, _, _, _ in bars):
@@ -159,8 +166,12 @@ def detect_validated_hp_bars(image, pre_bgr, center, radius=72.0):
             good_rows = int(np.count_nonzero(row_widths >= 5))
             if good_rows < 4:
                 continue
-            if cname in ("yellow", "red") and float(val[y:y + h, x:x + w][fill[y:y + h, x:x + w]].std()) > 30.0:
-                continue
+            if cname in ("yellow", "red"):
+                if float(val[y:y + h, x:x + w][fill[y:y + h, x:x + w]].std()) > 30.0:
+                    continue
+                rx0, rx1 = x + w, min(reg_w, x + w + 7)
+                if rx1 - rx0 < 4 or float((val[y:y + h, rx0:rx1] < 115).mean()) < 0.42:
+                    continue
             bx, by = int(x0 + x), int(y0 + y)
             if any(abs(bx - hb[0]) <= 28 and abs(by - hb[1]) <= 14 for hb in hero_bars):
                 continue
