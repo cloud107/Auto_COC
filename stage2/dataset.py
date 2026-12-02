@@ -179,14 +179,14 @@ class BattleTrajectoryDataset(Dataset):
                 a_grid = data["a_grid"].astype(np.int64)
                 dest = int(np.asarray(data["final_destruction"]).reshape(-1)[0]) if "final_destruction" in data else -1
                 stars = int(np.asarray(data["final_stars"]).reshape(-1)[0]) if "final_stars" in data else -1
-                if dest < min_destruction:
-                    continue
 
-                # If final_destruction wasn't read (e.g. -1), fall back to final step's estimated destruction
-                if dest < 0:
-                    dest_eff = float(np.clip(s_gl[-1, 1] * 100.0, 0.0, 100.0))
+                # If final_destruction wasn't read (-1) or OCR misfired (0% on a >=1-star battle), fall back to live max destruction
+                if dest < 0 or (dest == 0 and stars >= 1):
+                    dest_eff = float(np.clip(np.max(s_gl[:, 1]) * 100.0, 0.0, 100.0))
                 else:
                     dest_eff = float(dest)
+                if dest_eff < min_destruction:
+                    continue
                 ret = episode_return(dest_eff, stars if stars >= 0 else None)
 
                 # Guard against pre-fix recordings where fsm.step() appended the just-cast Heal (slot 11)

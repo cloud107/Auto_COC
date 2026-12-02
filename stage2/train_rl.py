@@ -1,4 +1,4 @@
-"""Step-Level Credit-Assignment RL Fine-Tuning (Dense Rewards + GAE + AWR + Frozen BC KL Anchor).
+"""Short-Horizon Greedy Credit-Assignment RL Fine-Tuning (Dense Rewards + Warmed Critic GAE + Slot-Weighted AWR + Frozen BC KL).
 
 Solves the single-episode credit-assignment problem instead of grading every action with one flat final score:
   1. Per-Step Dense Environment Reward r_env[t] (10Hz):
@@ -17,14 +17,18 @@ Solves the single-episode credit-assignment problem instead of grading every act
                                       heavy core attrition is penalized even if Warden himself survives.
                                   (c) Core Tome + CC Rage (slot 17 within +-2.5s) burst synergy bonus.
        - CC Rage (slot 17):     Dedicated core burst reward (dest gain + core wipe + TH kill in 6s); -0.10 if low impact.
-       - Overgrowth(18)/Frz(12):+0.20 if army stays alive (>=60% mass) AND keeps advancing (+dest);
-                                -0.18 if army stalls (e.g. Overgrowth froze core!) or gets wiped (<30% mass)
-       - RC (10) / Revive (16): +0.16 if target hero survives 5s and contributes progress; -0.12 if instant KO
-  3. True Step-Level GAE(gamma=0.992, lam=0.95) using Frozen Reference Critic V_ref(s_t):
-       delta_t = r_total[t] + gamma * V_ref(s_{t+1}) - V_ref(s_t)
-       A_t^GAE = sum_{l>=0} (gamma * lam)^l * delta_{t+l}
-     Blended with normalized episode-outcome advantage so BOTH local spell quality AND 3-star victory drive AWR weights:
-       w_t = clip(exp(A_t / beta), min_weight, max_weight)
+       - Freeze (slot 12):      Checks surviving core defense density (s_map[t, 1] / TH) within 4 tiles of cast grid
+                                (empty freeze -> -0.22), penalizes <=6.5s overlap with RC Frost Flake (-0.20), and
+                                rewards >7.0s staggered core control chain.
+       - Overgrowth (slot 18):  +0.24 if army stays alive and advances; -0.18 if army stalls or gets wiped.
+       - RC (10) / Revive (16): Rewards survival, stagger (>7s for RC), and progress; penalizes instant KO / overlap.
+  3. Short-Horizon GAE(gamma=0.975, lam=0.90) with Critic Warm-Up:
+       - Before computing GAE, freeze encoder + policy heads and warm up `value_head` for 2 epochs on the new
+         gamma=0.975 discounted returns G_t to eliminate opening 0-10s GAE scale inflation.
+       - Slot-specific AWR advantage blending:
+           * Short-horizon micro slots (9, 10, 11, 12, 13, 15, 17): 50% r_act_norm + 30% gae_norm + 20% ep_norm
+           * Medium-horizon planning slots (16, 18):                45% r_act_norm + 20% gae_norm + 35% ep_norm
+       - Hard safety cap: any action with r_act < 0 has final AWR_w strictly capped at <= 0.70.
   4. Frozen BC Reference KL Anchor KL(pi_ref || pi_theta) prevents catastrophic forgetting on small rollout batches.
 """
 
@@ -47,6 +51,14 @@ from .dataset import BattleTrajectoryDataset, GRID_SIZE, apply_d4_batch_gpu, dis
 from .eval_offline import SLOT_NAMES
 from .policy_net import FactorizedBattlePolicy
 from .train_bc import evaluate, gaussian_grid_loss, masked_slot_loss
+
+# Slot-group advantage weights: (r_act_norm, gae_norm, ep_norm)
+SHORT_HORIZON_SLOTS = frozenset({9, 10, 11, 12, 13, 15, 17})
+MED_HORIZON_SLOTS = frozenset({16, 18})
+SHORT_HORIZON_WEIGHTS = (0.50, 0.30, 0.20)
+MED_HORIZON_WEIGHTS = (0.45, 0.20, 0.35)
+NOOP_GAE_WEIGHT = 0.60
+BAD_ACT_MAX_WEIGHT = 0.70
 
 
 def rl_terminal_bonus(dest: float, stars: int) -> float:
@@ -248,6 +260,8 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
     # Pre-index RC Ability (slot 10) and Freeze Spell (slot 12) cast ticks for overlap/stagger scoring
     rc_ticks = np.flatnonzero(a_slot == 10)
     frz_ticks = np.flatnonzero(a_slot == 12)
+    a_grid = ep.get("a_grid")
+    freeze_empty_flags = np.zeros(t_len, dtype=bool)
 
     # 3. Action-specific local credit over the immediate 5-8s post-action window (50-80 frames at 10Hz)
     for t in range(t_len):
@@ -292,17 +306,38 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
             else:
                 r_act[t] = float(np.clip(burst - 0.04, -0.05, 0.15))
 
-        elif s == 12:  # Freeze Spell: penalize <=6.5s overlap with RC Frost Flake; reward >7s staggered core chain!
+        elif s == 12:  # Freeze Spell: check live core defense density within 4 tiles + stagger vs RC Frost Flake
             dt_rc = float(np.min(np.abs(rc_ticks - t))) / 10.0 if len(rc_ticks) > 0 else 99.0
-            if dt_rc <= 6.5:
+            fc = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
+            fr = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
+            if 0 <= fc < GRID_SIZE and 0 <= fr < GRID_SIZE:
+                r0, r1 = max(0, fr - 4), min(GRID_SIZE, fr + 5)
+                c0, c1 = max(0, fc - 4), min(GRID_SIZE, fc + 5)
+                sub_yy = _GRID_YY[r0:r1, c0:c1] - fr
+                sub_xx = _GRID_XX[r0:r1, c0:c1] - fc
+                circ4 = (sub_yy * sub_yy + sub_xx * sub_xx) <= 16.0
+                frz_core_sum = float(s_map[t, 1, r0:r1, c0:c1][circ4].sum())
+                frz_core_max = float(s_map[t, 1, r0:r1, c0:c1][circ4].max()) if circ4.any() else 0.0
+                frz_th_max = float(s_map[t, 0, r0:r1, c0:c1][circ4].max()) if circ4.any() else 0.0
+            else:
+                frz_core_sum, frz_core_max, frz_th_max = 0.0, 0.0, 0.0
+            is_empty_freeze = (frz_core_sum < 1.5) and (frz_core_max < 0.25) and (frz_th_max < 0.25)
+            if is_empty_freeze:
+                freeze_empty_flags[t] = True
+                # Empty Freeze (no surviving core defense or live TH within 4 tiles of cast grid) -> negative credit
+                r_act[t] = -0.24 if dt_rc <= 6.5 else -0.22
+            elif dt_rc <= 6.5:
                 # Overlapping Freeze on top of RC Frost Flake wastes Freeze duration!
                 r_act[t] = -0.20
             elif dest_gain_6s < 0.02 or army_ratio_5s < 0.30:
                 r_act[t] = -0.12
             else:
-                base_frz = float(np.clip(0.8 * dest_gain_6s + 0.10 * min(1.0, army_ratio_5s), 0.04, 0.22))
+                core_cov_bonus = float(np.clip(frz_core_sum / 25.0, 0.0, 0.06))
+                base_frz = float(
+                    np.clip(0.8 * dest_gain_6s + 0.10 * min(1.0, army_ratio_5s) + core_cov_bonus, 0.04, 0.24)
+                )
                 stagger_bonus = 0.14 if (dt_rc > 7.0 and (dest_gain_6s >= 0.05 or core_drop_6s >= 0.06)) else 0.0
-                r_act[t] = float(np.clip(base_frz + stagger_bonus, -0.20, 0.34))
+                r_act[t] = float(np.clip(base_frz + stagger_bonus, -0.24, 0.36))
 
         elif s == 18:  # CC Overgrowth: reward army preservation + continued advance (penalize freezing core!)
             if dest_gain_6s < 0.02:
@@ -342,7 +377,156 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
             elif army_ratio_5s < 0.25:
                 r_act[t] = -0.10
 
+    ep["freeze_empty_flags"] = freeze_empty_flags
     return r_env, r_act
+
+
+def precompute_short_horizon_returns(ds: BattleTrajectoryDataset, gamma: float = 0.975) -> None:
+    """Precompute dense rewards (r_env, r_act, r_tot) and Monte Carlo discounted returns G_t for Critic warm-up & GAE."""
+    for ep in ds.episodes:
+        r_env, r_act = compute_dense_step_rewards(ep)
+        r_tot = r_env + r_act
+        t_len = len(r_tot)
+        g_ret = np.zeros(t_len, dtype=np.float32)
+        running_g = 0.0
+        for t in range(t_len - 1, -1, -1):
+            running_g = float(r_tot[t]) + gamma * running_g
+            g_ret[t] = running_g
+        ep["r_env"] = r_env
+        ep["r_act"] = r_act
+        ep["r_tot"] = r_tot
+        ep["step_returns"] = g_ret
+
+
+@torch.no_grad()
+def _critic_calibration_stats(
+    model: FactorizedBattlePolicy,
+    ds: BattleTrajectoryDataset,
+    device: torch.device,
+) -> dict[str, float]:
+    """Measure Critic V(s_t) vs discounted G_t overall MAE and opening 0-10s mean bias (G_t - V(s_t))."""
+    model.eval()
+    abs_errs: list[float] = []
+    open_biases: list[float] = []
+    mid_biases: list[float] = []
+    for ep in ds.episodes:
+        g_ret = ep["step_returns"]
+        t_len = len(g_ret)
+        if t_len == 0:
+            continue
+        v_pred = np.zeros(t_len, dtype=np.float32)
+        s_map_np = ep["s_map"]
+        s_vec_np = ep["s_vec"]
+        for start in range(0, t_len, 256):
+            end = min(t_len, start + 256)
+            sm = torch.from_numpy(s_map_np[start:end].astype(np.float32)).to(device)
+            sv = torch.from_numpy(s_vec_np[start:end].astype(np.float32)).to(device)
+            _, joint_z, _ = model.encode(sm, sv)
+            v_pred[start:end] = model.value_head(joint_z).squeeze(-1).float().cpu().numpy()
+        diff = g_ret - v_pred
+        abs_errs.append(float(np.abs(diff).mean()))
+        n_open = min(100, t_len)  # 0..10s at 10Hz
+        open_biases.append(float(diff[:n_open].mean()))
+        if t_len > 100:
+            mid_biases.append(float(diff[100:min(300, t_len)].mean()))
+    return {
+        "mae": round(float(np.mean(abs_errs)) if abs_errs else 0.0, 4),
+        "open10s_bias": round(float(np.mean(open_biases)) if open_biases else 0.0, 4),
+        "mid10_30s_bias": round(float(np.mean(mid_biases)) if mid_biases else 0.0, 4),
+    }
+
+
+def warmup_critic(
+    model: FactorizedBattlePolicy,
+    ref_model: FactorizedBattlePolicy,
+    train_ds: BattleTrajectoryDataset,
+    val_ds: BattleTrajectoryDataset,
+    device: torch.device,
+    *,
+    epochs: int = 2,
+    batch_size: int = 128,
+    lr: float = 5e-4,
+    use_d4: bool = True,
+) -> dict[str, dict[str, float]]:
+    """Freeze encoder + policy heads and warm up `value_head` to align with short-horizon G_t before computing GAE.
+
+    Copies only the warmed-up `value_head` weights into `ref_model` so the frozen policy reference for KL stays intact.
+    """
+    before_tr = _critic_calibration_stats(model, train_ds, device)
+    before_va = _critic_calibration_stats(model, val_ds, device)
+    if epochs <= 0:
+        return {"before_train": before_tr, "after_train": before_tr, "before_val": before_va, "after_val": before_va}
+
+    # Freeze everything except value_head (policy heads & encoder stay strictly unchanged)
+    for name, p in model.named_parameters():
+        p.requires_grad_(name.startswith("value_head."))
+
+    loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=0, drop_last=False)
+    opt = torch.optim.AdamW(model.value_head.parameters(), lr=lr, weight_decay=1e-4)
+    use_amp = device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+
+    print(
+        f"\n[CRITIC-WARMUP] Before ({epochs} ep, value_head only): "
+        f"train_mae={before_tr['mae']:.4f} open10s_bias={before_tr['open10s_bias']:+.4f} | "
+        f"val_mae={before_va['mae']:.4f} open10s_bias={before_va['open10s_bias']:+.4f}",
+        flush=True,
+    )
+    for ep in range(1, epochs + 1):
+        model.eval()
+        model.value_head.train()
+        tot_loss = 0.0
+        tot_n = 0
+        for batch in loader:
+            s_map = batch["s_map"].to(device, non_blocking=True)
+            s_vec = batch["s_vec"].to(device, non_blocking=True)
+            grid_mask = batch["grid_mask"].to(device, non_blocking=True)
+            a_grid_idx = batch["a_grid_idx"].to(device, non_blocking=True)
+            is_spatial = batch["is_spatial"].to(device, non_blocking=True)
+            g_target = batch["ep_return"].to(device, non_blocking=True)
+            if use_d4:
+                s_map, _, _ = apply_d4_batch_gpu(s_map, grid_mask, a_grid_idx, is_spatial)
+
+            with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
+                _, joint_z, _ = model.encode(s_map, s_vec)
+            with torch.amp.autocast("cuda", enabled=use_amp):
+                v_pred = model.value_head(joint_z.detach()).squeeze(-1)
+                loss = F.mse_loss(v_pred.float(), g_target)
+
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.value_head.parameters(), 2.0)
+            scaler.step(opt)
+            scaler.update()
+
+            bs = len(g_target)
+            tot_loss += float(loss.item()) * bs
+            tot_n += bs
+        ep_stats = _critic_calibration_stats(model, train_ds, device)
+        print(
+            f"  Warmup Ep {ep}/{epochs} | mse={tot_loss / max(1, tot_n):.4f} | "
+            f"train_mae={ep_stats['mae']:.4f} open10s_bias={ep_stats['open10s_bias']:+.4f} "
+            f"mid10_30s_bias={ep_stats['mid10_30s_bias']:+.4f}",
+            flush=True,
+        )
+
+    # Restore full trainability on model, and sync ONLY value_head into frozen ref_model for GAE
+    for p in model.parameters():
+        p.requires_grad_(True)
+    ref_model.value_head.load_state_dict(model.value_head.state_dict())
+    ref_model.eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    after_tr = _critic_calibration_stats(ref_model, train_ds, device)
+    after_va = _critic_calibration_stats(ref_model, val_ds, device)
+    print(
+        f"[CRITIC-WARMUP] After: train_mae={after_tr['mae']:.4f} open10s_bias={after_tr['open10s_bias']:+.4f} | "
+        f"val_mae={after_va['mae']:.4f} open10s_bias={after_va['open10s_bias']:+.4f}",
+        flush=True,
+    )
+    return {"before_train": before_tr, "after_train": after_tr, "before_val": before_va, "after_val": after_va}
 
 
 @torch.no_grad()
@@ -351,15 +535,15 @@ def assign_step_credit_and_gae(
     ref_model: FactorizedBattlePolicy,
     device: torch.device,
     *,
-    gamma: float = 0.992,
-    gae_lambda: float = 0.95,
+    gamma: float = 0.975,
+    gae_lambda: float = 0.90,
     beta: float = 0.80,
     min_weight: float = 0.10,
     max_weight: float = 6.0,
-    step_mix: float = 0.70,
+    bad_act_max_weight: float = BAD_ACT_MAX_WEIGHT,
     verbose: bool = True,
 ) -> dict[str, float]:
-    """Compute step-level discounted returns G_t, GAE advantages A_t, and per-step AWR weights for every episode."""
+    """Compute short-horizon GAE advantages and slot-weighted greedy AWR weights with hard cap on r_act < 0."""
     ref_model.eval()
     by_layout: dict[str, list[float]] = {}
     all_ep_rets: list[float] = []
@@ -372,17 +556,34 @@ def assign_step_credit_and_gae(
             by_layout.setdefault(lk, []).append(r_ep)
     global_mean = float(np.mean(all_ep_rets)) if all_ep_rets else 0.0
 
-    # First pass: compute dense rewards, reference values V_ref(s_t), discounted returns G_t, and raw GAE A_t
+    # First pass: ensure dense rewards/G_t exist, evaluate warmed V_ref(s_t), and compute short-horizon GAE
     all_act_gae: list[float] = []
     all_act_ep_adv: list[float] = []
+    all_act_r: list[float] = []
     slot_credit_log: dict[int, list[tuple[float, float, float, str]]] = {}
+    gae_by_bucket: dict[str, list[float]] = {"0-10s": [], "10-30s": [], ">30s": []}
+    n_freeze_total = 0
+    n_freeze_empty = 0
 
     for ep in ds.episodes:
-        r_env, r_act = compute_dense_step_rewards(ep)
-        r_tot = r_env + r_act
-        t_len = len(r_tot)
+        if "r_tot" not in ep or "r_act" not in ep or "step_returns" not in ep:
+            r_env, r_act = compute_dense_step_rewards(ep)
+            r_tot = r_env + r_act
+            t_len = len(r_tot)
+            g_ret = np.zeros(t_len, dtype=np.float32)
+            running_g = 0.0
+            for t in range(t_len - 1, -1, -1):
+                running_g = float(r_tot[t]) + gamma * running_g
+                g_ret[t] = running_g
+            ep["r_env"] = r_env
+            ep["r_act"] = r_act
+            ep["r_tot"] = r_tot
+            ep["step_returns"] = g_ret
+        else:
+            r_tot = ep["r_tot"]
+            r_act = ep["r_act"]
+            t_len = len(r_tot)
 
-        # Evaluate frozen reference Critic V_ref(s_t) in chunks on GPU
         v_ref = np.zeros(t_len, dtype=np.float32)
         s_map_np = ep["s_map"]
         s_vec_np = ep["s_vec"]
@@ -393,15 +594,10 @@ def assign_step_credit_and_gae(
             _, joint_z, _ = ref_model.encode(sm, sv)
             v_ref[start:end] = ref_model.value_head(joint_z).squeeze(-1).float().cpu().numpy()
 
-        # Backward pass for true discounted return G_t and GAE(gamma, lambda)
-        g_ret = np.zeros(t_len, dtype=np.float32)
         gae = np.zeros(t_len, dtype=np.float32)
-        running_g = 0.0
         running_gae = 0.0
         for t in range(t_len - 1, -1, -1):
             next_v = float(v_ref[t + 1]) if t + 1 < t_len else 0.0
-            running_g = float(r_tot[t]) + gamma * running_g
-            g_ret[t] = running_g
             delta = float(r_tot[t]) + gamma * next_v - float(v_ref[t])
             running_gae = delta + gamma * gae_lambda * running_gae
             gae[t] = running_gae
@@ -410,58 +606,113 @@ def assign_step_credit_and_gae(
         base = float(np.mean(by_layout[lk])) if (lk is not None and len(by_layout.get(lk, [])) >= 2) else global_mean
         ep_adv = ep["ep_outcome_ret"] - base
 
-        ep["step_returns"] = g_ret
         ep["raw_gae"] = gae
-        ep["r_act"] = r_act
         ep["ep_adv"] = ep_adv
 
         act_idx = np.flatnonzero(ep["a_slot"] != 0)
         for ti in act_idx:
-            all_act_gae.append(float(gae[ti]))
+            g_val = float(gae[ti])
+            all_act_gae.append(g_val)
             all_act_ep_adv.append(float(ep_adv))
+            all_act_r.append(float(r_act[ti]))
+            if ti < 100:
+                gae_by_bucket["0-10s"].append(g_val)
+            elif ti < 300:
+                gae_by_bucket["10-30s"].append(g_val)
+            else:
+                gae_by_bucket[">30s"].append(g_val)
+            if int(ep["a_slot"][ti]) == 12:
+                n_freeze_total += 1
+                if ep.get("freeze_empty_flags") is not None and bool(ep["freeze_empty_flags"][ti]):
+                    n_freeze_empty += 1
 
     gae_mean = float(np.mean(all_act_gae)) if all_act_gae else 0.0
     gae_std = max(float(np.std(all_act_gae)), 1e-4) if all_act_gae else 1.0
     ep_mean = float(np.mean(all_act_ep_adv)) if all_act_ep_adv else 0.0
     ep_std = max(float(np.std(all_act_ep_adv)), 1e-4) if all_act_ep_adv else 1.0
+    # Zero-preserving RMS scale so r_act > 0 stays positive, r_act < 0 stays negative, and unit scale matches GAE/ep
+    r_act_scale = max(float(np.sqrt(np.mean(np.square(all_act_r)))), 0.08) if all_act_r else 0.15
 
-    # Second pass: normalize & blend step-level GAE with episode-level advantage -> per-step AWR weight w_t
+    # Second pass: slot-weighted blend (short-horizon micro vs medium-horizon planning) + hard cap on r_act < 0
+    max_bad_w_seen = 0.0
+    n_bad_capped = 0
     for ep in ds.episodes:
-        gae_norm = (ep["raw_gae"] - gae_mean) / gae_std
-        ep_norm = (ep["ep_adv"] - ep_mean) / ep_std
-        # Add extra emphasis on immediate action-window credit r_act[t] for action ticks
-        blended_adv = step_mix * gae_norm + (1.0 - step_mix) * ep_norm + 2.0 * ep["r_act"]
+        a_slot = ep["a_slot"]
+        r_act = ep["r_act"]
+        gae_norm = np.clip((ep["raw_gae"] - gae_mean) / gae_std, -3.0, 3.0)
+        ep_norm = float(np.clip((ep["ep_adv"] - ep_mean) / ep_std, -3.0, 3.0))
+        r_act_norm = np.clip(r_act / r_act_scale, -3.0, 3.0)
+
+        # Default (No-Op & any uncategorized slot): short-horizon GAE + episode outcome
+        blended_adv = (NOOP_GAE_WEIGHT * gae_norm + (1.0 - NOOP_GAE_WEIGHT) * ep_norm).astype(np.float32)
+        for ti in np.flatnonzero(a_slot != 0):
+            s = int(a_slot[ti])
+            if s in SHORT_HORIZON_SLOTS:
+                wr, wg, we = SHORT_HORIZON_WEIGHTS  # 50% r_act + 30% GAE + 20% episode
+            elif s in MED_HORIZON_SLOTS:
+                wr, wg, we = MED_HORIZON_WEIGHTS    # 45% r_act + 20% GAE + 35% episode
+            else:
+                wr, wg, we = SHORT_HORIZON_WEIGHTS
+            blended_adv[ti] = wr * float(r_act_norm[ti]) + wg * float(gae_norm[ti]) + we * ep_norm
+
         blended_adv = np.clip(blended_adv, -2.5, 3.0)
         w = np.clip(np.exp(blended_adv / max(beta, 1e-3)), min_weight, max_weight).astype(np.float32)
+
+        # Hard constraint: any bad action (r_act < 0) is strictly capped at <= bad_act_max_weight (0.70)
+        bad_mask = (a_slot != 0) & (r_act < 0.0)
+        if bad_mask.any():
+            n_bad_capped += int((w[bad_mask] > bad_act_max_weight).sum())
+            w[bad_mask] = np.minimum(w[bad_mask], bad_act_max_weight)
+            max_bad_w_seen = max(max_bad_w_seen, float(w[bad_mask].max()))
+
         ep["step_weights"] = w
 
         short_name = "/".join(Path(ep["path"]).parts[-3:-1])
-        for ti in np.flatnonzero(ep["a_slot"] != 0):
-            s = int(ep["a_slot"][ti])
+        for ti in np.flatnonzero(a_slot != 0):
+            s = int(a_slot[ti])
             slot_credit_log.setdefault(s, []).append(
-                (float(w[ti]), float(ep["r_act"][ti]), float(ep["dest"]), short_name)
+                (float(w[ti]), float(r_act[ti]), float(ep["dest"]), short_name)
             )
 
     if verbose and slot_credit_log:
-        print("\n[CREDIT-ASSIGNMENT] Per-slot step-level weight & local credit spread across training episodes:")
-        print(f"  {'Slot':<4} {'Name':<17} {'N':>3} | {'r_act(min/avg/max)':<21} | {'AWR_w(min/avg/max)':<21} | {'Pos/Neg':>7}")
+        b_str = " | ".join(
+            f"{k}: raw={np.mean(v):+.3f} (n={len(v)})" if v else f"{k}: n=0"
+            for k, v in gae_by_bucket.items()
+        )
+        print(
+            f"\n[CREDIT-ASSIGNMENT] Short-Horizon Greedy Credit (gamma={gamma}, lam={gae_lambda}, "
+            f"r_act_rms={r_act_scale:.3f}, bad_cap<={bad_act_max_weight:.2f}, "
+            f"max_w(r<0)={max_bad_w_seen:.2f}, capped={n_bad_capped}, freeze_empty={n_freeze_empty}/{n_freeze_total}):"
+        )
+        print(f"  [GAE-BY-TIME] {b_str}")
+        print(
+            f"  {'Slot':<4} {'Name':<17} {'Grp':<5} {'N':>3} | "
+            f"{'r_act(min/avg/max)':<21} | {'AWR_w(min/avg/max)':<21} | {'Pos/Neg':>7} | {'r<0 maxW':>8}"
+        )
         for s in sorted(slot_credit_log):
             recs = slot_credit_log[s]
             ws = [x[0] for x in recs]
             rs = [x[1] for x in recs]
+            bad_ws = [x[0] for x in recs if x[1] < 0.0]
             n_pos = sum(1 for x in ws if x >= 1.15)
             n_neg = sum(1 for x in ws if x <= 0.85)
+            grp = "short" if s in SHORT_HORIZON_SLOTS else ("med" if s in MED_HORIZON_SLOTS else "other")
+            bad_s = f"{max(bad_ws):.2f}" if bad_ws else "  - "
             print(
-                f"  {s:<4} {SLOT_NAMES.get(s, '?'):<17} {len(recs):>3} | "
+                f"  {s:<4} {SLOT_NAMES.get(s, '?'):<17} {grp:<5} {len(recs):>3} | "
                 f"{min(rs):+6.2f}/{np.mean(rs):+6.2f}/{max(rs):+6.2f} | "
                 f"{min(ws):5.2f} / {np.mean(ws):5.2f} / {max(ws):5.2f} | "
-                f"{n_pos:>3}/{n_neg:<3}"
+                f"{n_pos:>3}/{n_neg:<3} | {bad_s:>8}"
             )
         print("", flush=True)
 
     return {
         "mean_return": round(global_mean, 4),
         "gae_std": round(gae_std, 4),
+        "r_act_scale": round(r_act_scale, 4),
+        "max_bad_w": round(max_bad_w_seen, 4),
+        "freeze_empty": n_freeze_empty,
+        "freeze_total": n_freeze_total,
         "n_action_frames": len(all_act_gae),
     }
 
@@ -533,11 +784,13 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-4, help="Lower LR than BC for stable RL fine-tuning")
     parser.add_argument("--weight-decay", type=float, default=1e-3)
-    parser.add_argument("--gamma", type=float, default=0.992, help="Per-tick discount factor at 10Hz (~0.92 per second)")
-    parser.add_argument("--gae-lambda", type=float, default=0.95, help="GAE trace decay lambda")
-    parser.add_argument("--step-mix", type=float, default=0.70, help="Weight on step-level GAE vs episode outcome advantage")
+    parser.add_argument("--gamma", type=float, default=0.975, help="Per-tick short-horizon discount at 10Hz (~0.78/s)")
+    parser.add_argument("--gae-lambda", type=float, default=0.90, help="Short-horizon GAE trace decay lambda")
+    parser.add_argument("--critic-warmup-epochs", type=int, default=2, help="Epochs to warm up value_head before GAE")
+    parser.add_argument("--critic-warmup-lr", type=float, default=5e-4, help="LR for frozen-policy Critic warm-up")
     parser.add_argument("--beta", type=float, default=0.80, help="AWR temperature on normalized advantage")
     parser.add_argument("--max-weight", type=float, default=6.0, help="Upper clip on exp(A/beta) advantage weight")
+    parser.add_argument("--bad-act-max-weight", type=float, default=BAD_ACT_MAX_WEIGHT, help="Hard AWR_w cap when r_act < 0")
     parser.add_argument("--kl-coef", type=float, default=0.18, help="Frozen BC reference KL regularization weight")
     parser.add_argument("--critic-coef", type=float, default=0.50, help="Value head MSE loss weight")
     parser.add_argument("--grid-sigma", type=float, default=1.5)
@@ -548,6 +801,7 @@ def main() -> None:
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--min-destruction", type=int, default=30)
     parser.add_argument("--no-d4", action="store_true")
+    parser.add_argument("--diag-only", action="store_true", help="Run Critic warm-up + credit diagnostic only, skip RL update")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
@@ -601,6 +855,26 @@ def main() -> None:
     for p in ref_model.parameters():
         p.requires_grad_(False)
 
+    use_d4 = not args.no_d4
+
+    # Step 1: Precompute dense rewards & short-horizon discounted returns G_t under gamma=0.975
+    precompute_short_horizon_returns(train_ds, gamma=args.gamma)
+    precompute_short_horizon_returns(val_ds, gamma=args.gamma)
+
+    # Step 2: Freeze policy heads & warm up Critic (value_head) to align with new short-horizon G_t scale
+    warmup_stats = warmup_critic(
+        model,
+        ref_model,
+        train_ds,
+        val_ds,
+        device,
+        epochs=args.critic_warmup_epochs,
+        batch_size=max(64, args.batch_size * 2),
+        lr=args.critic_warmup_lr,
+        use_d4=use_d4,
+    )
+
+    # Step 3: Compute short-horizon GAE & slot-weighted greedy AWR weights with hard cap on r_act < 0
     credit_stats = assign_step_credit_and_gae(
         train_ds,
         ref_model,
@@ -609,7 +883,7 @@ def main() -> None:
         gae_lambda=args.gae_lambda,
         beta=args.beta,
         max_weight=args.max_weight,
-        step_mix=args.step_mix,
+        bad_act_max_weight=args.bad_act_max_weight,
         verbose=True,
     )
     assign_step_credit_and_gae(
@@ -620,9 +894,12 @@ def main() -> None:
         gae_lambda=args.gae_lambda,
         beta=args.beta,
         max_weight=args.max_weight,
-        step_mix=args.step_mix,
+        bad_act_max_weight=args.bad_act_max_weight,
         verbose=False,
     )
+    if args.diag_only:
+        print(f"[DIAG-ONLY] Critic warmup={warmup_stats} | Credit={credit_stats}", flush=True)
+        return
 
     is_rl_ep = [str(Path(ep["path"]).resolve()) in rl_set for ep in train_ds.episodes]
     sampler = build_rl_sampler(
@@ -638,7 +915,6 @@ def main() -> None:
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.lr * 0.1)
     use_amp = device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-    use_d4 = not args.no_d4
 
     n_rl_eps = sum(is_rl_ep)
     n_bc_eps = len(is_rl_ep) - n_rl_eps
@@ -749,10 +1025,13 @@ def main() -> None:
                     "epoch": ep,
                     "init_ckpt": str(args.init_ckpt),
                     "rl_params": {
-                        "mode": "step_level_gae_awr",
+                        "mode": "short_horizon_greedy_gae_awr",
                         "gamma": args.gamma,
                         "gae_lambda": args.gae_lambda,
-                        "step_mix": args.step_mix,
+                        "critic_warmup_epochs": args.critic_warmup_epochs,
+                        "short_horizon_weights": list(SHORT_HORIZON_WEIGHTS),
+                        "med_horizon_weights": list(MED_HORIZON_WEIGHTS),
+                        "bad_act_max_weight": args.bad_act_max_weight,
                         "beta": args.beta,
                         "kl_coef": args.kl_coef,
                         "max_weight": args.max_weight,
