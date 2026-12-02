@@ -6,11 +6,17 @@ Solves the single-episode credit-assignment problem instead of grading every act
        - Town Hall demolition event:  +0.25 when s_map[t, 0] (TH) drops from alive -> dead
        - Core defense demolition:     +0.25 * normalized drop in s_map[:, 1] (core defense mass)
        - Terminal star & dest bonus:  +0.65 (3*), +0.15 (2*), -0.25 (0*) + 0.20 * (final_dest / 100)
-  2. Action-Window Local Credit r_act[t] (measured over the 5-6s window immediately after each action):
+  2. Action-Window Local Credit r_act[t] (measured over the 5-8s window immediately after each action):
        - Heal (slot 11):        +0.28 * (hurt_before - hurt_after) if it genuinely heals hurt troops & army lives;
                                 -0.15 if wasted on healthy troops (<0.15) or fails to lower hurt_ratio
-       - Rage (17) / Warden(9): +0.25 * burst (dest gain + core wipe + TH kill + Warden survival in 6s);
-                                -0.12 if zero progress or Warden dies within 3s
+       - Warden Tome (slot 9):  Dedicated counterfactual death-risk proxy (`_score_warden_tome`):
+                                  (a) Risk gate: requires real core fire density (s_map[:,1]), TH proximity/demolition
+                                      (s_map[:,0]), or rapid pre-cast hurt_ratio spike (s_map[:,8]); outer low-fire
+                                      early casts are penalized even if outer buildings fall.
+                                  (b) Army survival & HP stabilization 5-8s post-cast (s_map[:,4] army_ratio & hurt);
+                                      heavy core attrition is penalized even if Warden himself survives.
+                                  (c) Core Tome + CC Rage (slot 17 within +-2.5s) burst synergy bonus.
+       - CC Rage (slot 17):     Dedicated core burst reward (dest gain + core wipe + TH kill in 6s); -0.10 if low impact.
        - Overgrowth(18)/Frz(12):+0.20 if army stays alive (>=60% mass) AND keeps advancing (+dest);
                                 -0.18 if army stalls (e.g. Overgrowth froze core!) or gets wiped (<30% mass)
        - RC (10) / Revive (16): +0.16 if target hero survives 5s and contributes progress; -0.12 if instant KO
@@ -70,6 +76,118 @@ def rl_episode_return(dest: float, stars: int) -> float:
 def _layout_key(path_str: str) -> str | None:
     m = re.search(r"(layout-\d+)", path_str.replace("\\", "/"))
     return m.group(1) if m else None
+
+
+_GRID_YY, _GRID_XX = np.mgrid[:GRID_SIZE, :GRID_SIZE]
+
+
+def _score_warden_tome(
+    t: int,
+    t_len: int,
+    s_map: np.ndarray,
+    a_slot: np.ndarray,
+    dest_mono: np.ndarray,
+    th_alive: np.ndarray,
+    core_mass_mono: np.ndarray,
+    core_init: float,
+    army_mass: np.ndarray,
+    hurt_curve: np.ndarray,
+    hero_hps: np.ndarray,
+) -> float:
+    """Counterfactual death-risk proxy for Grand Warden Eternal Tome (slot == 9).
+
+    Decoupled helper so `compute_dense_step_rewards` stays modular and ready for future IQL Q(s, slot) Critic.
+      1. Pre-cast "would-die-without-Tome" risk gate (local core fire, TH threat, rapid 1s hurt spike).
+         Outer low-fire / non-spiking early casts are penalized regardless of outer building destruction.
+      2. Post-cast 5-8s main-army survival & hurt_ratio stabilization (penalizes heavy army attrition even
+         when Grand Warden himself survives).
+      3. Core "Warden Tome + CC Rage" (+-2.5s) burst synergy bonus.
+    """
+    # 1. Army centroid (s_map[:, 4]) and pre-cast risk signals
+    am = s_map[t, 4]
+    asum = float(am.sum())
+    if asum > 1e-4:
+        ac = float((am * _GRID_XX).sum() / asum)
+        ar = float((am * _GRID_YY).sum() / asum)
+    else:
+        ac, ar = GRID_SIZE * 0.5, GRID_SIZE * 0.5
+
+    r0, r1 = max(0, int(round(ar)) - 7), min(GRID_SIZE, int(round(ar)) + 8)
+    c0, c1 = max(0, int(round(ac)) - 7), min(GRID_SIZE, int(round(ac)) + 8)
+    local_core = float(s_map[t, 1, r0:r1, c0:c1].sum())
+    core_fire = float(np.clip((local_core - 30.0) / 110.0, 0.0, 1.0))
+
+    t_end6 = min(t_len - 1, t + 60)
+    t_end8 = min(t_len - 1, t + 80)
+    dest_gain_6s = float(dest_mono[t_end6] - dest_mono[t])
+    core_drop_6s = float(max(0.0, core_mass_mono[t] - core_mass_mono[t_end6])) / core_init
+    th_fell_8s = bool(th_alive[t] and (not th_alive[t_end8]))
+
+    if th_alive[t]:
+        th_r, th_c = np.unravel_index(int(np.argmax(s_map[t, 0])), (GRID_SIZE, GRID_SIZE))
+        dist_th = float(np.hypot(ac - th_c, ar - th_r))
+    else:
+        dist_th = 99.0
+
+    if (th_alive[t] and dist_th <= 9.5) or th_fell_8s:
+        th_threat = 1.0
+    elif th_alive[t] and dist_th <= 14.0:
+        th_threat = 0.5
+    else:
+        th_threat = 0.0
+
+    # Pre-cast 1.0s hurt_ratio level & spike (s_map[:, 8])
+    hurt_now = float(hurt_curve[max(0, t - 2) : t + 1].mean())
+    hurt_prev = float(hurt_curve[max(0, t - 12) : max(1, t - 7)].mean()) if t >= 8 else 0.0
+    hurt_spike = max(0.0, hurt_now - hurt_prev)
+    hurt_pressure = (
+        0.65 * float(np.clip(hurt_spike / 0.16, 0.0, 1.0))
+        + 0.35 * float(np.clip((hurt_now - 0.55) / 0.35, 0.0, 1.0))
+    )
+
+    risk = float(np.clip(0.50 * core_fire + 0.30 * th_threat + 0.35 * hurt_pressure, 0.0, 1.0))
+
+    # Hard risk gate: outer low-fire, non-TH, non-spiking early Tome -> wasted invulnerability
+    if local_core < 45.0 and th_threat < 0.5 and hurt_spike < 0.12:
+        return float(np.clip(-0.18 + 0.15 * risk, -0.18, -0.06))
+
+    # 2. Main-army survival & HP stabilization 5-8s after Tome (not just Warden himself!)
+    army_base = max(float(army_mass[max(0, t - 3) : t + 1].mean()), 1e-3)
+    lo5, hi8 = min(t_len - 1, t + 50), min(t_len, t + 80)
+    army_ratio_58 = float(army_mass[lo5:hi8].mean()) / army_base if hi8 > lo5 else 1.0
+    lo_h, hi_h = min(t_len - 1, t + 35), min(t_len, t + 75)
+    hurt_post = float(hurt_curve[lo_h:hi_h].mean()) if hi_h > lo_h else hurt_now
+    hurt_stabilized = hurt_now - hurt_post
+    warden_alive_5s = float(hero_hps[min(t_len - 1, t + 50), 2]) > 0.05
+
+    # Penalize heavy core army attrition even if Warden himself survived
+    if army_ratio_58 < 0.55:
+        attrition_pen = -0.20 + 0.22 * (army_ratio_58 / 0.55)  # ~ -0.20 .. -0.08
+        if not warden_alive_5s:
+            attrition_pen -= 0.06
+        return float(np.clip(attrition_pen, -0.24, -0.06))
+
+    surv_term = float(np.clip((army_ratio_58 - 0.55) / 0.55, 0.0, 1.0))
+    stab_term = float(np.clip((hurt_stabilized + 0.04) / 0.24, 0.0, 1.0))
+    burst_term = float(np.clip(0.9 * dest_gain_6s + 0.9 * core_drop_6s + (0.18 if th_fell_8s else 0.0), 0.0, 0.35))
+
+    score = (0.20 * surv_term + 0.10 * stab_term + 0.50 * burst_term) * (0.30 + 0.70 * risk) - 0.07 * (1.0 - risk)
+    if not warden_alive_5s:
+        score -= 0.08
+    if dest_gain_6s < 0.02 and not th_fell_8s:
+        score -= 0.08
+
+    # 3. Core "Warden Tome + CC Rage (slot 17)" synergy bonus (+-2.5s = +-25 ticks at 10Hz)
+    has_rage_synergy = bool((a_slot[max(0, t - 25) : min(t_len, t + 26)] == 17).any())
+    if (
+        has_rage_synergy
+        and (local_core >= 50.0 or th_threat >= 0.5)
+        and army_ratio_58 >= 0.65
+        and (dest_gain_6s >= 0.08 or core_drop_6s >= 0.10 or th_fell_8s)
+    ):
+        score += 0.14
+
+    return float(np.clip(score, -0.24, 0.42))
 
 
 def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
@@ -140,15 +258,18 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
             else:
                 r_act[t] = 0.02
 
-        elif s in (9, 17):  # Grand Warden Tome (9) / CC Rage (17): reward core burst + Warden survival
+        elif s == 9:  # Grand Warden Eternal Tome: counterfactual death-risk + army survival + Rage synergy
+            r_act[t] = _score_warden_tome(
+                t, t_len, s_map, a_slot, dest_mono, th_alive,
+                core_mass_mono, core_init, army_mass, hurt_curve, hero_hps,
+            )
+
+        elif s == 17:  # CC Rage Spell: reward core burst + TH demolition
             burst = 1.4 * dest_gain_6s + 0.8 * core_drop_6s + (0.20 if th_fell_6s else 0.0)
-            warden_alive_3s = float(hero_hps[min(t_len - 1, t + 30), 2]) > 0.05
             if burst >= 0.12 or th_fell_6s:
                 r_act[t] = float(np.clip(burst, 0.08, 0.35))
-            elif s == 9 and (not warden_alive_3s):
-                r_act[t] = -0.14  # Late Tome / Warden died immediately
             elif dest_gain_6s < 0.02:
-                r_act[t] = -0.10  # Low-impact cast
+                r_act[t] = -0.10
             else:
                 r_act[t] = float(np.clip(burst - 0.04, -0.05, 0.15))
 
