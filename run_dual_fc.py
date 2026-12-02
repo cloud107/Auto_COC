@@ -27,6 +27,8 @@ ROOT = Path(__file__).resolve().parent
 # Calibrated 1800x1440 MuMu coordinates (5:4 landscape)
 CLAN_CHAT_TAB = (108, 710)
 FC_GREEN_BTN = (557, 1377)
+GROUP_FC_GREEN_BTN = (1016, 1380)
+GROUP_CL_CIRCLE = (96, 350)
 FC_CHANGE_LAYOUT_BTN = (362, 664)
 FC_START_BTN = (1472, 664)
 FC_LAYOUT_CARDS = ((320, 520), (800, 520), (1280, 520))
@@ -75,6 +77,15 @@ def _is_clan_chat_open(bgr: np.ndarray) -> bool:
     return float(orange.mean()) > 0.35
 
 
+def _is_group_chat_open(bgr: np.ndarray) -> bool:
+    """Detect whether the wider Global/Group Chat drawer is open via its orange '<' close tab (x=62..68%, y=42..52%)."""
+    h, w = bgr.shape[:2]
+    tab = bgr[int(h * 0.42) : int(h * 0.52), int(w * 0.62) : int(w * 0.68)]
+    hsv = cv2.cvtColor(tab, cv2.COLOR_BGR2HSV)
+    orange = (hsv[:, :, 0] >= 10) & (hsv[:, :, 0] <= 26) & (hsv[:, :, 1] >= 160) & (hsv[:, :, 2] >= 160)
+    return float(orange.mean()) > 0.35
+
+
 GAME_PACKAGE = "com.atrasis.live"
 GAME_ACTIVITY = "com.atrasis.live/com.atrasis.main.AtrasisGameApp"
 
@@ -103,8 +114,27 @@ def _ensure_awake(adb: list[str], label: str) -> np.ndarray:
     return bgr
 
 
-def _ensure_chat_open(adb: list[str], label: str) -> np.ndarray:
+def _ensure_chat_open(adb: list[str], label: str, chat_mode: str = "clan") -> np.ndarray:
     bgr = _ensure_awake(adb, label)
+    if chat_mode == "group":
+        if not _is_group_chat_open(bgr):
+            if _is_clan_chat_open(bgr):
+                # Switch from Clan Chat tab to middle Group Chat tab, then select first group circle
+                taps(adb, "input tap 820 670")
+                time.sleep(1.0)
+                taps(adb, f"input tap {GROUP_CL_CIRCLE[0]} {GROUP_CL_CIRCLE[1]}")
+                time.sleep(1.0)
+            else:
+                taps(adb, f"input tap {CLAN_CHAT_TAB[0]} {CLAN_CHAT_TAB[1]}")
+                time.sleep(1.3)
+                bgr = _screencap_bgr(adb)
+                if _is_clan_chat_open(bgr) and not _is_group_chat_open(bgr):
+                    taps(adb, "input tap 820 670")
+                    time.sleep(1.0)
+                    taps(adb, f"input tap {GROUP_CL_CIRCLE[0]} {GROUP_CL_CIRCLE[1]}")
+                    time.sleep(1.0)
+            bgr = _screencap_bgr(adb)
+        return bgr
     if not _is_clan_chat_open(bgr):
         taps(adb, f"input tap {CLAN_CHAT_TAB[0]} {CLAN_CHAT_TAB[1]}")
         time.sleep(1.3)
@@ -112,11 +142,14 @@ def _ensure_chat_open(adb: list[str], label: str) -> np.ndarray:
     return bgr
 
 
-def _find_chat_attack_button(bgr: np.ndarray) -> tuple[int, int] | None:
-    """Locate the bottom-most red '进攻' button inside the left Clan Chat panel."""
+def _find_chat_attack_button(bgr: np.ndarray, chat_mode: str = "clan") -> tuple[int, int] | None:
+    """Locate the bottom-most red '进攻' button inside the left Clan/Group Chat panel."""
     h, w = bgr.shape[:2]
-    # Red '进攻' button sits in the right half of the chat drawer: x in [380..640], y in [220..1320]
-    x0, x1 = int(w * 0.21), int(w * 0.36)
+    # Red '进攻' button sits in the right half of the chat drawer
+    if chat_mode == "group":
+        x0, x1 = int(w * 0.44), int(w * 0.60)
+    else:
+        x0, x1 = int(w * 0.21), int(w * 0.36)
     y0, y1 = int(h * 0.15), int(h * 0.92)
     roi = bgr[y0:y1, x0:x1]
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
@@ -135,8 +168,8 @@ def _find_chat_attack_button(bgr: np.ndarray) -> tuple[int, int] | None:
     return best
 
 
-def defender_issue_challenge(def_adb: list[str], layout_slot: int) -> None:
-    """Have Defender open Friendly Challenge, pick `layout_slot` (1..9), and post it to Clan Chat.
+def defender_issue_challenge(def_adb: list[str], layout_slot: int, chat_mode: str = "clan") -> None:
+    """Have Defender open Friendly Challenge, pick `layout_slot` (1..9), and post it to Clan/Group Chat.
 
     Calibrated zero-drift scroll positions on 1800x1440 (9 total slots: 1..3 Home Village, 4..9 War Base):
       - Slots 1..3 (left wall, no scroll): x = 320, 800, 1280
@@ -144,9 +177,10 @@ def defender_issue_challenge(def_adb: list[str], layout_slot: int) -> None:
       - Slot  6    (1 slow swipe 1620->180 1000ms): x = 575
       - Slots 7..9 (5 swipes to right wall): x = 525, 1005, 1485
     """
-    _ensure_chat_open(def_adb, "DEF")
+    _ensure_chat_open(def_adb, "DEF", chat_mode=chat_mode)
     # Open Friendly Challenge dialog
-    taps(def_adb, f"input tap {FC_GREEN_BTN[0]} {FC_GREEN_BTN[1]}")
+    fc_btn = GROUP_FC_GREEN_BTN if chat_mode == "group" else FC_GREEN_BTN
+    taps(def_adb, f"input tap {fc_btn[0]} {fc_btn[1]}")
     time.sleep(1.4)
     # Open layout picker
     taps(def_adb, f"input tap {FC_CHANGE_LAYOUT_BTN[0]} {FC_CHANGE_LAYOUT_BTN[1]}")
@@ -195,21 +229,22 @@ def attacker_return_home(atk_adb: list[str], templates: list) -> None:
         time.sleep(3.5)
 
 
-def attacker_accept_challenge(atk_adb: list[str], templates: list) -> None:
-    """Have Attacker return home if needed, tap the latest red '进攻' in Clan Chat, and enter pre_deployment."""
+def attacker_accept_challenge(atk_adb: list[str], templates: list, chat_mode: str = "clan") -> None:
+    """Have Attacker return home if needed, tap the latest red '进攻' in Clan/Group Chat, and enter pre_deployment."""
     attacker_return_home(atk_adb, templates)
 
     btn = None
+    scroll_x = 550 if chat_mode == "group" else 350
     for attempt in range(4):
-        bgr = _ensure_chat_open(atk_adb, "ATK")
-        btn = _find_chat_attack_button(bgr)
+        bgr = _ensure_chat_open(atk_adb, "ATK", chat_mode=chat_mode)
+        btn = _find_chat_attack_button(bgr, chat_mode=chat_mode)
         if btn is not None:
             break
         # Scroll chat to bottom just in case
-        taps(atk_adb, "input swipe 350 1100 350 400 250")
+        taps(atk_adb, f"input swipe {scroll_x} 1100 {scroll_x} 400 250")
         time.sleep(1.0)
     if btn is None:
-        raise RuntimeError("Could not find red '进攻' Friendly Challenge button in Attacker Clan Chat")
+        raise RuntimeError(f"Could not find red '进攻' Friendly Challenge button in Attacker {chat_mode} chat")
 
     taps(atk_adb, f"input tap {btn[0]} {btn[1]}")
     time.sleep(1.6)
@@ -242,6 +277,7 @@ def main() -> None:
     parser.add_argument("--save-clean-frames", action="store_true", help="Save clean unannotated frames")
     parser.add_argument("--stage2-policy", type=Path, default=None, help="Optional Stage 2 checkpoint .pt")
     parser.add_argument("--stage2-temp", type=float, default=0.0)
+    parser.add_argument("--chat-mode", choices=("clan", "group"), default="clan", help="Friendly Challenge chat drawer mode")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--cooldown", type=float, default=3.0)
     args = parser.parse_args()
@@ -278,8 +314,8 @@ def main() -> None:
             last_exc = None
             for setup_try in range(2):
                 try:
-                    defender_issue_challenge(def_adb, slot)
-                    attacker_accept_challenge(atk_adb, templates)
+                    defender_issue_challenge(def_adb, slot, chat_mode=args.chat_mode)
+                    attacker_accept_challenge(atk_adb, templates, chat_mode=args.chat_mode)
                     setup_ok = True
                     break
                 except Exception as exc:
