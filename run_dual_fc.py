@@ -37,6 +37,23 @@ FC_ARMY_ATTACK_BTN = (1524, 1072)
 RESULT_RETURN_HOME = (902, 1193)
 # (515, 835) lands directly on both "重试" (disconnect) and "重新载入游戏" (idle timeout)
 IDLE_RELOAD_BTN = (515, 835)
+# Atrasis News/Commands popup coordinates (1800x1440) for auto-clearing obstacles blocking a layout
+NEWS_BTN = (615, 1365)
+CMD_REMOVE_OBSTACLES_BTN = (500, 990)
+NEWS_CLOSE_BTN = (1696, 134)
+
+
+def _defender_clear_obstacles(def_adb: list[str]) -> None:
+    """Auto-clear village obstacles via Atrasis Commands -> REMOVE ALL OBSTACLES if a layout is blocked."""
+    print("[DEF] Layout may be blocked by obstacle -> running Commands: REMOVE ALL OBSTACLES...", flush=True)
+    # Dismiss any open layout picker / FC dialog / chat drawer back to Home Village
+    taps(def_adb, "input keyevent 4; sleep 0.6; input keyevent 4; sleep 0.6; input tap 1696 134; sleep 0.8")
+    taps(def_adb, f"input tap {NEWS_BTN[0]} {NEWS_BTN[1]}")
+    time.sleep(3.5)
+    taps(def_adb, f"input tap {CMD_REMOVE_OBSTACLES_BTN[0]} {CMD_REMOVE_OBSTACLES_BTN[1]}")
+    time.sleep(1.5)
+    taps(def_adb, f"input tap {NEWS_CLOSE_BTN[0]} {NEWS_CLOSE_BTN[1]}")
+    time.sleep(1.2)
 
 
 def _adb_cmd(adb_bin: str, serial: str) -> list[str]:
@@ -332,6 +349,12 @@ def main() -> None:
                 except Exception as exc:
                     last_exc = exc
                     print(f"[DUAL-FC {ep_num}/{total}] Setup attempt {setup_try + 1}/2 failed: {exc}", flush=True)
+                    if setup_try == 0 and slot <= 3:
+                        # Home Village slots 1..3 can be blocked by spawned obstacles; auto-clear before retry
+                        try:
+                            _defender_clear_obstacles(def_adb)
+                        except Exception as clr_exc:
+                            print(f"[DEF] Auto-clear obstacles warning: {clr_exc}", flush=True)
                     time.sleep(2.0)
             if not setup_ok:
                 results.append({"episode": ep_num, "layout": slot, "round": rnd, "error": str(last_exc)})
