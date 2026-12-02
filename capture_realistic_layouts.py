@@ -61,25 +61,27 @@ def write_manifest(output):
     pending.replace(manifest)
 
 
-def adb_zoom_out(adb, dev="/dev/input/event4", repeats=2, steps=6):
+def adb_zoom_out(adb, dev="/dev/input/event4", repeats=3, steps=7):
     """Zoom all the way out purely via Android multi-touch pinch over ADB (no Windows foreground/mouse needed!)."""
     cmds = []
-    # /dev/input/event4 ("Xiaomi Touchscreen") uses portrait MT coordinates X:0..1440, Y:0..1800 centered at (720, 900).
-    x1_0, y1_0, x2_0, y2_0 = 240, 380, 1200, 1420
-    x1_1, y1_1, x2_1, y2_1 = 660, 840, 780, 960
+    # /dev/input/event4 ("Xiaomi Input") uses portrait MT coordinates X:0..1440, Y:0..1800 centered at (720, 900).
+    # Start both fingers inside the base interior (red non-deployable zone) and send both slots before the
+    # first SYN_REPORT so Android sees a simultaneous 2-finger pinch with zero accidental troop drop!
+    x1_0, y1_0, x2_0, y2_0 = 360, 520, 1080, 1280
+    x1_1, y1_1, x2_1, y2_1 = 680, 860, 760, 940
     for r in range(repeats):
-        tid0, tid1 = 100 + r * 2, 101 + r * 2
+        tid0, tid1 = 200 + r * 2, 201 + r * 2
         cmds += [
             f"sendevent {dev} 3 47 0",
             f"sendevent {dev} 3 57 {tid0}",
             f"sendevent {dev} 3 53 {x1_0}",
             f"sendevent {dev} 3 54 {y1_0}",
-            f"sendevent {dev} 1 325 1",
-            f"sendevent {dev} 0 0 0",
             f"sendevent {dev} 3 47 1",
             f"sendevent {dev} 3 57 {tid1}",
             f"sendevent {dev} 3 53 {x2_0}",
             f"sendevent {dev} 3 54 {y2_0}",
+            f"sendevent {dev} 1 330 1",
+            f"sendevent {dev} 1 325 1",
             f"sendevent {dev} 0 0 0",
         ]
         for s in range(1, steps + 1):
@@ -94,20 +96,20 @@ def adb_zoom_out(adb, dev="/dev/input/event4", repeats=2, steps=6):
                 f"sendevent {dev} 3 53 {cx2}",
                 f"sendevent {dev} 3 54 {cy2}",
                 f"sendevent {dev} 0 0 0",
-                "sleep 0.02",
+                "sleep 0.025",
             ]
         cmds += [
             f"sendevent {dev} 3 47 1",
             f"sendevent {dev} 3 57 -1",
-            f"sendevent {dev} 0 0 0",
             f"sendevent {dev} 3 47 0",
             f"sendevent {dev} 3 57 -1",
+            f"sendevent {dev} 1 330 0",
             f"sendevent {dev} 1 325 0",
             f"sendevent {dev} 0 0 0",
-            "sleep 0.12",
+            "sleep 0.14",
         ]
     script = "\n".join(cmds) + "\n"
-    subprocess.run([*adb, "shell"], input=script.encode("ascii"), check=True, timeout=15)
+    subprocess.run([*adb, "shell", "sh"], input=script.encode("ascii"), check=True, timeout=15)
 
 
 def zoom_out(result, adb=None):
