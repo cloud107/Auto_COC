@@ -12,7 +12,8 @@ REFERENCE = CAPTURES / "self-attack-current-army-predeploy.png"
 BATTLE_REFERENCE = CAPTURES / "self-attack-battle-hud.png"
 RESULT_REFERENCE = CAPTURES / "self-attack-result-hud.png"
 DEPLOYMENT_MARKERS = ((30, 675, 128, 699), (449, 16, 551, 32))
-BATTLE_MARKERS = ((25, 673, 135, 700), (434, 15, 566, 34), (934, 553, 978, 594))
+# Battle markers: red '放弃' button + top-center '离战斗结束还有：' banner (omits optional 1x speed button)
+BATTLE_MARKERS = ((25, 673, 135, 700), (434, 15, 566, 34))
 RESULT_MARKERS = ((435, 641, 570, 686), (244, 318, 278, 360), (727, 324, 757, 364))
 CARD_CENTERS = (107, 157, 208, 259, 310, 374, 430, 480, 531, 581, 642, 692, 742, 792, 842, 892)
 MAX_MARKER_ERROR = 32
