@@ -307,13 +307,31 @@ def run_stage1(adb, args):
     dragon_stage["status"] = "sent"
     hero_states[0] = 1
 
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 8.5
+    retry_at = time.monotonic() + 2.2
+    retries = 0
     while True:
         first_frame = read_battle_frame(adb, templates, viewport)
         after_dragon, _, phase, _ = first_frame
         if phase == "battle":
             break
-        if time.monotonic() >= deadline:
+        now_t = time.monotonic()
+        if now_t >= retry_at and retries < 2 and dragon_stage["commands"]:
+            retries += 1
+            retry_at = now_t + 2.4
+            px0, py0 = dragon_stage["commands"][0]["points"][0]
+            # Nudge outward from base center & stay safely below top timer HUD (y >= 175)
+            dx, dy = px0 - 900.0, py0 - 620.0
+            norm = max(1.0, math.hypot(dx, dy))
+            step_px = 45.0 * retries
+            nx = int(np.clip(round(px0 + dx / norm * step_px), 90, 1710))
+            ny = int(np.clip(round(py0 + dy / norm * step_px), 175, 1140))
+            print(f"[PRE] Dragon tap ({px0},{py0}) still {phase}; retrying outward at ({nx},{ny})", flush=True)
+            retry_cmd = dict(dragon_stage["commands"][0], points=[(nx, ny)])
+            taps(adb, build_tap_batch([retry_cmd]))
+            dragon_stage["dispatch_finished_monotonic_s"] = time.monotonic()
+            continue
+        if now_t >= deadline:
             raise RuntimeError(f"Dragon deployment did not enter battle: {phase}")
     after_dragon.save(args.output / "dragon_flank.png")
     stage_card_changes(dragon_stage, image, after_dragon, viewport, templates, persist)

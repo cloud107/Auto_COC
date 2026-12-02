@@ -255,7 +255,7 @@ def attacker_return_home(atk_adb: list[str], templates: list) -> None:
         taps(atk_adb, "input tap 143 1238")
         time.sleep(2.5)
         _, _, phase = read_frame(atk_adb, templates)
-    elif phase == "battle":
+    if phase == "battle":
         print("[ATK] Leaving lingering battle screen...", flush=True)
         leave_battle(atk_adb, templates)
         time.sleep(1.8)
