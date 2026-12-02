@@ -93,14 +93,18 @@ def _score_warden_tome(
     army_mass: np.ndarray,
     hurt_curve: np.ndarray,
     hero_hps: np.ndarray,
+    *,
+    hurt_clean: bool = True,
 ) -> float:
     """Counterfactual death-risk proxy for Grand Warden Eternal Tome (slot == 9).
 
     Decoupled helper so `compute_dense_step_rewards` stays modular and ready for future IQL Q(s, slot) Critic.
-      1. Pre-cast "would-die-without-Tome" risk gate (local core fire, TH threat, rapid 1s hurt spike).
-         Outer low-fire / non-spiking early casts are penalized regardless of outer building destruction.
-      2. Post-cast 5-8s main-army survival & hurt_ratio stabilization (penalizes heavy army attrition even
-         when Grand Warden himself survives).
+      1. Pre-cast "would-die-without-Tome" risk gate (local core fire, TH threat, and—when `hurt_clean=True`
+         on post-fix trajectories—rapid 1s hurt spike). Outer low-fire early casts are penalized regardless of
+         outer building destruction. On legacy `.npz` files with inflated `hurt_ratio`, `hurt_clean=False`
+         automatically disables noisy hurt terms so scoring relies strictly on core fire, TH, army survival, and Rage.
+      2. Post-cast 5-8s main-army survival & (when `hurt_clean=True`) hurt_ratio stabilization (penalizes heavy
+         army attrition even when Grand Warden himself survives).
       3. Core "Warden Tome + CC Rage" (+-2.5s) burst synergy bonus.
     """
     # 1. Army centroid (s_map[:, 4]) and pre-cast risk signals
@@ -136,19 +140,22 @@ def _score_warden_tome(
     else:
         th_threat = 0.0
 
-    # Pre-cast 1.0s hurt_ratio level & spike (s_map[:, 8])
+    # Pre-cast 1.0s hurt_ratio level & spike (s_map[:, 8]) — only trusted when episode hurt_ratio is clean!
     hurt_now = float(hurt_curve[max(0, t - 2) : t + 1].mean())
     hurt_prev = float(hurt_curve[max(0, t - 12) : max(1, t - 7)].mean()) if t >= 8 else 0.0
-    hurt_spike = max(0.0, hurt_now - hurt_prev)
-    hurt_pressure = (
-        0.65 * float(np.clip(hurt_spike / 0.16, 0.0, 1.0))
-        + 0.35 * float(np.clip((hurt_now - 0.55) / 0.35, 0.0, 1.0))
-    )
-
-    risk = float(np.clip(0.50 * core_fire + 0.30 * th_threat + 0.35 * hurt_pressure, 0.0, 1.0))
+    hurt_spike = max(0.0, hurt_now - hurt_prev) if hurt_clean else 0.0
+    if hurt_clean:
+        hurt_pressure = (
+            0.65 * float(np.clip(hurt_spike / 0.16, 0.0, 1.0))
+            + 0.35 * float(np.clip((hurt_now - 0.30) / 0.35, 0.0, 1.0))
+        )
+        risk = float(np.clip(0.45 * core_fire + 0.30 * th_threat + 0.35 * hurt_pressure, 0.0, 1.0))
+    else:
+        # Legacy trajectories: ignore inflated hurt_ratio completely; rely strictly on core fire & TH proximity
+        risk = float(np.clip(0.68 * core_fire + 0.42 * th_threat, 0.0, 1.0))
 
     # Hard risk gate: outer low-fire, non-TH, non-spiking early Tome -> wasted invulnerability
-    if local_core < 45.0 and th_threat < 0.5 and hurt_spike < 0.12:
+    if local_core < 45.0 and th_threat < 0.5 and (not hurt_clean or hurt_spike < 0.12):
         return float(np.clip(-0.18 + 0.15 * risk, -0.18, -0.06))
 
     # 2. Main-army survival & HP stabilization 5-8s after Tome (not just Warden himself!)
@@ -157,7 +164,7 @@ def _score_warden_tome(
     army_ratio_58 = float(army_mass[lo5:hi8].mean()) / army_base if hi8 > lo5 else 1.0
     lo_h, hi_h = min(t_len - 1, t + 35), min(t_len, t + 75)
     hurt_post = float(hurt_curve[lo_h:hi_h].mean()) if hi_h > lo_h else hurt_now
-    hurt_stabilized = hurt_now - hurt_post
+    hurt_stabilized = (hurt_now - hurt_post) if hurt_clean else 0.0
     warden_alive_5s = float(hero_hps[min(t_len - 1, t + 50), 2]) > 0.05
 
     # Penalize heavy core army attrition even if Warden himself survived
@@ -168,10 +175,12 @@ def _score_warden_tome(
         return float(np.clip(attrition_pen, -0.24, -0.06))
 
     surv_term = float(np.clip((army_ratio_58 - 0.55) / 0.55, 0.0, 1.0))
-    stab_term = float(np.clip((hurt_stabilized + 0.04) / 0.24, 0.0, 1.0))
+    stab_term = float(np.clip((hurt_stabilized + 0.04) / 0.24, 0.0, 1.0)) if hurt_clean else 0.0
     burst_term = float(np.clip(0.9 * dest_gain_6s + 0.9 * core_drop_6s + (0.18 if th_fell_8s else 0.0), 0.0, 0.35))
 
-    score = (0.20 * surv_term + 0.10 * stab_term + 0.50 * burst_term) * (0.30 + 0.70 * risk) - 0.07 * (1.0 - risk)
+    surv_w = 0.20 if hurt_clean else 0.26
+    stab_w = 0.10 if hurt_clean else 0.0
+    score = (surv_w * surv_term + stab_w * stab_term + 0.50 * burst_term) * (0.30 + 0.70 * risk) - 0.07 * (1.0 - risk)
     if not warden_alive_5s:
         score -= 0.08
     if dest_gain_6s < 0.02 and not th_fell_8s:
@@ -231,7 +240,16 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
 
     r_env[-1] += rl_terminal_bonus(ep["dest"], ep["stars"])
 
-    # 3. Action-specific local credit over the immediate 5-6s post-action window (50-60 frames at 10Hz)
+    # Auto-detect whether this trajectory has clean post-fix hurt_ratio (<0.35 median during opening 3s)
+    # vs legacy pixel-inflated hurt_ratio (~0.80+ right at t=0..3s)
+    opening_hurt_med = float(np.median(hurt_curve[: min(30, t_len)])) if t_len > 0 else 0.0
+    hurt_clean = opening_hurt_med < 0.35
+
+    # Pre-index RC Ability (slot 10) and Freeze Spell (slot 12) cast ticks for overlap/stagger scoring
+    rc_ticks = np.flatnonzero(a_slot == 10)
+    frz_ticks = np.flatnonzero(a_slot == 12)
+
+    # 3. Action-specific local credit over the immediate 5-8s post-action window (50-80 frames at 10Hz)
     for t in range(t_len):
         s = int(a_slot[t])
         if s == 0:
@@ -262,6 +280,7 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
             r_act[t] = _score_warden_tome(
                 t, t_len, s_map, a_slot, dest_mono, th_alive,
                 core_mass_mono, core_init, army_mass, hurt_curve, hero_hps,
+                hurt_clean=hurt_clean,
             )
 
         elif s == 17:  # CC Rage Spell: reward core burst + TH demolition
@@ -273,18 +292,43 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
             else:
                 r_act[t] = float(np.clip(burst - 0.04, -0.05, 0.15))
 
-        elif s in (12, 18):  # Freeze (12) / CC Overgrowth (18): reward army preservation + continued advance
+        elif s == 12:  # Freeze Spell: penalize <=6.5s overlap with RC Frost Flake; reward >7s staggered core chain!
+            dt_rc = float(np.min(np.abs(rc_ticks - t))) / 10.0 if len(rc_ticks) > 0 else 99.0
+            if dt_rc <= 6.5:
+                # Overlapping Freeze on top of RC Frost Flake wastes Freeze duration!
+                r_act[t] = -0.20
+            elif dest_gain_6s < 0.02 or army_ratio_5s < 0.30:
+                r_act[t] = -0.12
+            else:
+                base_frz = float(np.clip(0.8 * dest_gain_6s + 0.10 * min(1.0, army_ratio_5s), 0.04, 0.22))
+                stagger_bonus = 0.14 if (dt_rc > 7.0 and (dest_gain_6s >= 0.05 or core_drop_6s >= 0.06)) else 0.0
+                r_act[t] = float(np.clip(base_frz + stagger_bonus, -0.20, 0.34))
+
+        elif s == 18:  # CC Overgrowth: reward army preservation + continued advance (penalize freezing core!)
             if dest_gain_6s < 0.02:
-                # Stalled push (classic symptom of Overgrowth freezing the core!)
-                r_act[t] = -0.18 if s == 18 else -0.10
+                r_act[t] = -0.18
             elif army_ratio_5s < 0.30:
                 r_act[t] = -0.14
             else:
                 r_act[t] = float(np.clip(0.8 * dest_gain_6s + 0.10 * min(1.0, army_ratio_5s), 0.04, 0.24))
 
-        elif s in (10, 16):  # Royal Champion Ability (10) / Revive Spell (16)
-            hero_col = 3 if s == 10 else 0  # RC=col3, Dragon Duke=col0
-            alive_5s = float(hero_hps[t_end5, hero_col]) > 0.05
+        elif s == 10:  # Royal Champion Ability (Frost Flake): reward survival + staggered (>7s) freeze chain
+            dt_frz = float(np.min(np.abs(frz_ticks - t))) / 10.0 if len(frz_ticks) > 0 else 99.0
+            alive_5s = float(hero_hps[t_end5, 3]) > 0.05
+            if dt_frz <= 6.5 and float(hero_hps[t, 3]) > 0.35:
+                # Non-emergency RC Frost Flake overlapping Freeze Spell within +-6.5s -> double-freeze waste!
+                r_act[t] = -0.18
+            elif not alive_5s:
+                r_act[t] = -0.12
+            elif dest_gain_6s >= 0.04:
+                base_rc = float(np.clip(0.08 + 0.6 * dest_gain_6s, 0.06, 0.20))
+                stagger_bonus = 0.12 if (dt_frz > 7.0 and (dest_gain_6s >= 0.05 or core_drop_6s >= 0.06)) else 0.0
+                r_act[t] = float(np.clip(base_rc + stagger_bonus, -0.18, 0.32))
+            else:
+                r_act[t] = 0.03
+
+        elif s == 16:  # Revive Spell
+            alive_5s = float(hero_hps[t_end5, 0]) > 0.05
             if alive_5s and dest_gain_6s >= 0.04:
                 r_act[t] = float(np.clip(0.10 + 0.6 * dest_gain_6s, 0.08, 0.22))
             elif not alive_5s:

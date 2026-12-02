@@ -45,6 +45,8 @@ class Stage2PolicyAgent:
         self.min_action_prob = min_action_prob
         self.action_cooldown_s = action_cooldown_s
         self.last_action_at = -99.0
+        self.last_rc_ability_at = -99.0
+        self.last_freeze_at = -99.0
 
         yy, xx = np.mgrid[:GRID_SIZE, :GRID_SIZE]
         self._gx = xx.astype(np.float32) + 0.5
@@ -99,6 +101,13 @@ class Stage2PolicyAgent:
         slot_mask[SLOTS["ice_block"]] = False
         if fallen_hero_slot is None:
             slot_mask[SLOTS["revive_spell"]] = False
+        # Stagger Freeze Spell (slot 12) & RC Frost Flake (slot 10) to eliminate double-freeze waste:
+        # Hold Freeze for ~6.5s after RC Frost Flake; hold non-emergency RC for ~5.5s if Freeze fired first.
+        if (now - self.last_rc_ability_at) < 6.5:
+            slot_mask[SLOTS["freeze_spell"]] = False
+        rc_hp_now = float((hero_hps or {}).get(SLOTS["royal_champion"], 1.0))
+        if (now - self.last_freeze_at) < 5.5 and rc_hp_now > 0.30:
+            slot_mask[SLOTS["royal_champion"]] = False
 
         if (now - self.last_action_at) < self.action_cooldown_s:
             return FactorizedAction(0, None, "noop", "stage2_cooldown", phase, slot_mask, None)
@@ -151,6 +160,10 @@ class Stage2PolicyAgent:
             return FactorizedAction(0, None, "noop", f"stage2_noop_v={val_est:.2f}", phase, slot_mask, None)
 
         self.last_action_at = now
+        if slot == SLOTS["royal_champion"]:
+            self.last_rc_ability_at = now
+        elif slot == SLOTS["freeze_spell"]:
+            self.last_freeze_at = now
         if slot == SLOTS["revive_spell"] and fallen_hero_slot is not None:
             return FactorizedAction(
                 slot, (int(fallen_hero_slot), -1), "revive_hud", f"stage2_revive_p={prob:.2f}", phase, slot_mask, None

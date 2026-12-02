@@ -414,6 +414,7 @@ class PotentialFieldFSM:
     main_pushed_at: float | None = field(default=None, init=False)
     warden_tome_end: float = field(default=-1.0, init=False)
     rc_ability_end: float = field(default=-1.0, init=False)
+    freeze_active_end: float = field(default=-1.0, init=False)
     last_heal_at: float = field(default=-99.0, init=False)
     last_endgame_dump_at: float = field(default=-99.0, init=False)
     active_spells: list[dict] = field(default_factory=list, init=False)
@@ -457,6 +458,7 @@ class PotentialFieldFSM:
                 "radius": HEAL_RADIUS, "duration": HEAL_DURATION, "end": now + HEAL_DURATION,
             })
         elif slot == SLOTS["freeze_spell"]:
+            self.freeze_active_end = max(self.freeze_active_end, now + 5.5)
             self.active_spells.append({
                 "slot": slot, "tile": np.asarray(tile, dtype=float),
                 "radius": 3.5, "duration": 5.5, "end": now + 5.5,
@@ -670,9 +672,10 @@ class PotentialFieldFSM:
                     totem_slot, (gx, gy), "spell", totem_reason, self.phase, slot_mask, gmask
                 )
 
-        # --- 1b. Royal Champion Ability (proactive offensive freeze/tempo; STRICTLY staggered from Warden Tome!) ---
+        # --- 1b. Royal Champion Ability (Frost Flake: priority 1st-wave core freeze; staggered from Tome AND Freeze!) ---
         rc_slot = SLOTS["royal_champion"]
         tome_active = now < self.warden_tome_end
+        freeze_recent = now < (self.freeze_active_end + 1.5)
         rc_low_or_dropping = (rc_hp is not None) and ((rc_hp <= 0.62) or (rc_hp_drop >= 0.16))
         rc_dying = (rc_hp is not None) and (rc_hp <= 0.30)
         if self.enable_rc_ability and hero_states[3] == 1 and army_tile is not None and now >= 6.0:
@@ -683,12 +686,14 @@ class PotentialFieldFSM:
                 1 for b in alive_defs
                 if b.is_core and math.hypot(army_tile[0] - b.tile[0], army_tile[1] - b.tile[1]) <= 8.5
             )
-            # While Warden Eternal Tome is active, strictly HOLD RC ability unless RC herself is critically dying (<=30% HP)!
-            if (not tome_active and (core_threat >= 0.80 or nearby_core >= 2 or rc_low_or_dropping)) or (
-                tome_active and rc_dying
+            # While Warden Eternal Tome OR a recent Freeze Spell is active, strictly HOLD RC Frost Flake
+            # unless RC herself is critically dying (<=30% HP) — prevents double-freezing the same core defenses!
+            blocked_by_stagger = tome_active or freeze_recent
+            if (not blocked_by_stagger and (core_threat >= 0.80 or nearby_core >= 2 or rc_low_or_dropping)) or (
+                blocked_by_stagger and rc_dying
             ):
                 self.rc_ability_end = now + 7.0
-                reason = "rc_dying_save" if (tome_active and rc_dying) else ("rc_proactive_hp_save" if rc_low_or_dropping else "rc_heavy_fire")
+                reason = "rc_dying_save" if (blocked_by_stagger and rc_dying) else ("rc_proactive_hp_save" if rc_low_or_dropping else "rc_heavy_fire")
                 return FactorizedAction(rc_slot, None, "hero_ability", reason, self.phase, slot_mask, None)
 
         # --- 2. Grand Warden Eternal Tome (staggered with BOTH RC freeze AND active Healing Spells!) ---
@@ -967,9 +972,12 @@ class PotentialFieldFSM:
                                 og_slot, (gx, gy), "spell", f"{og_reason}_n{best_cnt}", self.phase, slot_mask, gmask
                             )
 
-        # --- 3a. Closed-loop Freeze Spell BEFORE Healing Spell so freezing a key splash tower prevents wasting Heal! ---
+        # --- 3a. Closed-loop Freeze Spell: strictly staggered AFTER RC Frost Flake (~7s) to chain-freeze 2nd wave! ---
         freeze_slot = SLOTS["freeze_spell"]
-        if self.enable_freeze and slot_mask[freeze_slot] and army_tile is not None:
+        rc_freeze_stagger = (now < self.rc_ability_end + 0.5) or (
+            self.enable_rc_ability and hero_states[3] == 1 and now < 9.5
+        )
+        if self.enable_freeze and slot_mask[freeze_slot] and army_tile is not None and not rc_freeze_stagger:
             best_target = None
             best_prio = 0.0
             for b in state.get("alive_buildings", []):

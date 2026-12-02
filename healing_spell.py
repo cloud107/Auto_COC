@@ -43,38 +43,57 @@ WARDEN_RING_TEMPLATE = _make_warden_ring_template(70.0)
 
 
 def detect_troop_health_bars(image, pre_bgr, roi):
-    """Detect green, yellow, and red/orange health bars (including bars washed by golden Heal glow)."""
+    """Detect green, yellow, and red/orange health bars (including bars washed by golden Heal glow).
+
+    Applies strict geometric (horizontal strip), dual-side dark outline, color-uniformity, and pre-battle diff
+    checks so fire, explosions, Heal glow, and red/orange troop sprites are rejected.
+    """
     left, top, right, bottom = roi
     if right <= left + 8 or bottom <= top + 8:
         return []
     region = image[top:bottom, left:right]
     pre_reg = pre_bgr[top:bottom, left:right]
-    hue, sat, val = cv2.split(cv2.cvtColor(region, cv2.COLOR_BGR2HSV))
-    dark_strict = val < 92
-    dark_soft = val < 116
+    hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+    hue, sat, val = cv2.split(hsv)
+    dark_strict = val < 96
+    dark_soft = val < 120
     diff_pre = np.abs(region.astype(np.int16) - pre_reg.astype(np.int16)).mean(axis=2)
 
-    # (color_name, fill_mask, dark_mask, min_outline, min_diff_pre, max_w, max_h)
+    # (color_name, fill_mask, dark_mask, min_top_or_bot, min_both_sides, min_diff_pre, max_w, max_h, min_rect)
     specs = (
-        ("green", (hue >= 44) & (hue <= 70) & (sat >= 140) & (val >= 130), dark_strict, 0.22, 16.0, 45, 5),
+        ("green", (hue >= 44) & (hue <= 70) & (sat >= 140) & (val >= 130), dark_strict, 0.30, 0.14, 16.0, 45, 5, 0.54),
         # Golden Heal spell shifts green bars slightly yellower (H 37..44), lowers S, and brightens the dark border.
-        ("green", (hue >= 37) & (hue <= 70) & (sat >= 105) & (val >= 175), dark_soft, 0.28, 22.0, 45, 6),
-        ("yellow", (hue >= 19) & (hue <= 36) & (sat >= 150) & (val >= 165), dark_strict, 0.34, 16.0, 28, 4),
-        ("red", ((hue <= 18) | (hue >= 170)) & (sat >= 155) & (val >= 135), dark_strict, 0.36, 16.0, 26, 4),
+        ("green", (hue >= 37) & (hue <= 70) & (sat >= 105) & (val >= 175), dark_soft, 0.34, 0.16, 22.0, 45, 6, 0.56),
+        # Yellow & red bars must have crisp black borders on BOTH top & bottom + high rectangularity to reject fire/sparks!
+        ("yellow", (hue >= 20) & (hue <= 35) & (sat >= 165) & (val >= 170), dark_strict, 0.45, 0.28, 18.0, 26, 4, 0.66),
+        ("red", ((hue <= 14) | (hue >= 172)) & (sat >= 175) & (val >= 145), dark_strict, 0.48, 0.30, 18.0, 22, 4, 0.66),
     )
     bars = []
-    for color_name, fill, dark_mask, min_outline, min_diff, max_w, max_h in specs:
+    reg_h, reg_w = region.shape[:2]
+    for color_name, fill, dark_mask, min_hi, min_lo, min_diff, max_w, max_h, min_rect in specs:
         _, _, stats, _ = cv2.connectedComponentsWithStats(fill.astype(np.uint8))
         for x, y, w, h, area in stats[1:]:
-            if not (5 <= w <= max_w and 1 <= h <= max_h and w >= 2.0 * h and area >= 0.52 * w * h):
+            if not (5 <= w <= max_w and 1 <= h <= max_h and w >= 2.0 * h and area >= min_rect * w * h):
                 continue
-            if y < 2 or y + h + 3 > region.shape[0]:
+            if y < 2 or y + h + 3 > reg_h:
                 continue
-            outline = max(dark_mask[y - 2:y, x:x + w].mean(), dark_mask[y + h:y + h + 3, x:x + w].mean())
-            if outline < min_outline:
+            top_out = float(dark_mask[y - 2:y, x:x + w].mean())
+            bot_out = float(dark_mask[y + h:y + h + 3, x:x + w].mean())
+            if max(top_out, bot_out) < min_hi or min(top_out, bot_out) < min_lo:
                 continue
-            if diff_pre[y:y + h, x:x + w].mean() < min_diff:
+            if float(diff_pre[y:y + h, x:x + w].mean()) < min_diff:
                 continue
+            # Uniformity check for yellow/red: real neon HP bars are flat-colored strips, not textured flames/sprites
+            if color_name in ("yellow", "red"):
+                patch_v = val[y:y + h, x:x + w]
+                if float(patch_v.std()) > 32.0:
+                    continue
+                # Reject tiny red/yellow chips embedded inside a much larger glowing red/orange blob (fire/lava/Heal)
+                px0, px1 = max(0, x - 3), min(reg_w, x + w + 3)
+                py0, py1 = max(0, y - 4), min(reg_h, y + h + 4)
+                surround_fill = float(fill[py0:py1, px0:px1].mean())
+                if surround_fill > 0.52:
+                    continue
             bx, by = int(left + x), int(top + y)
             # Deduplicate overlapping bars between strict and Heal-washed green passes
             if any(abs(bx - ex) <= 6 and abs(by - ey) <= 4 for ex, ey, _, _, _ in bars):
@@ -83,51 +102,116 @@ def detect_troop_health_bars(image, pre_bgr, roi):
     return bars
 
 
-def measure_cluster_hp_mass(image, pre_bgr, center, radius=72.0):
-    """Anti-stacking troop HP measurement using length-inverse weighted neon bar pixel area.
+def detect_validated_hp_bars(image, pre_bgr, center, radius=72.0):
+    """Return validated troop health bars (single + vertically stacked strips) inside cluster ROI.
 
-    Because green bars (~75% width) are naturally longer than yellow (~35%) and red (~15%) bars,
-    we weight pixel counts by (1.0, 2.2, 4.5) to recover the true fraction of injured troops even
-    when 10+ Miner/Hog health bars stack vertically into one merged blob!
+    Each entry is (bx, by, w, h, color_name, est_bar_count). Completely rejects explosions, fire,
+    golden Heal glow, and red/orange troop sprites while preserving vertically stacked Miner/Hog bars.
     """
     cx, cy = int(round(center[0])), int(round(center[1]))
     rad = int(round(max(42.0, min(95.0, radius + 18.0))))
     x0, y0 = max(0, cx - rad), max(75, cy - rad)
     x1, y1 = min(image.shape[1], cx + rad), min(820, cy + rad)
     if x1 - x0 < 16 or y1 - y0 < 16:
-        return {"green_mass": 0.0, "yellow_mass": 0.0, "red_mass": 0.0, "hurt_mass": 0.0, "hurt_ratio": 0.0}
+        return []
+
+    # 1. Start with strictly validated isolated horizontal bars (excluding hero level-badge bars)
+    single_bars = detect_troop_health_bars(image, pre_bgr, (x0, y0, x1, y1))
+    hero_bars = [b for b in single_bars if has_level_badge(image, b[:4])]
+    validated = []
+    for bx, by, w, h, cname in single_bars:
+        if any(abs(bx - hb[0]) <= 28 and abs(by - hb[1]) <= 11 for hb in hero_bars):
+            continue
+        validated.append((bx, by, w, h, cname, 1.0))
+
+    # 2. Recover vertically stacked bars (2..4 tightly stacked bars merged into h=5..16px) using row-run validation
     reg = image[y0:y1, x0:x1]
     pre_reg = pre_bgr[y0:y1, x0:x1]
     diff_pre = np.abs(reg.astype(np.int16) - pre_reg.astype(np.int16)).mean(axis=2)
-    h, s, v = cv2.split(cv2.cvtColor(reg, cv2.COLOR_BGR2HSV))
-    # Require dark bar outline within +/-3px vertically so grass/fire/Heal glow never count as bar pixels
-    dark = (v < 108).astype(np.uint8)
-    vert_kernel = np.ones((7, 1), dtype=np.uint8)
-    near_dark = cv2.dilate(dark, vert_kernel) > 0
-    valid = near_dark & (diff_pre >= 18.0)
+    hue, sat, val = cv2.split(cv2.cvtColor(reg, cv2.COLOR_BGR2HSV))
+    dark_strict = val < 96
+    dark_soft = val < 120
+    reg_h, reg_w = reg.shape[:2]
 
-    green_px = int(np.count_nonzero(
-        valid & (
-            ((h >= 44) & (h <= 70) & (s >= 140) & (v >= 130))
-            | ((h >= 37) & (h <= 70) & (s >= 105) & (v >= 175) & (diff_pre >= 22.0))
-        )
-    ))
-    yellow_px = int(np.count_nonzero(valid & (h >= 19) & (h <= 36) & (s >= 150) & (v >= 165)))
-    red_px = int(np.count_nonzero(valid & ((h <= 18) | (h >= 170)) & (s >= 160) & (v >= 140)))
+    stack_specs = (
+        ("green", ((hue >= 44) & (hue <= 70) & (sat >= 145) & (val >= 135)), dark_strict, 44, 0.30),
+        ("green", ((hue >= 37) & (hue <= 70) & (sat >= 110) & (val >= 180) & (diff_pre >= 22.0)), dark_soft, 44, 0.32),
+        ("yellow", ((hue >= 20) & (hue <= 35) & (sat >= 170) & (val >= 175)), dark_strict, 26, 0.40),
+        ("red", (((hue <= 14) | (hue >= 172)) & (sat >= 180) & (val >= 150)), dark_strict, 22, 0.42),
+    )
+    for cname, fill, dmask, max_w, min_out in stack_specs:
+        _, _, stats, _ = cv2.connectedComponentsWithStats(fill.astype(np.uint8))
+        for x, y, w, h, area in stats[1:]:
+            # Only inspect taller stacked candidates that detect_troop_health_bars skipped (h in 5..16)
+            if not (6 <= w <= max_w and 5 <= h <= 16 and w >= 1.2 * h and area >= 0.48 * w * h):
+                continue
+            if y < 2 or y + h + 3 > reg_h or x < 1 or x + w + 1 > reg_w:
+                continue
+            if float(diff_pre[y:y + h, x:x + w].mean()) < 18.0:
+                continue
+            # Must have dark outline framing BOTH top & bottom of the stack + internal dark separators or left/right edges
+            top_out = float(dmask[y - 2:y, x:x + w].mean())
+            bot_out = float(dmask[y + h:y + h + 3, x:x + w].mean())
+            if max(top_out, bot_out) < min_out or min(top_out, bot_out) < 0.22:
+                continue
+            # Count distinct horizontal neon rows (width >= 5px) inside the stacked blob
+            row_widths = fill[y:y + h, x:x + w].sum(axis=1)
+            good_rows = int(np.count_nonzero(row_widths >= 5))
+            if good_rows < 4:
+                continue
+            if cname in ("yellow", "red") and float(val[y:y + h, x:x + w][fill[y:y + h, x:x + w]].std()) > 30.0:
+                continue
+            bx, by = int(x0 + x), int(y0 + y)
+            if any(abs(bx - hb[0]) <= 28 and abs(by - hb[1]) <= 14 for hb in hero_bars):
+                continue
+            if any(abs(bx - ex) <= 8 and abs(by - ey) <= 6 for ex, ey, _, _, _, _ in validated):
+                continue
+            est_bars = float(np.clip(round(good_rows / 3.5), 1.0, 4.0))
+            validated.append((bx, by, int(w), int(h), cname, est_bars))
 
-    # Length-inverse weighting: green (~75% bar) = 1.0, yellow (~35% bar) = 2.2, red (~15% bar) = 4.5
-    g_mass = float(green_px) * 1.0
-    y_mass = float(yellow_px) * 2.2
-    r_mass = float(red_px) * 4.5
+    return validated
+
+
+def measure_cluster_hp_mass(image, pre_bgr, center, radius=72.0):
+    """Bar-validated troop HP measurement (immune to flames, explosions, Heal glow, and red troop sprites).
+
+    Counts ONLY shape-, aspect-, uniformity-, and black-border-validated troop health bars (supporting both
+    isolated and vertically stacked bars). Each validated troop bar contributes ~60 mass units so existing
+    downstream FSM thresholds (`hurt_mass >= 240..320`, `hurt_ratio >= 0.45`) remain seamlessly calibrated.
+    """
+    bars = detect_validated_hp_bars(image, pre_bgr, center, radius=radius)
+    if not bars:
+        return {
+            "green_mass": 0.0,
+            "yellow_mass": 0.0,
+            "red_mass": 0.0,
+            "hurt_mass": 0.0,
+            "hurt_ratio": 0.0,
+            "bar_counts": {"green": 0, "yellow": 0, "red": 0},
+        }
+
+    # Each validated troop bar = 1 troop unit (scaled to ~65 mass/bar; red slightly weighted 1.25x for critical urgency)
+    g_bars = sum(cnt for _, _, _, _, c, cnt in bars if c == "green")
+    y_bars = sum(cnt for _, _, _, _, c, cnt in bars if c == "yellow")
+    r_bars = sum(cnt for _, _, _, _, c, cnt in bars if c == "red")
+
+    g_mass = float(g_bars) * 65.0
+    y_mass = float(y_bars) * 75.0
+    r_mass = float(r_bars) * 90.0
     hurt_mass = y_mass + r_mass
-    total = g_mass + hurt_mass
-    hurt_ratio = (hurt_mass / total) if total >= 35.0 else 0.0
+    total_bars = g_bars + y_bars + r_bars
+    total_mass = g_mass + hurt_mass
+    # Require at least 2 validated bars (or >=1 hurt bar when >=2 total) to avoid single-bar jitter
+    hurt_ratio = (hurt_mass / total_mass) if (total_bars >= 2.0 and total_mass > 0.0) else (
+        (hurt_mass / total_mass) if (y_bars + r_bars >= 1.0 and total_mass > 0.0) else 0.0
+    )
     return {
         "green_mass": round(g_mass, 1),
         "yellow_mass": round(y_mass, 1),
         "red_mass": round(r_mass, 1),
         "hurt_mass": round(hurt_mass, 1),
         "hurt_ratio": round(hurt_ratio, 3),
+        "bar_counts": {"green": round(g_bars, 1), "yellow": round(y_bars, 1), "red": round(r_bars, 1)},
     }
 
 
@@ -391,6 +475,8 @@ class HealingWaveTracker:
         else:
             warden_pos, warden_active = None, False
 
+        prev_army_pos = self.army_kf.state[:2].copy()
+        dt_army = max(0.05, (now - self.army_kf.last_t) if self.army_kf.last_t is not None else 0.10)
         army_pred = self.army_kf.predict(now, q_pos=14.0, q_vel=45.0)
         elapsed_dep = max(0.0, now - self.deployed_at)
         bar_gap = (now - self.army_bar_seen) if self.army_bar_seen is not None else elapsed_dep
@@ -398,16 +484,16 @@ class HealingWaveTracker:
             army_pred = 0.65 * army_pred + 0.35 * (warden_pos + self.offset)
 
         # Only expand to full-battlefield bar scan AFTER the main army has actually been locked at least once
-        # and lost bars for >=2.0s (NEVER during opening 0..6s while funnel troops across the map are dying!).
-        if self.army_bar_seen is not None and elapsed_dep >= 6.0 and bar_gap >= 2.0:
+        # and lost bars for >=3.2s (exceeding Miner burrow duration so flank/Queen bars cannot hijack!).
+        if self.army_bar_seen is not None and elapsed_dep >= 6.0 and bar_gap >= 3.2:
             roi = (60, 75, VIEWPORT[0] - 60, 820)
         else:
             anchors = [army_pred]
             if warden_active:
                 anchors.append(warden_pos)
             # Keep opening ROI tight around deployment line so distant funnel troops (Queen/Siege) cannot hijack!
-            rad_roi = (195 if elapsed_dep < 6.0
-                       else (225 if warden_active else min(270, 175 + 35 * max(0.0, bar_gap))))
+            rad_roi = (185 if elapsed_dep < 6.0
+                       else (210 if warden_active else min(245, 165 + 28 * max(0.0, bar_gap))))
             lo = np.rint(np.min(anchors, axis=0) - rad_roi).astype(int)
             hi = np.rint(np.max(anchors, axis=0) + rad_roi).astype(int)
             roi = (max(0, lo[0]), max(75, lo[1]), min(VIEWPORT[0], hi[0]), min(820, hi[1]))
@@ -455,17 +541,22 @@ class HealingWaveTracker:
                 # Physics reachability gate during opening 8s: never jump onto funnel troops across the map!
                 if elapsed_dep < 8.0 and np.linalg.norm(c_center - self.army_seed) > (130.0 + 55.0 * elapsed_dep):
                     continue
-                # Even during full-battlefield reacquire, cap teleport jump so distant cleanup/funnel clusters can't hijack
-                if d_army > min(280.0, 145.0 + 45.0 * bar_gap):
+                # Tighter single-step jump gate (prevents >5-tile teleports onto Queen/flank when Miners burrow!)
+                max_jump = min(175.0, 95.0 + 28.0 * bar_gap)
+                if d_army > max_jump:
+                    continue
+                if d_army > 85.0 and len(comp) < 3:
                     continue
                 # Filter isolated 1-2 bar flank noise (e.g. Siege Wizards) when Warden is healthy & non-starved,
-                # but NEVER throw away a real main-army cluster of >=3 troop bars!
-                if len(comp) == 1 and (d_army > 110 or (warden_active and not warden_starved and d_warden > 155)):
+                # and reject small clusters far outside Warden's aura radius.
+                if len(comp) == 1 and (d_army > 80 or (warden_active and not warden_starved and d_warden > 135)):
                     continue
-                if len(comp) == 2 and warden_active and not warden_starved and d_warden > 175 and d_army > 140:
+                if len(comp) <= 2 and warden_active and not warden_starved and d_warden > 150 and d_army > 100:
                     continue
-                w_pen = 0.0 if warden_starved else (0.40 * d_warden)
-                a_pen = 0.20 * d_army if (bar_gap >= 1.5 and len(comp) >= 3) else 0.50 * d_army
+                if len(comp) <= 3 and warden_active and not warden_starved and d_warden > 185:
+                    continue
+                w_pen = 0.0 if warden_starved else (0.48 * d_warden)
+                a_pen = 0.35 * d_army if (bar_gap >= 2.0 and len(comp) >= 4) else 0.65 * d_army
                 score = 30.0 * min(len(comp), 6) - a_pen - w_pen
                 if score > best_score:
                     best_score, best_comp = score, comp
@@ -473,8 +564,14 @@ class HealingWaveTracker:
                 c_pts = np.asarray([pts[i] for i in best_comp])
                 c_center = c_pts.mean(axis=0)
                 spread = float(np.linalg.norm(c_pts - c_center, axis=1).max()) if len(best_comp) > 1 else 25.0
-                sigma = 10.0 if len(best_comp) >= 3 else (15.0 if len(best_comp) == 2 else 22.0)
-                self.army_kf.update(c_center, sigma=sigma, max_speed=95.0)
+                sigma = 12.0 if len(best_comp) >= 3 else (18.0 if len(best_comp) == 2 else 26.0)
+                self.army_kf.update(c_center, sigma=sigma, max_speed=85.0)
+                # Hard single-step displacement clamp (~<=4.2 tiles per tick) to eliminate centroid jitter/jumps
+                step_vec = self.army_kf.state[:2] - prev_army_pos
+                step_norm = float(np.linalg.norm(step_vec))
+                max_step_px = min(92.0, 44.0 + 28.0 * dt_army)
+                if step_norm > max_step_px and self.army_bar_seen is not None:
+                    self.army_kf.state[:2] = prev_army_pos + step_vec * (max_step_px / step_norm)
                 self.army_bar_seen = now
                 self.army_radius = 0.7 * self.army_radius + 0.3 * float(np.clip(spread + 20.0, 28.0, 75.0))
                 selected_bars = [all_troops[i] for i in best_comp]
