@@ -63,12 +63,12 @@ def _measure_bar_hp_frac(val_patch, x: int, y: int, w: int, h: int) -> tuple[flo
                 empty_right += 1
             else:
                 break
-    # Full bar with no depleted dark track to the right -> healthy (~1.0 HP)
+    # Full bar with no depleted dark track to the right -> healthy (>=85% HP, zero phantom damage)
     if empty_right >= 4:
         full_w = float(np.clip(w + empty_right, 16.0, 28.0))
         hp_frac = float(np.clip(w / full_w, 0.10, 1.0))
     else:
-        hp_frac = float(np.clip(w / 16.0, 0.72, 1.0))
+        hp_frac = float(np.clip(0.85 + 0.15 * (w - 10.0) / 8.0, 0.85, 1.0))
     return hp_frac, empty_right
 
 
