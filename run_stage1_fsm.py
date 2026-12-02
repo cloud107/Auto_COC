@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import subprocess
 import time
@@ -97,6 +98,12 @@ def run_stage1(adb, args):
 
     model = YOLO(str(args.weights), task="detect")
     if args.ready:
+        wait_for_phase(adb, templates, "pre_deployment")
+        try:
+            zoom_out(args.zoom_result, adb=adb)
+            time.sleep(0.45)
+        except Exception as exc:
+            print(f"[PRE] ADB zoom_out warning: {exc}", flush=True)
         png, image = wait_for_phase(adb, templates, "pre_deployment")
     else:
         png, image = collect_predeployment(adb, templates, args.zoom_result, args.commands_open)
