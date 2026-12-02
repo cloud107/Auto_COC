@@ -287,6 +287,14 @@ def main() -> None:
     if not layouts:
         raise SystemExit("No layout slots specified in --layouts")
 
+    # Prevent Windows from sleeping when remote desktop (UU) disconnects during a long batch
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000003)  # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        except Exception:
+            pass
+
     # Ensure both MuMu instances are connected to adb server
     for ser in (args.attacker_serial, args.defender_serial):
         subprocess.run([args.adb, "connect", ser], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
