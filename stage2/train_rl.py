@@ -103,9 +103,17 @@ def _layout_key(path_str: str) -> str | None:
 _GRID_YY, _GRID_XX = np.mgrid[:GRID_SIZE, :GRID_SIZE]
 
 
+def _idx_at_dt(times: np.ndarray, t: int, dt_s: float) -> int:
+    """Return index in [0, len(times)-1] corresponding to exact real wall-clock offset `times[t] + dt_s`."""
+    target = float(times[t]) + float(dt_s)
+    idx = int(np.searchsorted(times, target, side="left"))
+    return max(0, min(len(times) - 1, idx))
+
+
 def _score_warden_tome(
     t: int,
     t_len: int,
+    times: np.ndarray,
     s_map: np.ndarray,
     a_slot: np.ndarray,
     dest_mono: np.ndarray,
@@ -143,8 +151,9 @@ def _score_warden_tome(
     local_core = float(s_map[t, 1, r0:r1, c0:c1].sum())
     core_fire = float(np.clip((local_core - 30.0) / 110.0, 0.0, 1.0))
 
-    t_end6 = min(t_len - 1, t + 60)
-    t_end8 = min(t_len - 1, t + 80)
+    t_end5 = _idx_at_dt(times, t, 5.0)
+    t_end6 = _idx_at_dt(times, t, 6.0)
+    t_end8 = _idx_at_dt(times, t, 8.0)
     dest_gain_6s = float(dest_mono[t_end6] - dest_mono[t])
     core_drop_6s = float(max(0.0, core_mass_mono[t] - core_mass_mono[t_end6])) / core_init
     th_fell_8s = bool(th_alive[t] and (not th_alive[t_end8]))
@@ -163,8 +172,11 @@ def _score_warden_tome(
         th_threat = 0.0
 
     # Pre-cast 1.0s hurt_ratio level & spike (s_map[:, 8]) — only trusted when episode hurt_ratio is clean!
-    hurt_now = float(hurt_curve[max(0, t - 2) : t + 1].mean())
-    hurt_prev = float(hurt_curve[max(0, t - 12) : max(1, t - 7)].mean()) if t >= 8 else 0.0
+    now_lo = _idx_at_dt(times, t, -0.3)
+    hurt_now = float(hurt_curve[now_lo : t + 1].mean())
+    prev_lo = _idx_at_dt(times, t, -1.5)
+    prev_hi = _idx_at_dt(times, t, -0.7)
+    hurt_prev = float(hurt_curve[prev_lo : max(prev_lo + 1, prev_hi)].mean()) if prev_hi > prev_lo else 0.0
     hurt_spike = max(0.0, hurt_now - hurt_prev) if hurt_clean else 0.0
     if hurt_clean:
         hurt_pressure = (
@@ -181,13 +193,14 @@ def _score_warden_tome(
         return float(np.clip(-0.18 + 0.15 * risk, -0.18, -0.06))
 
     # 2. Main-army survival & HP stabilization 5-8s after Tome (not just Warden himself!)
-    army_base = max(float(army_mass[max(0, t - 3) : t + 1].mean()), 1e-3)
-    lo5, hi8 = min(t_len - 1, t + 50), min(t_len, t + 80)
+    base_lo = _idx_at_dt(times, t, -0.4)
+    army_base = max(float(army_mass[base_lo : t + 1].mean()), 1e-3)
+    lo5, hi8 = t_end5, min(t_len, t_end8 + 1)
     army_ratio_58 = float(army_mass[lo5:hi8].mean()) / army_base if hi8 > lo5 else 1.0
-    lo_h, hi_h = min(t_len - 1, t + 35), min(t_len, t + 75)
+    lo_h, hi_h = _idx_at_dt(times, t, 3.5), min(t_len, _idx_at_dt(times, t, 7.5) + 1)
     hurt_post = float(hurt_curve[lo_h:hi_h].mean()) if hi_h > lo_h else hurt_now
     hurt_stabilized = (hurt_now - hurt_post) if hurt_clean else 0.0
-    warden_alive_5s = float(hero_hps[min(t_len - 1, t + 50), 2]) > 0.05
+    warden_alive_5s = float(hero_hps[t_end5, 2]) > 0.05
 
     # Penalize heavy core army attrition even if Warden himself survived
     if army_ratio_58 < 0.55:
@@ -208,8 +221,9 @@ def _score_warden_tome(
     if dest_gain_6s < 0.02 and not th_fell_8s:
         score -= 0.08
 
-    # 3. Core "Warden Tome + CC Rage (slot 17)" synergy bonus (+-2.5s = +-25 ticks at 10Hz)
-    has_rage_synergy = bool((a_slot[max(0, t - 25) : min(t_len, t + 26)] == 17).any())
+    # 3. Core "Warden Tome + CC Rage (slot 17)" synergy bonus (exact +-2.5 real seconds!)
+    rage_ticks = np.flatnonzero(a_slot == 17)
+    has_rage_synergy = bool(len(rage_ticks) > 0 and np.min(np.abs(times[rage_ticks] - times[t])) <= 2.5)
     if (
         has_rage_synergy
         and (local_core >= 50.0 or th_threat >= 0.5)
@@ -222,7 +236,7 @@ def _score_warden_tome(
 
 
 def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
-    """Extract per-step dense rewards r_env[t] and action-window local credit r_act[t] from 10Hz telemetry.
+    """Extract per-step dense rewards r_env[t] and action-window local credit r_act[t] using exact wall-clock times.
 
     Returns (r_env, r_act), each shape (T,) float32.
     """
@@ -230,6 +244,10 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
     s_vec = ep["s_vec"].astype(np.float32)  # (T, 28)
     a_slot = ep["a_slot"]                   # (T,)
     t_len = len(a_slot)
+    if "times" in ep and len(ep["times"]) == t_len:
+        times = np.asarray(ep["times"], dtype=np.float32)
+    else:
+        times = (s_vec[:, 0] * 180.0).astype(np.float32)
 
     r_env = np.zeros(t_len, dtype=np.float32)
     r_act = np.zeros(t_len, dtype=np.float32)
@@ -262,24 +280,25 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
 
     r_env[-1] += rl_terminal_bonus(ep["dest"], ep["stars"])
 
-    # Auto-detect whether this trajectory has clean post-fix hurt_ratio (<0.35 median during opening 3s)
-    # vs legacy pixel-inflated hurt_ratio (~0.80+ right at t=0..3s)
-    opening_hurt_med = float(np.median(hurt_curve[: min(30, t_len)])) if t_len > 0 else 0.0
+    # Auto-detect whether this trajectory has clean post-fix hurt_ratio (<0.35 median during opening 5s)
+    # vs legacy pixel-inflated hurt_ratio (~0.80+ right at t=0..5s)
+    n_open_hurt = max(1, _idx_at_dt(times, 0, 5.0) + 1)
+    opening_hurt_med = float(np.median(hurt_curve[:n_open_hurt])) if t_len > 0 else 0.0
     hurt_clean = opening_hurt_med < 0.35
 
-    # Pre-index RC Ability (slot 10) and Freeze Spell (slot 12) cast ticks for overlap/stagger scoring
+    # Pre-index RC Ability (slot 10) and Freeze Spell (slot 12) cast ticks for exact real-second overlap/stagger scoring
     rc_ticks = np.flatnonzero(a_slot == 10)
     frz_ticks = np.flatnonzero(a_slot == 12)
     a_grid = ep.get("a_grid")
     freeze_empty_flags = np.zeros(t_len, dtype=bool)
 
-    # 3. Action-specific local credit over the immediate 5-8s post-action window (50-80 frames at 10Hz)
+    # 3. Action-specific local credit over the immediate 5-8s post-action window (exact real wall-clock seconds!)
     for t in range(t_len):
         s = int(a_slot[t])
         if s == 0:
             continue
-        t_end5 = min(t_len - 1, t + 50)
-        t_end6 = min(t_len - 1, t + 60)
+        t_end5 = _idx_at_dt(times, t, 5.0)
+        t_end6 = _idx_at_dt(times, t, 6.0)
         dest_gain_6s = float(dest_mono[t_end6] - dest_mono[t])
         core_drop_6s = float(max(0.0, core_mass_mono[t] - core_mass_mono[t_end6])) / core_init
         th_fell_6s = bool(th_alive[t] and (not th_alive[t_end6]))
@@ -287,8 +306,9 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
         army_ratio_5s = float(army_mass[t_end5]) / army_t
 
         if s == 11:  # Healing Spell: reward real hurt_ratio reduction & army preservation
-            h_before = float(hurt_curve[max(0, t - 3) : t + 1].mean())
-            lo_a, hi_a = min(t_len - 1, t + 15), min(t_len, t + 45)
+            hb_lo = _idx_at_dt(times, t, -0.4)
+            h_before = float(hurt_curve[hb_lo : t + 1].mean())
+            lo_a, hi_a = _idx_at_dt(times, t, 1.5), min(t_len, _idx_at_dt(times, t, 4.5) + 1)
             h_after = float(hurt_curve[lo_a:hi_a].mean()) if hi_a > lo_a else h_before
             army_alive_after = float(army_mass[lo_a:hi_a].mean()) > 0.5 if hi_a > lo_a else True
             if h_before < 0.15:
@@ -302,7 +322,7 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
 
         elif s == 9:  # Grand Warden Eternal Tome: counterfactual death-risk + army survival + Rage synergy
             r_act[t] = _score_warden_tome(
-                t, t_len, s_map, a_slot, dest_mono, th_alive,
+                t, t_len, times, s_map, a_slot, dest_mono, th_alive,
                 core_mass_mono, core_init, army_mass, hurt_curve, hero_hps,
                 hurt_clean=hurt_clean,
             )
@@ -316,8 +336,8 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
             else:
                 r_act[t] = float(np.clip(burst - 0.04, -0.05, 0.15))
 
-        elif s == 12:  # Freeze Spell: check live core defense density within 4 tiles + stagger vs RC Frost Flake
-            dt_rc = float(np.min(np.abs(rc_ticks - t))) / 10.0 if len(rc_ticks) > 0 else 99.0
+        elif s == 12:  # Freeze Spell: check live core defense density within 4 tiles + exact real-second stagger vs RC!
+            dt_rc = float(np.min(np.abs(times[rc_ticks] - times[t]))) if len(rc_ticks) > 0 else 99.0
             fc = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
             fr = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
             if 0 <= fc < GRID_SIZE and 0 <= fr < GRID_SIZE:
@@ -357,8 +377,8 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
             else:
                 r_act[t] = float(np.clip(0.8 * dest_gain_6s + 0.10 * min(1.0, army_ratio_5s), 0.04, 0.24))
 
-        elif s == 10:  # Royal Champion Ability (Frost Flake): reward survival + staggered (>7s) freeze chain
-            dt_frz = float(np.min(np.abs(frz_ticks - t))) / 10.0 if len(frz_ticks) > 0 else 99.0
+        elif s == 10:  # Royal Champion Ability (Frost Flake): reward survival + exact real-second staggered (>7s) freeze chain
+            dt_frz = float(np.min(np.abs(times[frz_ticks] - times[t]))) if len(frz_ticks) > 0 else 99.0
             alive_5s = float(hero_hps[t_end5, 3]) > 0.05
             if dt_frz <= 6.5 and float(hero_hps[t, 3]) > 0.35:
                 # Non-emergency RC Frost Flake overlapping Freeze Spell within +-6.5s -> double-freeze waste!
@@ -642,15 +662,18 @@ def assign_step_credit_and_gae(
         ep["raw_gae"] = gae
         ep["ep_adv"] = ep_adv
 
+        ep_times = ep["times"] if ("times" in ep and len(ep["times"]) == t_len) else (ep["s_vec"][:, 0] * 180.0)
+        t0_sec = float(ep_times[0]) if t_len > 0 else 0.0
         act_idx = np.flatnonzero(ep["a_slot"] != 0)
         for ti in act_idx:
             g_val = float(gae[ti])
             all_act_gae.append(g_val)
             all_act_ep_adv.append(float(ep_adv))
             all_act_r.append(float(r_act[ti]))
-            if ti < 100:
+            dt_sec = float(ep_times[ti]) - t0_sec
+            if dt_sec < 10.0:
                 gae_by_bucket["0-10s"].append(g_val)
-            elif ti < 300:
+            elif dt_sec < 30.0:
                 gae_by_bucket["10-30s"].append(g_val)
             else:
                 gae_by_bucket[">30s"].append(g_val)

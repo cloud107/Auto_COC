@@ -177,6 +177,10 @@ class BattleTrajectoryDataset(Dataset):
                 grid_mask = data["grid_mask"].astype(bool)
                 a_slot = data["a_slot"].astype(np.int64)
                 a_grid = data["a_grid"].astype(np.int64)
+                if "times" in data and len(data["times"]) == t_len:
+                    times = data["times"].astype(np.float32)
+                else:
+                    times = (s_gl[:, 0] * 180.0).astype(np.float32)
                 dest = int(np.asarray(data["final_destruction"]).reshape(-1)[0]) if "final_destruction" in data else -1
                 stars = int(np.asarray(data["final_stars"]).reshape(-1)[0]) if "final_stars" in data else -1
 
@@ -210,6 +214,7 @@ class BattleTrajectoryDataset(Dataset):
                     "grid_mask": grid_mask,
                     "a_slot": a_slot,
                     "a_grid": a_grid,
+                    "times": times,
                     "ret": ret,
                     "dest": dest_eff,
                     "stars": stars,
