@@ -331,6 +331,140 @@ def detect_xbow_modes(
     return results
 
 
+# Approximate TH19 ground-targeting DPS & AoE/multi-target splash flags for live incoming DPS estimation
+TH19_GROUND_DPS: dict[str, tuple[float, bool]] = {
+    "scattershot": (220.0, True),
+    "firespitter": (210.0, True),
+    "multi_archer_tower": (280.0, True),
+    "ricochet_cannon": (260.0, True),
+    "inferno_tower": (180.0, True),
+    "super_wizard_tower": (190.0, True),
+    "wizard_tower": (115.0, True),
+    "bomb_tower": (120.0, True),
+    "mortar": (70.0, True),
+    "revenge_tower": (230.0, True),
+    "firecracker_tower": (150.0, True),
+    "spiky_tower": (140.0, True),
+    "monolith": (260.0, False),
+    "multi_gear_tower": (240.0, False),
+    "x_bow": (220.0, False),
+    "hidden_tesla": (170.0, False),
+    "builder_hut": (135.0, False),
+    "guardian_smasher": (280.0, True),
+    "guardian_longshot": (220.0, True),
+    "guardian_log_thrower": (200.0, True),
+}
+
+
+def estimate_army_incoming_dps(
+    buildings: list[GridBuilding],
+    army_tile,
+    *,
+    active_spells: list[dict] | None = None,
+    now: float = 0.0,
+    live_guardian_tile=None,
+    guardian_name: str | None = None,
+    guardian_alive: bool = False,
+) -> dict:
+    """Compute live incoming ground DPS (total + AoE/splash subset) targeting `army_tile`.
+
+    Respects:
+      - clock-fixed `b.alive` building tracking,
+      - exact min/max defense range + Firespitter directional 150-deg cone,
+      - active Freeze (slot 12) & Overgrowth (slot 18) spell suppression (0 DPS while frozen/overgrown),
+      - live mobile Guardian range & splash threat.
+    """
+    if army_tile is None:
+        return {"total_dps": 0.0, "splash_dps": 0.0, "n_attackers": 0, "n_frozen": 0, "attackers": []}
+    ax, ay = float(army_tile[0]), float(army_tile[1])
+
+    def _is_suppressed(tx: float, ty: float) -> bool:
+        for sp in (active_spells or []):
+            if sp.get("slot") not in (12, 18):
+                continue
+            if float(sp.get("end", 0.0)) <= now:
+                continue
+            st = sp.get("tile")
+            rad = float(sp.get("radius", 3.8 if sp.get("slot") == 12 else 4.8))
+            if st is not None and math.hypot(tx - float(st[0]), ty - float(st[1])) <= rad + 0.6:
+                return True
+        return False
+
+    total_dps = 0.0
+    splash_dps = 0.0
+    n_attackers = 0
+    n_frozen = 0
+    attackers: list[dict] = []
+
+    for b in buildings:
+        if not b.alive or b.name in GUARDIAN_CLASSES:
+            continue
+        spec = TH19_GROUND_DPS.get(b.name)
+        if spec is None or b.outer_range <= 0.0:
+            continue
+        dps, is_splash = spec
+        dx, dy = ax - float(b.tile[0]), ay - float(b.tile[1])
+        dist = math.hypot(dx, dy)
+        r_eff = b.outer_range
+        if b.cone_half_angle_rad is not None and b.facing_rad is None:
+            r_eff = min(r_eff, 10.5)
+        if dist < b.min_range or dist > r_eff + 0.8:
+            continue
+        if b.facing_rad is not None and b.cone_half_angle_rad is not None:
+            ang = abs((math.atan2(dy, dx) - b.facing_rad + math.pi) % (2.0 * math.pi) - math.pi)
+            if ang > b.cone_half_angle_rad + 0.08:
+                continue
+        frozen = _is_suppressed(float(b.tile[0]), float(b.tile[1]))
+        if frozen:
+            n_frozen += 1
+        else:
+            total_dps += dps
+            if is_splash:
+                splash_dps += dps
+            n_attackers += 1
+        attackers.append({
+            "name": b.name,
+            "tile": [round(float(b.tile[0]), 2), round(float(b.tile[1]), 2)],
+            "dps": 0.0 if frozen else dps,
+            "raw_dps": dps,
+            "is_splash": is_splash,
+            "frozen": frozen,
+            "dist": round(dist, 1),
+        })
+
+    if guardian_alive and live_guardian_tile is not None and guardian_name in TH19_GROUND_DPS:
+        gx, gy = float(live_guardian_tile[0]), float(live_guardian_tile[1])
+        g_rng = 11.0 if guardian_name == "guardian_longshot" else (7.0 if guardian_name == "guardian_log_thrower" else 3.5)
+        g_dist = math.hypot(ax - gx, ay - gy)
+        if g_dist <= g_rng + 1.0:
+            gdps, gsplash = TH19_GROUND_DPS[guardian_name]
+            gfrozen = _is_suppressed(gx, gy)
+            if gfrozen:
+                n_frozen += 1
+            else:
+                total_dps += gdps
+                if gsplash:
+                    splash_dps += gdps
+                n_attackers += 1
+            attackers.append({
+                "name": guardian_name,
+                "tile": [round(gx, 2), round(gy, 2)],
+                "dps": 0.0 if gfrozen else gdps,
+                "raw_dps": gdps,
+                "is_splash": gsplash,
+                "frozen": gfrozen,
+                "dist": round(g_dist, 1),
+            })
+
+    return {
+        "total_dps": round(total_dps, 1),
+        "splash_dps": round(splash_dps, 1),
+        "n_attackers": n_attackers,
+        "n_frozen": n_frozen,
+        "attackers": attackers,
+    }
+
+
 class BattlefieldGridEncoder:
     """Maintain alive defense map and encode 10Hz perception into (S_spatial, S_global)."""
 
@@ -791,6 +925,16 @@ class BattlefieldGridEncoder:
         heroes_vec = [float(h) / 2.0 for h in (hero_states or [0, 0, 0, 0])[:4]]
         global_vec = np.array([min(1.0, now / 180.0), destruction_est, *counts_vec, *heroes_vec], dtype=np.float32)
 
+        incoming_dps = estimate_army_incoming_dps(
+            self.buildings,
+            army_tile,
+            active_spells=active_spells,
+            now=now,
+            live_guardian_tile=(self.guardian.tile if (self.guardian is not None and self.guardian.alive) else None),
+            guardian_name=(self.guardian.name if self.guardian is not None else None),
+            guardian_alive=bool(self.guardian is not None and self.guardian.alive),
+        )
+
         return {
             "time": round(now, 3),
             "spatial": spatial,
@@ -801,6 +945,7 @@ class BattlefieldGridEncoder:
             "guardian": self.guardian,
             "alive_buildings": [b for b in self.buildings if b.alive],
             "alive_non_defense": [nb for nb in self.non_defense_buildings if nb.alive],
+            "incoming_dps": incoming_dps,
         }
 
 

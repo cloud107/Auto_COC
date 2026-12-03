@@ -42,13 +42,19 @@ def _make_warden_ring_template(rx_small=70.0, ratio=0.757):
 WARDEN_RING_TEMPLATE = _make_warden_ring_template(70.0)
 
 
-def _measure_bar_hp_frac(val_patch, x: int, y: int, w: int, h: int) -> tuple[float, int]:
-    """Measure a validated green/lime troop bar's remaining HP fraction in [0.10, 1.0].
+def _measure_bar_hp_frac(val_patch, x: int, y: int, w: int, h: int) -> tuple[float, int, bool]:
+    """Measure a validated green/lime troop bar's remaining HP fraction in [0.10, 1.0] and readability.
 
-    In Clash of Clans (1200x960 viewport), a full non-hero troop bar (Miner/Hog/etc.) is ~17-21px wide
+    In Clash of Clans (1200x960 viewport), a full non-hero troop bar (Miner/Hog/etc.) is ~16-22px wide
     with NO dark depleted track on the right. As the troop takes damage, the green fill shrinks leftwards
     and exposes a dark empty bar track (framed top & bottom by a dark 1px border) directly to the right.
-    Returns (hp_frac, empty_right_px).
+
+    Separates *locatable* clipped stubs from *HP-readable* bars:
+      - Damaged readable: dark depleted track `empty_right >= 4` and total bar span in [13, 30] px.
+      - Healthy readable: full-width green bar `w >= 13` with `empty_right < 4`.
+      - Occluded / clipped stub: `w < 13` and `empty_right < 4` (covered by smoke/explosion/building) ->
+        `hp_readable = False` so it can still locate the cluster without falsely reporting 85% healthy!
+    Returns (hp_frac, empty_right_px, hp_readable).
     """
     reg_h, reg_w = val_patch.shape
     max_scan = min(20, reg_w - (x + w))
@@ -63,13 +69,19 @@ def _measure_bar_hp_frac(val_patch, x: int, y: int, w: int, h: int) -> tuple[flo
                 empty_right += 1
             else:
                 break
-    # Full bar with no depleted dark track to the right -> healthy (>=85% HP, zero phantom damage)
     if empty_right >= 4:
-        full_w = float(np.clip(w + empty_right, 16.0, 28.0))
+        span = w + empty_right
+        full_w = float(np.clip(span, 16.0, 28.0))
         hp_frac = float(np.clip(w / full_w, 0.10, 1.0))
+        hp_readable = 12 <= span <= 32
+    elif w >= 13:
+        hp_frac = float(np.clip(0.88 + 0.12 * (w - 13.0) / 6.0, 0.88, 1.0))
+        hp_readable = True
     else:
-        hp_frac = float(np.clip(0.85 + 0.15 * (w - 10.0) / 8.0, 0.85, 1.0))
-    return hp_frac, empty_right
+        # Short green fragment without a visible dark depleted track -> partially occluded (locatable only!)
+        hp_frac = -1.0
+        hp_readable = False
+    return hp_frac, empty_right, hp_readable
 
 
 def detect_troop_health_bars(image, pre_bgr, roi):
@@ -111,11 +123,13 @@ def detect_troop_health_bars(image, pre_bgr, roi):
                 continue
             if float(diff_pre[y:y + h, x:x + w].mean()) < min_diff:
                 continue
-            hp_frac, empty_r = _measure_bar_hp_frac(val, x, y, w, h)
+            hp_frac, empty_r, hp_readable = _measure_bar_hp_frac(val, x, y, w, h)
             # Short bars (<10px wide) MUST have a real dark depleted track >=5px to the right (rejects tiny specks!)
             if w < 10 and empty_r < 5:
                 continue
-            if hp_frac < 0.45:
+            if not hp_readable:
+                cname = "occluded"
+            elif hp_frac < 0.45:
                 cname = "red"
             elif hp_frac < 0.72:
                 cname = "yellow"
@@ -131,8 +145,9 @@ def detect_troop_health_bars(image, pre_bgr, roi):
 def detect_validated_hp_bars(image, pre_bgr, center, radius=72.0):
     """Return validated troop health bars (single + vertically stacked green/lime bars) inside cluster ROI.
 
-    Each entry is (bx, by, w, h, tier_color, est_bar_count, hp_frac), where tier_color in
-    {'green' (>=72% HP), 'yellow' (45..72% HP), 'red' (<45% HP)} is computed from real bar fill fraction.
+    Each entry is (bx, by, w, h, tier_color, est_bar_count, hp_frac, hp_readable), where:
+      - hp_readable=True: tier_color in {'green' (>=72% HP), 'yellow' (45..72% HP), 'red' (<45% HP)}
+      - hp_readable=False: clipped/occluded green stub usable for localization only (tier_color='occluded')
     """
     cx, cy = int(round(center[0])), int(round(center[1]))
     rad = int(round(max(42.0, min(95.0, radius + 18.0))))
@@ -158,8 +173,8 @@ def detect_validated_hp_bars(image, pre_bgr, center, radius=72.0):
         if any(abs(bx - hb[0]) <= 28 and abs(by - hb[1]) <= 11 for hb in hero_bars):
             continue
         lx, ly = bx - x0, by - y0
-        hp_frac, _ = _measure_bar_hp_frac(val, lx, ly, w, h)
-        validated.append((bx, by, w, h, cname, 1.0, hp_frac))
+        hp_frac, _, hp_readable = _measure_bar_hp_frac(val, lx, ly, w, h)
+        validated.append((bx, by, w, h, cname, 1.0, hp_frac, hp_readable))
 
     # 2. Recover vertically stacked green/lime bars (2..4 stacked troop bars merged into h=5..14px, w>=10px)
     stack_specs = (
@@ -186,60 +201,90 @@ def detect_validated_hp_bars(image, pre_bgr, center, radius=72.0):
             bx, by = int(x0 + x), int(y0 + y)
             if any(abs(bx - hb[0]) <= 28 and abs(by - hb[1]) <= 14 for hb in hero_bars):
                 continue
-            if any(abs(bx - ex) <= 8 and abs(by - ey) <= 6 for ex, ey, _, _, _, _, _ in validated):
+            if any(abs(bx - ex) <= 8 and abs(by - ey) <= 6 for ex, ey, _, _, _, _, _, _ in validated):
                 continue
             mean_w = int(round(float(good_rows.mean())))
-            hp_frac, _ = _measure_bar_hp_frac(val, x, y, mean_w, h)
-            cname = "red" if hp_frac < 0.45 else ("yellow" if hp_frac < 0.72 else "green")
+            hp_frac, _, hp_readable = _measure_bar_hp_frac(val, x, y, mean_w, h)
+            if not hp_readable:
+                cname = "occluded"
+            elif hp_frac < 0.45:
+                cname = "red"
+            elif hp_frac < 0.72:
+                cname = "yellow"
+            else:
+                cname = "green"
             est_bars = float(np.clip(round(len(good_rows) / 3.5), 1.0, 4.0))
-            validated.append((bx, by, int(w), int(h), cname, est_bars, hp_frac))
+            validated.append((bx, by, int(w), int(h), cname, est_bars, hp_frac, hp_readable))
 
     return validated
 
 
-def measure_cluster_hp_mass(image, pre_bgr, center, radius=72.0):
-    """Fill-fraction validated troop HP measurement (zero false positives from bears/lava/flames/Heal glow).
+def measure_cluster_hp_mass(image, pre_bgr, center, radius=72.0, *, include_detail: bool = False):
+    """Fill-fraction validated troop HP measurement separating readable HP bars from occluded stubs.
 
-    Measures each validated green/lime troop bar's true remaining HP fraction (`hp_frac` in [0, 1]) from its
-    filled width and dark depleted track on the right. Healthy bars (>=85% HP) contribute ~0.0 hurt,
-    half-HP bars (~55% HP) contribute ~0.50 hurt, and critical bars (<35% HP) contribute ~0.90+ hurt.
+    Only HP-readable bars (verified dark depleted track OR full-width >=13px bar) update `hurt_ratio`,
+    `valid_bars`, and `est_hp_pct`. When 0 readable bars are visible (burrowed or covered by explosions),
+    `hp_valid=False` and `est_hp_pct=None` — explicitly distinguishing UNKNOWN from CONFIRMED HEALTHY!
     """
     bars = detect_validated_hp_bars(image, pre_bgr, center, radius=radius)
-    if not bars:
-        return {
+    readable_bars = [b for b in bars if b[7]]
+    occluded_bars = [b for b in bars if not b[7]]
+    loc_cnt = len(bars)
+
+    if not readable_bars:
+        out = {
             "green_mass": 0.0,
             "yellow_mass": 0.0,
             "red_mass": 0.0,
             "hurt_mass": 0.0,
             "hurt_ratio": 0.0,
             "bar_counts": {"green": 0, "yellow": 0, "red": 0},
+            "hp_valid": False,
+            "valid_bars": 0.0,
+            "loc_bars": loc_cnt,
+            "occluded_bars": len(occluded_bars),
+            "est_hp_pct": None,
         }
+        if include_detail:
+            out["bars_detail"] = bars
+        return out
 
-    g_bars = sum(cnt for _, _, _, _, c, cnt, _ in bars if c == "green")
-    y_bars = sum(cnt for _, _, _, _, c, cnt, _ in bars if c == "yellow")
-    r_bars = sum(cnt for _, _, _, _, c, cnt, _ in bars if c == "red")
+    g_bars = sum(cnt for _, _, _, _, c, cnt, _, _ in readable_bars if c == "green")
+    y_bars = sum(cnt for _, _, _, _, c, cnt, _, _ in readable_bars if c == "yellow")
+    r_bars = sum(cnt for _, _, _, _, c, cnt, _, _ in readable_bars if c == "red")
 
-    # Continuous damage severity per bar: 0.0 when hp_frac >= 0.85, linearly rising to 1.0 at hp_frac <= 0.25
+    # Continuous damage severity per readable bar: 0.0 when hp_frac >= 0.85, linearly rising to 1.0 at hp_frac <= 0.25
     total_cnt = 0.0
     weighted_damage = 0.0
-    for _, _, _, _, _, cnt, hp_frac in bars:
+    weighted_hp = 0.0
+    for _, _, _, _, _, cnt, hp_frac, _ in readable_bars:
         dmg = float(np.clip((0.85 - hp_frac) / 0.60, 0.0, 1.0))
         weighted_damage += cnt * dmg
+        weighted_hp += cnt * hp_frac
         total_cnt += cnt
 
     hurt_ratio = (weighted_damage / total_cnt) if total_cnt > 0.0 else 0.0
+    mean_hp_pct = round(100.0 * (weighted_hp / total_cnt), 1) if total_cnt > 0.0 else None
     g_mass = float(g_bars) * 65.0
     y_mass = float(y_bars) * 80.0
     r_mass = float(r_bars) * 100.0
     hurt_mass = y_mass + r_mass
-    return {
+    out = {
         "green_mass": round(g_mass, 1),
         "yellow_mass": round(y_mass, 1),
         "red_mass": round(r_mass, 1),
         "hurt_mass": round(hurt_mass, 1),
         "hurt_ratio": round(hurt_ratio, 3),
         "bar_counts": {"green": round(g_bars, 1), "yellow": round(y_bars, 1), "red": round(r_bars, 1)},
+        "hp_valid": True,
+        "valid_bars": round(total_cnt, 1),
+        "loc_bars": loc_cnt,
+        "occluded_bars": len(occluded_bars),
+        "est_hp_pct": mean_hp_pct,
     }
+    if include_detail:
+        out["bars_detail"] = bars
+    return out
 
 
 class _Kalman2D:
@@ -308,6 +353,11 @@ class HealingWaveTracker:
             self.offset = seed - warden_seed
             self.prev_small = None
             self.motion_ema = None
+            # Stateful HP memory separating CONFIRMED HEALTHY from BURROWED/OCCLUDED UNKNOWN
+            self.last_valid_hurt = 0.0
+            self.last_valid_hp_pct: float | None = None
+            self.last_valid_hp_t: float | None = None
+            self.last_valid_bars = 0.0
         else:
             # Legacy fallback when no pre-battle reference image is provided.
             self.tracks = DeployedWaveTracks(deployed_at, seed, speed, observation_gap=.62,
@@ -584,7 +634,18 @@ class HealingWaveTracker:
                     continue
                 w_pen = 0.0 if warden_starved else (0.48 * d_warden)
                 a_pen = 0.35 * d_army if (bar_gap >= 2.0 and len(comp) >= 4) else 0.65 * d_army
-                score = 30.0 * min(len(comp), 6) - a_pen - w_pen
+                # Heading consistency tiebreaker after a burrow gap: prefer clusters continuing along
+                # pre-burrow travel direction rather than jumping backward onto flank/cleanup stragglers.
+                dir_bonus = 0.0
+                if bar_gap >= 0.8:
+                    vel_v = self.army_kf.state[2:]
+                    vel_n = float(np.linalg.norm(vel_v))
+                    disp_v = c_center - prev_army_pos
+                    disp_n = float(np.linalg.norm(disp_v))
+                    if vel_n >= 12.0 and disp_n >= 15.0:
+                        cos_sim = float(np.dot(vel_v, disp_v) / (vel_n * disp_n))
+                        dir_bonus = 18.0 * cos_sim
+                score = 30.0 * min(len(comp), 6) - a_pen - w_pen + dir_bonus
                 if score > best_score:
                     best_score, best_comp = score, comp
             if best_comp is not None:
@@ -660,7 +721,35 @@ class HealingWaveTracker:
 
         age = (now - self.army_bar_seen) if self.army_bar_seen is not None else (now - self.deployed_at)
         uncertainty = float(2 * np.sqrt(np.linalg.eigvalsh(self.army_kf.cov[:2, :2])[-1]))
-        hp_mass = measure_cluster_hp_mass(frame, pre_aligned, self.army_kf.state[:2], self.army_radius)
+        hp_mass = measure_cluster_hp_mass(
+            frame, pre_aligned, self.army_kf.state[:2], self.army_radius, include_detail=True
+        )
+        if hp_mass["hp_valid"]:
+            self.last_valid_hurt = float(hp_mass["hurt_ratio"])
+            self.last_valid_hp_pct = hp_mass["est_hp_pct"]
+            self.last_valid_hp_t = float(now)
+            self.last_valid_bars = float(hp_mass["valid_bars"])
+            hurt_age_s = 0.0
+            hp_conf = 1.0
+            effective_hurt = self.last_valid_hurt
+            hp_status = "HEALTHY" if self.last_valid_hurt < 0.12 else "DAMAGED"
+        else:
+            if self.last_valid_hp_t is not None:
+                hurt_age_s = max(0.0, float(now) - self.last_valid_hp_t)
+                hp_conf = math.exp(-hurt_age_s / 2.0) if hurt_age_s <= 4.0 else 0.0
+                effective_hurt = self.last_valid_hurt * hp_conf
+                hp_status = "BURROWED_OR_OCCLUDED"
+            else:
+                hurt_age_s = 99.0
+                hp_conf = 0.0
+                effective_hurt = 0.0
+                hp_status = "UNSEEN"
+        hp_mass["hurt_age_s"] = round(hurt_age_s, 2)
+        hp_mass["hp_conf"] = round(hp_conf, 3)
+        hp_mass["last_valid_hurt"] = round(self.last_valid_hurt, 3)
+        hp_mass["last_valid_hp_pct"] = self.last_valid_hp_pct
+        hp_mass["effective_hurt"] = round(effective_hurt, 3)
+        hp_mass["hp_status"] = hp_status
         group = {
             "id": 1,
             "center": self.army_kf.state[:2].tolist(),
