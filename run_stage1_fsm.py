@@ -976,6 +976,21 @@ def run_stage1(adb, args):
                 # User or game already left result screen -> keep the last valid result frame!
                 break
         result_image.save(args.output / "result.png")
+        live_dest_vals = [float(x["destruction"]) for x in army_hp_trace if x.get("destruction") is not None]
+        live_max_dest = round(max(live_dest_vals) * 100.0) if live_dest_vals else None
+        if final_stars is not None and final_stars >= 3 and (final_dest is None or final_dest < 100):
+            print(f"[RESULT] OCR fallback: stars=3 dest={final_dest} -> 100%", flush=True)
+            final_dest = 100
+        elif live_max_dest is not None and (
+            final_dest is None
+            or (final_stars is not None and final_stars >= 1 and final_dest < 50 and live_max_dest >= 40)
+            or (final_dest == 0 and live_max_dest >= 20)
+        ):
+            print(
+                f"[RESULT] OCR fallback: stars={final_stars} ocr_dest={final_dest} -> live_max={live_max_dest}%",
+                flush=True,
+            )
+            final_dest = int(np.clip(live_max_dest, 0, 100))
         report["final_stars"] = final_stars
         report["final_destruction"] = final_dest
         if video_recorder is not None:

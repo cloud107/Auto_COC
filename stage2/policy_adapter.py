@@ -101,12 +101,15 @@ class Stage2PolicyAgent:
         slot_mask[SLOTS["ice_block"]] = False
         if fallen_hero_slot is None:
             slot_mask[SLOTS["revive_spell"]] = False
-        # Stagger Freeze Spell (slot 12) & RC Frost Flake (slot 10) to eliminate double-freeze waste:
-        # Hold Freeze for ~6.5s after RC Frost Flake; hold non-emergency RC for ~5.5s if Freeze fired first.
-        if (now - self.last_rc_ability_at) < 6.5:
+        # Stagger Freeze Spell (slot 12) & RC Frost Flake (slot 10) cleanly past the >7.0s positive chain window:
+        # 1) Let RC Frost Flake lead the opening wave (suppress Freeze for first 6.0s while RC ability is unused);
+        # 2) Hold Freeze for 7.2s after RC Frost Flake;
+        # 3) Hold non-emergency RC (hp > 30%) for 7.2s if Freeze fired first.
+        rc_unused = len(hero_states) >= 4 and int(hero_states[3]) == 1
+        if (now < 6.0 and rc_unused) or (now - self.last_rc_ability_at) < 7.2:
             slot_mask[SLOTS["freeze_spell"]] = False
         rc_hp_now = float((hero_hps or {}).get(SLOTS["royal_champion"], 1.0))
-        if (now - self.last_freeze_at) < 5.5 and rc_hp_now > 0.30:
+        if (now - self.last_freeze_at) < 7.2 and rc_hp_now > 0.30:
             slot_mask[SLOTS["royal_champion"]] = False
 
         if (now - self.last_action_at) < self.action_cooldown_s:
