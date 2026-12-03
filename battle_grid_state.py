@@ -351,20 +351,24 @@ class BattlefieldGridEncoder:
         norm_pre = pre_image.convert("RGB")
         if norm_pre.size != (1000, 800):
             norm_pre = norm_pre.resize((1000, 800))
-        cells, self.lawn_bounds = outer_lawn_cells(norm_pre, grid, padding=6)
+        cells, self.lawn_bounds = outer_lawn_cells(norm_pre, grid, padding=3)
+        left_b, right_b, top_b, bottom_b = self.lawn_bounds if self.lawn_bounds is not None else (0.0, float(GRID_SIZE), 0.0, float(GRID_SIZE))
+        target_outside = 1.55
         for col, row in cells:
             c = max(0, min(GRID_SIZE - 1, int(col)))
             r = max(0, min(GRID_SIZE - 1, int(row)))
             self.deployable_mask[r, c] = 1.0
-            # Keep the outer-most unclamped legal grass tile for each clamped border index so troop taps
-            # always land OUTSIDE the red deployment boundary rather than on outer-edge buildings!
+            # Keep the unclamped legal border tile closest to the ~1.5-tile deployable outer lawn center
+            # (outside the red deployment boundary, yet safely inside forest trees / volcano cliffs!).
             prev = self.raw_lawn_map.get((c, r))
             if prev is None:
                 self.raw_lawn_map[(c, r)] = (int(col), int(row))
             else:
-                cur_d = abs(int(col) - c) + abs(int(row) - r)
-                prv_d = abs(prev[0] - c) + abs(prev[1] - r)
-                if cur_d > prv_d:
+                cc, rr = int(col) + 0.5, int(row) + 0.5
+                cur_out = math.hypot(max(left_b - cc, cc - right_b, 0.0), max(top_b - rr, rr - bottom_b, 0.0))
+                pc, pr = prev[0] + 0.5, prev[1] + 0.5
+                prv_out = math.hypot(max(left_b - pc, pc - right_b, 0.0), max(top_b - pr, pr - bottom_b, 0.0))
+                if abs(cur_out - target_outside) < abs(prv_out - target_outside):
                     self.raw_lawn_map[(c, r)] = (int(col), int(row))
 
         # Fallback zero-label non-defense heuristic ONLY when using an older 24-class defense-only YOLO

@@ -305,20 +305,46 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
         army_t = max(float(army_mass[t]), 1e-3)
         army_ratio_5s = float(army_mass[t_end5]) / army_t
 
-        if s == 11:  # Healing Spell: reward real hurt_ratio reduction & army preservation
+        if s == 11:  # Healing Spell: reward real hurt_ratio reduction & army preservation (burrow-safe on clean trajectories!)
             hb_lo = _idx_at_dt(times, t, -0.4)
+            hb_peak_lo = _idx_at_dt(times, t, -1.5)
             h_before = float(hurt_curve[hb_lo : t + 1].mean())
+            h_before_peak = float(hurt_curve[hb_peak_lo : t + 1].max())
             lo_a, hi_a = _idx_at_dt(times, t, 1.5), min(t_len, _idx_at_dt(times, t, 4.5) + 1)
             h_after = float(hurt_curve[lo_a:hi_a].mean()) if hi_a > lo_a else h_before
             army_alive_after = float(army_mass[lo_a:hi_a].mean()) > 0.5 if hi_a > lo_a else True
-            if h_before < 0.15:
-                r_act[t] = -0.15  # Wasted Heal on healthy troops
-            elif (h_before - h_after) >= 0.12 and army_alive_after:
-                r_act[t] = float(np.clip(0.32 * (h_before - h_after), 0.05, 0.28))
-            elif h_after >= h_before + 0.05 or (not army_alive_after):
-                r_act[t] = -0.12  # Missed army or troops wiped under Heal
+            # Measure core defense intensity near Heal drop tile (or army centroid) to recognize preventive core Heals
+            hc = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
+            hr = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
+            if 0 <= hc < GRID_SIZE and 0 <= hr < GRID_SIZE:
+                r0, r1 = max(0, hr - 7), min(GRID_SIZE, hr + 8)
+                c0, c1 = max(0, hc - 7), min(GRID_SIZE, hc + 8)
+                heal_local_core = float(s_map[t, 1, r0:r1, c0:c1].sum())
             else:
-                r_act[t] = 0.02
+                heal_local_core = 0.0
+            if hurt_clean:
+                # On clean lime-green HP bar trajectories, Miners momentarily burrow (bars==0 -> hurt=0),
+                # so use the 1.5s pre-cast peak hurt_ratio rather than a 0.4s mean that falsely zeroes out!
+                drop = h_before_peak - h_after
+                if h_before_peak < 0.10 and heal_local_core < 35.0 and dest_gain_6s < 0.04:
+                    r_act[t] = -0.12  # Wasted Heal outside combat on full-HP troops
+                elif drop >= 0.08 and army_alive_after:
+                    r_act[t] = float(np.clip(0.45 * drop + (0.04 if army_ratio_5s >= 0.60 else 0.0), 0.06, 0.30))
+                elif army_alive_after and (heal_local_core >= 45.0 or dest_gain_6s >= 0.06) and army_ratio_5s >= 0.65:
+                    r_act[t] = float(np.clip(0.08 + 0.50 * dest_gain_6s, 0.06, 0.20))
+                elif (not army_alive_after) or h_after >= h_before_peak + 0.12:
+                    r_act[t] = -0.10  # Missed army or troops wiped under Heal
+                else:
+                    r_act[t] = 0.02
+            else:
+                if h_before < 0.15:
+                    r_act[t] = -0.12  # Wasted Heal on healthy troops
+                elif (h_before - h_after) >= 0.12 and army_alive_after:
+                    r_act[t] = float(np.clip(0.32 * (h_before - h_after), 0.05, 0.28))
+                elif h_after >= h_before + 0.05 or (not army_alive_after):
+                    r_act[t] = -0.12  # Missed army or troops wiped under Heal
+                else:
+                    r_act[t] = 0.02
 
         elif s == 9:  # Grand Warden Eternal Tome: counterfactual death-risk + army survival + Rage synergy
             r_act[t] = _score_warden_tome(
@@ -716,10 +742,12 @@ def assign_step_credit_and_gae(
 
         # Hard constraints on bad actions:
         # 1) Any action with r_act < 0 is strictly capped at <= bad_act_max_weight (0.70);
-        # 2) Clearly bad actions (r_act <= -0.15: empty Freeze, wasted Heal, outer Tome, Freeze/RC overlap)
-        #    are zeroed out (w = 0.0, never imitated) and flagged in `bad_act_mask` for KL-bounded unlikelihood.
+        # 2) Active Unlikelihood suppression (w = 0.0 + -log(1 - p(a_bad|s))) is restricted STRICTLY to
+        #    unambiguous hard tactical blunders: empty Freeze (12), Freeze/RC overlap (10/12), or core-freezing
+        #    Overgrowth (18). NEVER apply Unlikelihood to Heal (11) or Warden Tome (9) so argmax never suppresses them!
         bad_mask = (a_slot != 0) & (r_act < 0.0)
-        severe_bad = (a_slot != 0) & (r_act <= -0.15)
+        unlikelihood_slots = np.isin(a_slot, [10, 12, 18])
+        severe_bad = unlikelihood_slots & (r_act <= -0.18)
         if bad_mask.any():
             n_bad_capped += int((w[bad_mask] > bad_act_max_weight).sum())
             w[bad_mask] = np.minimum(w[bad_mask], bad_act_max_weight)
@@ -916,6 +944,24 @@ def main() -> None:
 
     train_ds = BattleTrajectoryDataset(train_paths, awr_beta=0.0, d4_augment=False, min_destruction=args.min_destruction)
     val_ds = BattleTrajectoryDataset(val_paths, awr_beta=0.0, d4_augment=False, min_destruction=args.min_destruction)
+
+    def _drop_ghost_episodes(ds: BattleTrajectoryDataset, tag: str) -> None:
+        """Drop Stage-1 broken ghost runs where main_wave never deployed (no Warden 9, no RC 10, no Heal 11, dest < 65%)."""
+        kept = []
+        dropped = []
+        for ep in ds.episodes:
+            a = ep["a_slot"]
+            if ep["dest"] < 65.0 and (not (a == 9).any()) and (not (a == 10).any()) and (not (a == 11).any()):
+                dropped.append("/".join(Path(ep["path"]).parts[-3:-1]) + f"({ep['dest']:.0f}%)")
+                continue
+            kept.append(ep)
+        if dropped:
+            ds.episodes = kept
+            ds.index = [(ei, si) for ei, ep in enumerate(ds.episodes) for si in range(len(ep["a_slot"]))]
+            print(f"[FILTER] Dropped {len(dropped)} undeployed-main-wave ghost eps from {tag}: {', '.join(dropped)}", flush=True)
+
+    _drop_ghost_episodes(train_ds, "train")
+    _drop_ghost_episodes(val_ds, "val")
     if len(train_ds) == 0:
         raise SystemExit("Empty RL training dataset after filtering!")
 

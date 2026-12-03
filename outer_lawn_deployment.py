@@ -57,10 +57,10 @@ def outer_lawn_cells(image, projection, *, padding=0):
         left, right, top, bottom = 0.0, float(GRID_SIZE), 0.0, float(GRID_SIZE)
     else:
         left, right, top, bottom = boundary
-        left = min(0.0, max(-1.2, left))
-        top = min(0.0, max(-1.2, top))
-        right = max(float(GRID_SIZE), min(float(GRID_SIZE) + 1.2, right))
-        bottom = max(float(GRID_SIZE), min(float(GRID_SIZE) + 1.2, bottom))
+        left = min(0.0, max(-0.4, left))
+        top = min(0.0, max(-0.4, top))
+        right = max(float(GRID_SIZE), min(float(GRID_SIZE) + 0.4, right))
+        bottom = max(float(GRID_SIZE), min(float(GRID_SIZE) + 0.4, bottom))
     boundary = (left, right, top, bottom)
     hue, saturation, value = cv2.split(hsv)
     grass = (hue >= 31) & (hue <= 59) & (saturation >= 85) & (value >= 112)
@@ -71,14 +71,14 @@ def outer_lawn_cells(image, projection, *, padding=0):
         for column in range(-padding, GRID_SIZE + padding):
             c, r = column+.5, row+.5
             outside = math.hypot(max(left-c, c-right, 0), max(top-r, r-bottom, 0))
-            if not 1.25 <= outside <= 5.2:
+            if not 1.0 <= outside <= 2.35:
                 continue
             x, y = map(round, projection.grid_to_pixel(c, r))
             if 18 <= x < width-18 and 75 <= y < height*.82:
                 fallback_cells.append((column, row))
                 if grass[y-5:y+6, x-5:x+6].mean() >= .85:
                     cells.append((column, row))
-    if len(cells) < 20:
+    if len(cells) < 120:
         return fallback_cells, boundary
     return cells, boundary
 
