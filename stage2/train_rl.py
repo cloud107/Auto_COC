@@ -399,36 +399,72 @@ def precompute_short_horizon_returns(ds: BattleTrajectoryDataset, gamma: float =
 
 
 @torch.no_grad()
-def _critic_calibration_stats(
+def _extract_episode_latents(
     model: FactorizedBattlePolicy,
     ds: BattleTrajectoryDataset,
     device: torch.device,
-) -> dict[str, float]:
-    """Measure Critic V(s_t) vs discounted G_t overall MAE and opening 0-10s mean bias (G_t - V(s_t))."""
+    chunk_size: int = 64,
+) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, int]]]:
+    """Extract frozen encoder `joint_z` latents once in low-VRAM fp16 chunks for fast Critic warm-up & calibration."""
     model.eval()
-    abs_errs: list[float] = []
-    open_biases: list[float] = []
-    mid_biases: list[float] = []
+    use_amp = device.type == "cuda"
+    zs: list[torch.Tensor] = []
+    gs: list[torch.Tensor] = []
+    spans: list[tuple[int, int]] = []
+    offset = 0
     for ep in ds.episodes:
         g_ret = ep["step_returns"]
         t_len = len(g_ret)
         if t_len == 0:
+            spans.append((offset, offset))
             continue
-        v_pred = np.zeros(t_len, dtype=np.float32)
         s_map_np = ep["s_map"]
         s_vec_np = ep["s_vec"]
-        for start in range(0, t_len, 256):
-            end = min(t_len, start + 256)
-            sm = torch.from_numpy(s_map_np[start:end].astype(np.float32)).to(device)
-            sv = torch.from_numpy(s_vec_np[start:end].astype(np.float32)).to(device)
-            _, joint_z, _ = model.encode(sm, sv)
-            v_pred[start:end] = model.value_head(joint_z).squeeze(-1).float().cpu().numpy()
-        diff = g_ret - v_pred
+        ep_z: list[torch.Tensor] = []
+        for start in range(0, t_len, chunk_size):
+            end = min(t_len, start + chunk_size)
+            sm = torch.from_numpy(s_map_np[start:end].astype(np.float32)).to(device, non_blocking=True)
+            sv = torch.from_numpy(s_vec_np[start:end].astype(np.float32)).to(device, non_blocking=True)
+            with torch.amp.autocast("cuda", enabled=use_amp):
+                _, joint_z, _ = model.encode(sm, sv)
+            ep_z.append(joint_z.float().cpu())
+        zs.append(torch.cat(ep_z, dim=0))
+        gs.append(torch.from_numpy(g_ret.astype(np.float32)))
+        spans.append((offset, offset + t_len))
+        offset += t_len
+    if not zs:
+        return torch.empty((0, model.global_dim)), torch.empty((0,)), spans
+    return torch.cat(zs, dim=0), torch.cat(gs, dim=0), spans
+
+
+@torch.no_grad()
+def _critic_calibration_from_latents(
+    value_head: torch.nn.Module,
+    all_z: torch.Tensor,
+    all_g: torch.Tensor,
+    spans: list[tuple[int, int]],
+    device: torch.device,
+) -> dict[str, float]:
+    """Measure Critic V(s_t) vs discounted G_t overall MAE and opening 0-10s mean bias using cached latents."""
+    value_head.eval()
+    if len(all_g) == 0:
+        return {"mae": 0.0, "open10s_bias": 0.0, "mid10_30s_bias": 0.0}
+    preds = []
+    for start in range(0, len(all_g), 1024):
+        zb = all_z[start : start + 1024].to(device)
+        preds.append(value_head(zb).squeeze(-1).float().cpu().numpy())
+    v_all = np.concatenate(preds, axis=0)
+    g_all = all_g.numpy()
+    abs_errs, open_biases, mid_biases = [], [], []
+    for lo, hi in spans:
+        t_len = hi - lo
+        if t_len <= 0:
+            continue
+        diff = g_all[lo:hi] - v_all[lo:hi]
         abs_errs.append(float(np.abs(diff).mean()))
-        n_open = min(100, t_len)  # 0..10s at 10Hz
-        open_biases.append(float(diff[:n_open].mean()))
+        open_biases.append(float(diff[: min(100, t_len)].mean()))
         if t_len > 100:
-            mid_biases.append(float(diff[100:min(300, t_len)].mean()))
+            mid_biases.append(float(diff[100 : min(300, t_len)].mean()))
     return {
         "mae": round(float(np.mean(abs_errs)) if abs_errs else 0.0, 4),
         "open10s_bias": round(float(np.mean(open_biases)) if open_biases else 0.0, 4),
@@ -444,74 +480,56 @@ def warmup_critic(
     device: torch.device,
     *,
     epochs: int = 2,
-    batch_size: int = 128,
+    batch_size: int = 256,
     lr: float = 5e-4,
     use_d4: bool = True,
 ) -> dict[str, dict[str, float]]:
     """Freeze encoder + policy heads and warm up `value_head` to align with short-horizon G_t before computing GAE.
 
-    Copies only the warmed-up `value_head` weights into `ref_model` so the frozen policy reference for KL stays intact.
+    Pre-extracts frozen encoder `joint_z` latents once in low-VRAM 64-frame fp16 chunks, then trains `value_head`
+    for `epochs` full passes in <1s. Copies only `value_head` into `ref_model` so the frozen BC KL policy stays intact.
     """
-    before_tr = _critic_calibration_stats(model, train_ds, device)
-    before_va = _critic_calibration_stats(model, val_ds, device)
-    if epochs <= 0:
+    tr_z, tr_g, tr_spans = _extract_episode_latents(model, train_ds, device, chunk_size=64)
+    va_z, va_g, va_spans = _extract_episode_latents(model, val_ds, device, chunk_size=64)
+    before_tr = _critic_calibration_from_latents(model.value_head, tr_z, tr_g, tr_spans, device)
+    before_va = _critic_calibration_from_latents(model.value_head, va_z, va_g, va_spans, device)
+    if epochs <= 0 or len(tr_g) == 0:
         return {"before_train": before_tr, "after_train": before_tr, "before_val": before_va, "after_val": before_va}
 
-    # Freeze everything except value_head (policy heads & encoder stay strictly unchanged)
     for name, p in model.named_parameters():
         p.requires_grad_(name.startswith("value_head."))
 
-    loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=0, drop_last=False)
     opt = torch.optim.AdamW(model.value_head.parameters(), lr=lr, weight_decay=1e-4)
-    use_amp = device.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-
     print(
-        f"\n[CRITIC-WARMUP] Before ({epochs} ep, value_head only): "
+        f"\n[CRITIC-WARMUP] Before ({epochs} ep, value_head only, N={len(tr_g)}): "
         f"train_mae={before_tr['mae']:.4f} open10s_bias={before_tr['open10s_bias']:+.4f} | "
         f"val_mae={before_va['mae']:.4f} open10s_bias={before_va['open10s_bias']:+.4f}",
         flush=True,
     )
+    n_tr = len(tr_g)
     for ep in range(1, epochs + 1):
-        model.eval()
         model.value_head.train()
+        perm = torch.randperm(n_tr)
         tot_loss = 0.0
-        tot_n = 0
-        for batch in loader:
-            s_map = batch["s_map"].to(device, non_blocking=True)
-            s_vec = batch["s_vec"].to(device, non_blocking=True)
-            grid_mask = batch["grid_mask"].to(device, non_blocking=True)
-            a_grid_idx = batch["a_grid_idx"].to(device, non_blocking=True)
-            is_spatial = batch["is_spatial"].to(device, non_blocking=True)
-            g_target = batch["ep_return"].to(device, non_blocking=True)
-            if use_d4:
-                s_map, _, _ = apply_d4_batch_gpu(s_map, grid_mask, a_grid_idx, is_spatial)
-
-            with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
-                _, joint_z, _ = model.encode(s_map, s_vec)
-            with torch.amp.autocast("cuda", enabled=use_amp):
-                v_pred = model.value_head(joint_z.detach()).squeeze(-1)
-                loss = F.mse_loss(v_pred.float(), g_target)
-
+        for start in range(0, n_tr, batch_size):
+            idx = perm[start : start + batch_size]
+            zb = tr_z[idx].to(device)
+            gb = tr_g[idx].to(device)
+            v_pred = model.value_head(zb).squeeze(-1)
+            loss = F.mse_loss(v_pred.float(), gb)
             opt.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
-            scaler.unscale_(opt)
+            loss.backward()
             torch.nn.utils.clip_grad_norm_(model.value_head.parameters(), 2.0)
-            scaler.step(opt)
-            scaler.update()
-
-            bs = len(g_target)
-            tot_loss += float(loss.item()) * bs
-            tot_n += bs
-        ep_stats = _critic_calibration_stats(model, train_ds, device)
+            opt.step()
+            tot_loss += float(loss.item()) * len(idx)
+        ep_stats = _critic_calibration_from_latents(model.value_head, tr_z, tr_g, tr_spans, device)
         print(
-            f"  Warmup Ep {ep}/{epochs} | mse={tot_loss / max(1, tot_n):.4f} | "
+            f"  Warmup Ep {ep}/{epochs} | mse={tot_loss / max(1, n_tr):.4f} | "
             f"train_mae={ep_stats['mae']:.4f} open10s_bias={ep_stats['open10s_bias']:+.4f} "
             f"mid10_30s_bias={ep_stats['mid10_30s_bias']:+.4f}",
             flush=True,
         )
 
-    # Restore full trainability on model, and sync ONLY value_head into frozen ref_model for GAE
     for p in model.parameters():
         p.requires_grad_(True)
     ref_model.value_head.load_state_dict(model.value_head.state_dict())
@@ -519,13 +537,15 @@ def warmup_critic(
     for p in ref_model.parameters():
         p.requires_grad_(False)
 
-    after_tr = _critic_calibration_stats(ref_model, train_ds, device)
-    after_va = _critic_calibration_stats(ref_model, val_ds, device)
+    after_tr = _critic_calibration_from_latents(ref_model.value_head, tr_z, tr_g, tr_spans, device)
+    after_va = _critic_calibration_from_latents(ref_model.value_head, va_z, va_g, va_spans, device)
     print(
         f"[CRITIC-WARMUP] After: train_mae={after_tr['mae']:.4f} open10s_bias={after_tr['open10s_bias']:+.4f} | "
         f"val_mae={after_va['mae']:.4f} open10s_bias={after_va['open10s_bias']:+.4f}",
         flush=True,
     )
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return {"before_train": before_tr, "after_train": after_tr, "before_val": before_va, "after_val": after_va}
 
 
@@ -587,12 +607,15 @@ def assign_step_credit_and_gae(
         v_ref = np.zeros(t_len, dtype=np.float32)
         s_map_np = ep["s_map"]
         s_vec_np = ep["s_vec"]
-        for start in range(0, t_len, 256):
-            end = min(t_len, start + 256)
-            sm = torch.from_numpy(s_map_np[start:end].astype(np.float32)).to(device)
-            sv = torch.from_numpy(s_vec_np[start:end].astype(np.float32)).to(device)
-            _, joint_z, _ = ref_model.encode(sm, sv)
-            v_ref[start:end] = ref_model.value_head(joint_z).squeeze(-1).float().cpu().numpy()
+        use_amp = device.type == "cuda"
+        for start in range(0, t_len, 64):
+            end = min(t_len, start + 64)
+            sm = torch.from_numpy(s_map_np[start:end].astype(np.float32)).to(device, non_blocking=True)
+            sv = torch.from_numpy(s_vec_np[start:end].astype(np.float32)).to(device, non_blocking=True)
+            with torch.amp.autocast("cuda", enabled=use_amp):
+                _, joint_z, _ = ref_model.encode(sm, sv)
+                v_chunk = ref_model.value_head(joint_z).squeeze(-1)
+            v_ref[start:end] = v_chunk.float().cpu().numpy()
 
         gae = np.zeros(t_len, dtype=np.float32)
         running_gae = 0.0
