@@ -658,6 +658,41 @@ def run_stage1(adb, args):
                         )
             finished = pending.result()
         main_stage["dispatch_finished_monotonic_s"] = finished
+        # Closed-loop main_wave landing verification: inspect card deltas right after dispatch and
+        # retry any undeployed units nudged 35px inward toward base center (never double-tapping a
+        # deployed hero whose HUD HP bar is already visible!).
+        after_mw = next(frames)
+        if after_mw.phase == "battle":
+            stage_card_changes(main_stage, before.image, after_mw.image, viewport, templates, persist)
+            cc_mw = main_stage.get("card_changes") or {}
+            retry_cmds = []
+            for cmd in main_stage["commands"]:
+                u = cmd["unit"]
+                sl = int(cmd["slot"])
+                delta = float((cc_mw.get(u) or {}).get("appearance_delta") or 0.0)
+                if u in ("grand_warden", "royal_champion"):
+                    if delta >= 0.08 or hero_hp_fraction(after_mw.image, sl) > 0.0:
+                        continue
+                else:
+                    if delta >= 0.12:
+                        continue
+                nudged = []
+                for px0, py0 in cmd["points"]:
+                    dx, dy = 900.0 - px0, 620.0 - py0
+                    norm = max(1.0, math.hypot(dx, dy))
+                    nx = int(np.clip(round(px0 + dx / norm * 35.0), 90, 1710))
+                    ny = int(np.clip(round(py0 + dy / norm * 35.0), 175, 1140))
+                    nudged.append((nx, ny))
+                retry_cmds.append(dict(cmd, points=nudged, pause_after=0.0))
+            if retry_cmds:
+                retry_names = [c["unit"] for c in retry_cmds]
+                print(f"[MAIN] Undeployed cards detected ({retry_names}); retrying 35px inward", flush=True)
+                taps(adb, build_tap_batch(retry_cmds))
+                after_mw2 = next(frames)
+                if after_mw2.phase == "battle":
+                    stage_card_changes(main_stage, before.image, after_mw2.image, viewport, templates, persist)
+                main_stage["retry_units"] = retry_names
+                persist()
         hero_states[2] = 1  # Warden ready
         hero_states[3] = 1  # Royal Champion ready
         for u in ("miner_squad", "hog_squad", "druid"):
