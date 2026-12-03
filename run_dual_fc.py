@@ -60,10 +60,12 @@ def defender_switch_account(def_adb: list[str], account: str) -> None:
     row_xy = DEFENDER_ACCOUNT_ROWS[acc]
     print(f"[DEF] Switching Defender account -> {acc} ({'cloud' if acc == 'A' else 'cloud10710'})...", flush=True)
     _ensure_awake(def_adb, "DEF")
-    # Close any open chat drawer / dialog first so the top-left profile badge is visible
+    # Close any open Clan or Group chat drawer first so the top-left profile badge is visible
     bgr = _screencap_bgr(def_adb)
-    if _is_chat_open(bgr):
-        taps(def_adb, "input tap 790 710; sleep 0.6")
+    if _is_group_chat_open(bgr):
+        taps(def_adb, "input tap 1165 710; sleep 0.6")
+    elif _is_clan_chat_open(bgr):
+        taps(def_adb, "input tap 820 710; sleep 0.6")
     taps(def_adb, f"input tap {PROFILE_TOP_LEFT_BTN[0]} {PROFILE_TOP_LEFT_BTN[1]}")
     time.sleep(1.3)
     taps(def_adb, f"input tap {SETTINGS_TAB_BTN[0]} {SETTINGS_TAB_BTN[1]}")
