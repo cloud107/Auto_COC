@@ -70,8 +70,14 @@ def outer_lawn_cells(image, projection, *, padding=0):
     for row in range(-padding, GRID_SIZE + padding):
         for column in range(-padding, GRID_SIZE + padding):
             c, r = column+.5, row+.5
-            outside = math.hypot(max(left-c, c-right, 0), max(top-r, r-bottom, 0))
-            if not 1.0 <= outside <= 2.35:
+            # calibration.json's [0, 44]x[0, 44] diamond ALREADY coincides with the outer deployable
+            # grass/dirt rim (outside the red base border, inside trees/volcano cliffs).
+            # Select the perimeter band right along [0, 44] (outside <= 0.65 from [0.5, 43.5]).
+            on_rim = (
+                (0 <= column < GRID_SIZE and 0 <= row < GRID_SIZE)
+                and (column == 0 or column == GRID_SIZE - 1 or row == 0 or row == GRID_SIZE - 1)
+            )
+            if not on_rim:
                 continue
             x, y = map(round, projection.grid_to_pixel(c, r))
             if 18 <= x < width-18 and 75 <= y < height*.82:

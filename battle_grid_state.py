@@ -347,29 +347,21 @@ class BattlefieldGridEncoder:
 
         # Ch 7: Legal outer-lawn deployment mask from normalized 1000x800 pre-deployment screenshot
         self.deployable_mask = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
-        self.raw_lawn_map: dict[tuple[int, int], tuple[int, int]] = {}
+        self.raw_lawn_map: dict[tuple[int, int], tuple[float, float]] = {}
         norm_pre = pre_image.convert("RGB")
         if norm_pre.size != (1000, 800):
             norm_pre = norm_pre.resize((1000, 800))
-        cells, self.lawn_bounds = outer_lawn_cells(norm_pre, grid, padding=3)
-        left_b, right_b, top_b, bottom_b = self.lawn_bounds if self.lawn_bounds is not None else (0.0, float(GRID_SIZE), 0.0, float(GRID_SIZE))
-        target_outside = 1.55
+        cells, self.lawn_bounds = outer_lawn_cells(norm_pre, grid, padding=1)
         for col, row in cells:
             c = max(0, min(GRID_SIZE - 1, int(col)))
             r = max(0, min(GRID_SIZE - 1, int(row)))
             self.deployable_mask[r, c] = 1.0
-            # Keep the unclamped legal border tile closest to the ~1.5-tile deployable outer lawn center
-            # (outside the red deployment boundary, yet safely inside forest trees / volcano cliffs!).
-            prev = self.raw_lawn_map.get((c, r))
-            if prev is None:
-                self.raw_lawn_map[(c, r)] = (int(col), int(row))
-            else:
-                cc, rr = int(col) + 0.5, int(row) + 0.5
-                cur_out = math.hypot(max(left_b - cc, cc - right_b, 0.0), max(top_b - rr, rr - bottom_b, 0.0))
-                pc, pr = prev[0] + 0.5, prev[1] + 0.5
-                prv_out = math.hypot(max(left_b - pc, pc - right_b, 0.0), max(top_b - pr, pr - bottom_b, 0.0))
-                if abs(cur_out - target_outside) < abs(prv_out - target_outside):
-                    self.raw_lawn_map[(c, r)] = (int(col), int(row))
+            # calibration.json's [0, 44] diamond is already the outer deployable grass/dirt rim.
+            # Shift rim cells by 0.25 tile toward the [0, 44] edge (so cell+0.5 lands at 0.25 or 43.75):
+            # strictly outside any outer-edge building's red line, yet well inside trees/water/volcano cliffs!
+            dc = -0.25 if c == 0 else (0.25 if c == GRID_SIZE - 1 else 0.0)
+            dr = -0.25 if r == 0 else (0.25 if r == GRID_SIZE - 1 else 0.0)
+            self.raw_lawn_map[(c, r)] = (float(c) + dc, float(r) + dr)
 
         # Fallback zero-label non-defense heuristic ONLY when using an older 24-class defense-only YOLO
         if len(self.non_defense_buildings) < 10:
