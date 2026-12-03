@@ -86,8 +86,18 @@ def rl_episode_return(dest: float, stars: int) -> float:
 
 
 def _layout_key(path_str: str) -> str | None:
-    m = re.search(r"(layout-\d+)", path_str.replace("\\", "/"))
-    return m.group(1) if m else None
+    norm = path_str.replace("\\", "/")
+    m = re.search(r"((?:acc[AB]-)?layout-\d+)", norm)
+    if not m:
+        return None
+    key = m.group(1)
+    # Distinguish legacy dev2 (Account A) vs dev3 (Account B) folders when no accA-/accB- prefix is present
+    if not key.startswith("acc"):
+        if "dev2" in norm:
+            key = f"accA-{key}"
+        elif "dev3" in norm:
+            key = f"accB-{key}"
+    return key
 
 
 _GRID_YY, _GRID_XX = np.mgrid[:GRID_SIZE, :GRID_SIZE]

@@ -41,6 +41,38 @@ IDLE_RELOAD_BTN = (515, 835)
 NEWS_BTN = (615, 1365)
 CMD_REMOVE_OBSTACLES_BTN = (500, 990)
 NEWS_CLOSE_BTN = (1696, 134)
+# Supercell ID account switcher coordinates (1800x1440) — ONLY training accounts A (cloud) & B (cloud10710);
+# Row 3 (CLOUD, Barbarian avatar) is Device 4's strictly held-out validation account and is NEVER selectable here!
+PROFILE_TOP_LEFT_BTN = (105, 115)
+SETTINGS_TAB_BTN = (1465, 275)
+SCID_SWITCH_ICON_BTN = (1205, 385)
+DEFENDER_ACCOUNT_ROWS = {
+    "A": (1350, 855),   # cloud (Archer avatar, 0 trophies, 9 training bases)
+    "B": (1350, 1075),  # cloud10710 (Headphones avatar, 1000 trophies, 9 training bases)
+}
+
+
+def defender_switch_account(def_adb: list[str], account: str) -> None:
+    """Switch Defender MuMu device cleanly between training accounts A (cloud) and B (cloud10710)."""
+    acc = account.strip().upper()
+    if acc not in DEFENDER_ACCOUNT_ROWS:
+        raise ValueError(f"Unsupported defender training account '{account}' (allowed: A, B)")
+    row_xy = DEFENDER_ACCOUNT_ROWS[acc]
+    print(f"[DEF] Switching Defender account -> {acc} ({'cloud' if acc == 'A' else 'cloud10710'})...", flush=True)
+    _ensure_awake(def_adb, "DEF")
+    # Close any open chat drawer / dialog first so the top-left profile badge is visible
+    bgr = _screencap_bgr(def_adb)
+    if _is_chat_open(bgr):
+        taps(def_adb, "input tap 790 710; sleep 0.6")
+    taps(def_adb, f"input tap {PROFILE_TOP_LEFT_BTN[0]} {PROFILE_TOP_LEFT_BTN[1]}")
+    time.sleep(1.3)
+    taps(def_adb, f"input tap {SETTINGS_TAB_BTN[0]} {SETTINGS_TAB_BTN[1]}")
+    time.sleep(1.0)
+    taps(def_adb, f"input tap {SCID_SWITCH_ICON_BTN[0]} {SCID_SWITCH_ICON_BTN[1]}")
+    time.sleep(1.5)
+    taps(def_adb, f"input tap {row_xy[0]} {row_xy[1]}")
+    time.sleep(9.0)
+    _ensure_awake(def_adb, "DEF")
 
 
 def _defender_clear_obstacles(def_adb: list[str]) -> None:
@@ -316,6 +348,7 @@ def main() -> None:
     parser.add_argument("--stage2-policy", type=Path, default=None, help="Optional Stage 2 checkpoint .pt")
     parser.add_argument("--stage2-temp", type=float, default=0.0)
     parser.add_argument("--chat-mode", choices=("clan", "group"), default="clan", help="Friendly Challenge chat drawer mode")
+    parser.add_argument("--defender-accounts", default="", help="Optional comma-separated Defender training accounts to cycle (e.g. A,B)")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--cooldown", type=float, default=3.0)
     args = parser.parse_args()
@@ -323,6 +356,7 @@ def main() -> None:
     layouts = [int(x.strip()) for x in args.layouts.split(",") if x.strip()]
     if not layouts:
         raise SystemExit("No layout slots specified in --layouts")
+    accounts = [x.strip().upper() for x in args.defender_accounts.split(",") if x.strip()] or [None]
 
     # Prevent Windows from sleeping when remote desktop (UU) disconnects during a long batch
     if sys.platform == "win32":
@@ -343,132 +377,138 @@ def main() -> None:
     args.out_root.mkdir(parents=True, exist_ok=True)
     summary_path = args.out_root / "fc_summary.json"
     results: list[dict] = []
-    total = len(layouts) * args.rounds
+    total = len(accounts) * len(layouts) * args.rounds
     ep_num = 0
 
     for rnd in range(1, args.rounds + 1):
-        for slot in layouts:
-            ep_num += 1
-            ep_dir = args.out_root / f"layout-{slot:02d}-r{rnd:02d}"
-            print(
-                f"\n[DUAL-FC {ep_num}/{total}] Defender({args.defender_serial}) layout #{slot} -> "
-                f"Attacker({args.attacker_serial}) -> {ep_dir}",
-                flush=True,
-            )
-            t0 = time.monotonic()
-            setup_ok = False
-            last_exc = None
-            for setup_try in range(2):
+        for acc in accounts:
+            if acc is not None:
+                defender_switch_account(def_adb, acc)
+            for slot in layouts:
+                ep_num += 1
+                prefix = f"acc{acc}-" if acc is not None else ""
+                ep_dir = args.out_root / f"{prefix}layout-{slot:02d}-r{rnd:02d}"
+                print(
+                    f"\n[DUAL-FC {ep_num}/{total}] Defender({args.defender_serial}"
+                    f"{' acc=' + acc if acc else ''}) layout #{slot} -> "
+                    f"Attacker({args.attacker_serial}) -> {ep_dir}",
+                    flush=True,
+                )
+                t0 = time.monotonic()
+                setup_ok = False
+                last_exc = None
+                for setup_try in range(2):
+                    try:
+                        if args.defender_serial == args.attacker_serial:
+                            attacker_return_home(atk_adb, templates)
+                        defender_issue_challenge(def_adb, slot, chat_mode=args.chat_mode)
+                        attacker_accept_challenge(atk_adb, templates, chat_mode=args.chat_mode)
+                        setup_ok = True
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        print(f"[DUAL-FC {ep_num}/{total}] Setup attempt {setup_try + 1}/2 failed: {exc}", flush=True)
+                        if setup_try == 0 and slot <= 3:
+                            # Home Village slots 1..3 can be blocked by spawned obstacles; auto-clear before retry
+                            try:
+                                _defender_clear_obstacles(def_adb)
+                            except Exception as clr_exc:
+                                print(f"[DEF] Auto-clear obstacles warning: {clr_exc}", flush=True)
+                        time.sleep(2.0)
+                if not setup_ok:
+                    results.append({"episode": ep_num, "account": acc, "layout": slot, "round": rnd, "error": str(last_exc)})
+                    continue
+
+                cmd = [
+                    sys.executable,
+                    str(ROOT / "run_stage1_fsm.py"),
+                    str(ROOT / "captures" / "yolo26s-self-loop"),
+                    str(ep_dir),
+                    "--ready",
+                    "--full",
+                    "--adb",
+                    args.adb,
+                    "--serial",
+                    args.attacker_serial,
+                    "--device",
+                    args.device,
+                ]
+                if args.record_bc:
+                    cmd.append("--record-bc")
+                if args.save_clean_frames:
+                    cmd.append("--save-clean-frames")
+                if not args.record_video:
+                    cmd.append("--no-record-video")
+                if args.stage2_policy:
+                    cmd.extend(["--stage2-policy", str(args.stage2_policy), "--stage2-temp", str(args.stage2_temp)])
+
+                proc = subprocess.run(cmd, cwd=str(ROOT))
+                dur = round(time.monotonic() - t0, 1)
+
+                # Return Attacker home cleanly so next Friendly Challenge can be accepted immediately
                 try:
-                    if args.defender_serial == args.attacker_serial:
-                        attacker_return_home(atk_adb, templates)
-                    defender_issue_challenge(def_adb, slot, chat_mode=args.chat_mode)
-                    attacker_accept_challenge(atk_adb, templates, chat_mode=args.chat_mode)
-                    setup_ok = True
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    print(f"[DUAL-FC {ep_num}/{total}] Setup attempt {setup_try + 1}/2 failed: {exc}", flush=True)
-                    if setup_try == 0 and slot <= 3:
-                        # Home Village slots 1..3 can be blocked by spawned obstacles; auto-clear before retry
-                        try:
-                            _defender_clear_obstacles(def_adb)
-                        except Exception as clr_exc:
-                            print(f"[DEF] Auto-clear obstacles warning: {clr_exc}", flush=True)
-                    time.sleep(2.0)
-            if not setup_ok:
-                results.append({"episode": ep_num, "layout": slot, "round": rnd, "error": str(last_exc)})
-                continue
+                    attacker_return_home(atk_adb, templates)
+                except Exception:
+                    pass
 
-            cmd = [
-                sys.executable,
-                str(ROOT / "run_stage1_fsm.py"),
-                str(ROOT / "captures" / "yolo26s-self-loop"),
-                str(ep_dir),
-                "--ready",
-                "--full",
-                "--adb",
-                args.adb,
-                "--serial",
-                args.attacker_serial,
-                "--device",
-                args.device,
-            ]
-            if args.record_bc:
-                cmd.append("--record-bc")
-            if args.save_clean_frames:
-                cmd.append("--save-clean-frames")
-            if not args.record_video:
-                cmd.append("--no-record-video")
-            if args.stage2_policy:
-                cmd.extend(["--stage2-policy", str(args.stage2_policy), "--stage2-temp", str(args.stage2_temp)])
+                entry = {
+                    "episode": ep_num,
+                    "account": acc,
+                    "layout": slot,
+                    "round": rnd,
+                    "dir": str(ep_dir),
+                    "returncode": proc.returncode,
+                    "duration_s": dur,
+                }
+                rj = ep_dir / "run.json"
+                if rj.exists():
+                    data = json.loads(rj.read_text(encoding="utf-8"))
+                    entry["final_stars"] = data.get("final_stars")
+                    entry["final_destruction"] = data.get("final_destruction")
+                    entry["bc_steps"] = data.get("bc_steps_recorded")
+                    entry["guardian"] = (data.get("guardian") or {}).get("name")
+                    entry["side"] = (data.get("plan") or {}).get("side")
+                results.append(entry)
 
-            proc = subprocess.run(cmd, cwd=str(ROOT))
-            dur = round(time.monotonic() - t0, 1)
-
-            # Return Attacker home cleanly so next Friendly Challenge can be accepted immediately
-            try:
-                attacker_return_home(atk_adb, templates)
-            except Exception:
-                pass
-
-            entry = {
-                "episode": ep_num,
-                "layout": slot,
-                "round": rnd,
-                "dir": str(ep_dir),
-                "returncode": proc.returncode,
-                "duration_s": dur,
-            }
-            rj = ep_dir / "run.json"
-            if rj.exists():
-                data = json.loads(rj.read_text(encoding="utf-8"))
-                entry["final_stars"] = data.get("final_stars")
-                entry["final_destruction"] = data.get("final_destruction")
-                entry["bc_steps"] = data.get("bc_steps_recorded")
-                entry["guardian"] = (data.get("guardian") or {}).get("name")
-                entry["side"] = (data.get("plan") or {}).get("side")
-            results.append(entry)
-
-            # Aggregate overall + per-layout metrics
-            per_layout: dict[str, dict] = {}
-            for s in layouts:
-                sub = [r for r in results if r.get("layout") == s and isinstance(r.get("final_destruction"), int)]
-                if sub:
-                    ds = [r["final_destruction"] for r in sub]
-                    st = [r["final_stars"] for r in sub if isinstance(r.get("final_stars"), int)]
-                    per_layout[f"layout_{s:02d}"] = {
-                        "battles": len(sub),
-                        "mean_destruction": round(sum(ds) / len(ds), 1),
-                        "three_stars": sum(1 for v in st if v == 3),
-                        "destructions": ds,
-                    }
-            valid_d = [r["final_destruction"] for r in results if isinstance(r.get("final_destruction"), int)]
-            valid_s = [r["final_stars"] for r in results if isinstance(r.get("final_stars"), int)]
-            three = sum(1 for v in valid_s if v == 3)
-            summary = {
-                "attacker_serial": args.attacker_serial,
-                "defender_serial": args.defender_serial,
-                "mode": "stage2" if args.stage2_policy else "stage1",
-                "stage2_policy": str(args.stage2_policy) if args.stage2_policy else None,
-                "completed": len(results),
-                "target": total,
-                "mean_destruction": round(sum(valid_d) / len(valid_d), 1) if valid_d else None,
-                "mean_stars": round(sum(valid_s) / len(valid_s), 2) if valid_s else None,
-                "three_star_count": three,
-                "per_layout": per_layout,
-                "episodes": results,
-            }
-            summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-            print(
-                f"[DUAL-FC {ep_num}/{total}] layout=#{slot} rc={proc.returncode} dur={dur}s "
-                f"stars={entry.get('final_stars')} dest={entry.get('final_destruction')}% "
-                f"bc_steps={entry.get('bc_steps')} guardian={entry.get('guardian')} "
-                f"| overall_avg={summary['mean_destruction']}% 3-stars={three}/{len(valid_s)}",
-                flush=True,
-            )
-            if ep_num < total:
-                time.sleep(args.cooldown)
+                # Aggregate overall + per-layout metrics
+                per_layout: dict[str, dict] = {}
+                for s in layouts:
+                    sub = [r for r in results if r.get("layout") == s and isinstance(r.get("final_destruction"), int)]
+                    if sub:
+                        ds = [r["final_destruction"] for r in sub]
+                        st = [r["final_stars"] for r in sub if isinstance(r.get("final_stars"), int)]
+                        per_layout[f"layout_{s:02d}"] = {
+                            "battles": len(sub),
+                            "mean_destruction": round(sum(ds) / len(ds), 1),
+                            "three_stars": sum(1 for v in st if v == 3),
+                            "destructions": ds,
+                        }
+                valid_d = [r["final_destruction"] for r in results if isinstance(r.get("final_destruction"), int)]
+                valid_s = [r["final_stars"] for r in results if isinstance(r.get("final_stars"), int)]
+                three = sum(1 for v in valid_s if v == 3)
+                summary = {
+                    "attacker_serial": args.attacker_serial,
+                    "defender_serial": args.defender_serial,
+                    "mode": "stage2" if args.stage2_policy else "stage1",
+                    "stage2_policy": str(args.stage2_policy) if args.stage2_policy else None,
+                    "completed": len(results),
+                    "target": total,
+                    "mean_destruction": round(sum(valid_d) / len(valid_d), 1) if valid_d else None,
+                    "mean_stars": round(sum(valid_s) / len(valid_s), 2) if valid_s else None,
+                    "three_star_count": three,
+                    "per_layout": per_layout,
+                    "episodes": results,
+                }
+                summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+                print(
+                    f"[DUAL-FC {ep_num}/{total}] {'acc=' + acc + ' ' if acc else ''}layout=#{slot} rc={proc.returncode} dur={dur}s "
+                    f"stars={entry.get('final_stars')} dest={entry.get('final_destruction')}% "
+                    f"bc_steps={entry.get('bc_steps')} guardian={entry.get('guardian')} "
+                    f"| overall_avg={summary['mean_destruction']}% 3-stars={three}/{len(valid_s)}",
+                    flush=True,
+                )
+                if ep_num < total:
+                    time.sleep(args.cooldown)
 
     if any((Path(r["dir"]) / "run.json").exists() for r in results if "dir" in r):
         try:
