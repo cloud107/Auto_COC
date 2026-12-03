@@ -681,14 +681,20 @@ def assign_step_credit_and_gae(
         blended_adv = np.clip(blended_adv, -2.5, 3.0)
         w = np.clip(np.exp(blended_adv / max(beta, 1e-3)), min_weight, max_weight).astype(np.float32)
 
-        # Hard constraint: any bad action (r_act < 0) is strictly capped at <= bad_act_max_weight (0.70)
+        # Hard constraints on bad actions:
+        # 1) Any action with r_act < 0 is strictly capped at <= bad_act_max_weight (0.70);
+        # 2) Clearly bad actions (r_act <= -0.15: empty Freeze, wasted Heal, outer Tome, Freeze/RC overlap)
+        #    are zeroed out (w = 0.0, never imitated) and flagged in `bad_act_mask` for KL-bounded unlikelihood.
         bad_mask = (a_slot != 0) & (r_act < 0.0)
+        severe_bad = (a_slot != 0) & (r_act <= -0.15)
         if bad_mask.any():
             n_bad_capped += int((w[bad_mask] > bad_act_max_weight).sum())
             w[bad_mask] = np.minimum(w[bad_mask], bad_act_max_weight)
+            w[severe_bad] = 0.0
             max_bad_w_seen = max(max_bad_w_seen, float(w[bad_mask].max()))
 
         ep["step_weights"] = w
+        ep["bad_act_mask"] = severe_bad
 
         short_name = "/".join(Path(ep["path"]).parts[-3:-1])
         for ti in np.flatnonzero(a_slot != 0):
@@ -752,14 +758,31 @@ def masked_kl_ref_to_theta(
     return (ref_p * (ref_log_p - theta_log_p)).sum(dim=-1)
 
 
+def masked_unlikelihood_loss(
+    slot_logits: torch.Tensor,
+    a_slot: torch.Tensor,
+    slot_mask: torch.Tensor,
+    bad_act: torch.Tensor,
+) -> torch.Tensor:
+    """KL-bounded active suppression -log(1 - p(a_bad | s)) on clearly penalized actions (r_act <= -0.15)."""
+    bad_m = bad_act > 0.5
+    if not bad_m.any():
+        return torch.tensor(0.0, device=slot_logits.device)
+    masked = slot_logits[bad_m].float().masked_fill(~slot_mask[bad_m], -1e4)
+    probs = F.softmax(masked, dim=-1)
+    p_bad = probs.gather(-1, a_slot[bad_m].unsqueeze(-1)).squeeze(-1).clamp(max=0.98)
+    return (-torch.log1p(-p_bad)).mean()
+
+
 def build_rl_sampler(
     ds: BattleTrajectoryDataset,
     is_rl_ep: list[bool],
     *,
     action_fraction: float = 0.45,
     rl_mix_ratio: float = 0.65,
+    epoch_samples: int = 8000,
 ) -> WeightedRandomSampler:
-    """Balance (NoOp vs Action), equalized active slots, and RL-rollout vs BC-replay mix."""
+    """Balance (NoOp vs Action), equalized active slots, and RL-rollout vs BC-replay mix without 30x action overfitting."""
     n = len(ds)
     slots = np.empty(n, dtype=np.int64)
     from_rl = np.empty(n, dtype=bool)
@@ -790,9 +813,10 @@ def build_rl_sampler(
             for s_val, cnt in zip(uniq, cnts):
                 weights[act_m & (slots == s_val)] = slot_budget / float(cnt)
 
+    n_draw = min(n, int(epoch_samples)) if epoch_samples > 0 else n
     return WeightedRandomSampler(
         weights=torch.from_numpy(weights),
-        num_samples=n,
+        num_samples=n_draw,
         replacement=True,
     )
 
@@ -804,8 +828,9 @@ def main() -> None:
     parser.add_argument("--rl-dirs", type=Path, nargs="*", default=[], help="Exploratory Stage 2 RL rollout dirs")
     parser.add_argument("--out", type=Path, default=Path("models/stage2-rl-policy.pt"))
     parser.add_argument("--epochs", type=int, default=10)
-    parser.add_argument("--batch-size", type=int, default=64)
-    parser.add_argument("--lr", type=float, default=1e-4, help="Lower LR than BC for stable RL fine-tuning")
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--epoch-samples", type=int, default=8000, help="Samples drawn per epoch (avoids 30x action overfitting)")
+    parser.add_argument("--lr", type=float, default=5e-5, help="Smooth RL fine-tuning LR")
     parser.add_argument("--weight-decay", type=float, default=1e-3)
     parser.add_argument("--gamma", type=float, default=0.975, help="Per-tick short-horizon discount at 10Hz (~0.78/s)")
     parser.add_argument("--gae-lambda", type=float, default=0.90, help="Short-horizon GAE trace decay lambda")
@@ -814,6 +839,7 @@ def main() -> None:
     parser.add_argument("--beta", type=float, default=0.80, help="AWR temperature on normalized advantage")
     parser.add_argument("--max-weight", type=float, default=6.0, help="Upper clip on exp(A/beta) advantage weight")
     parser.add_argument("--bad-act-max-weight", type=float, default=BAD_ACT_MAX_WEIGHT, help="Hard AWR_w cap when r_act < 0")
+    parser.add_argument("--unlikelihood-coef", type=float, default=0.08, help="Unlikelihood suppression weight on r_act <= -0.15")
     parser.add_argument("--kl-coef", type=float, default=0.18, help="Frozen BC reference KL regularization weight")
     parser.add_argument("--critic-coef", type=float, default=0.50, help="Value head MSE loss weight")
     parser.add_argument("--grid-sigma", type=float, default=1.5)
@@ -930,6 +956,7 @@ def main() -> None:
         is_rl_ep,
         action_fraction=args.action_fraction,
         rl_mix_ratio=args.rl_mix_ratio,
+        epoch_samples=args.epoch_samples,
     )
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler, num_workers=0, drop_last=False)
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=0)
@@ -976,7 +1003,8 @@ def main() -> None:
             is_spatial = batch["is_spatial"].to(device, non_blocking=True)
             step_return = batch["ep_return"].to(device, non_blocking=True)
             awr_w = batch["awr_weight"].to(device, non_blocking=True)
-            # Normalize batch AWR weights so effective LR stays consistent
+            bad_act = batch["bad_act"].to(device, non_blocking=True)
+            # Normalize batch AWR weights over positive-weight frames so zeroed bad actions don't distort LR
             awr_w = awr_w / awr_w.mean().clamp_min(1e-6)
 
             if use_d4:
@@ -993,7 +1021,7 @@ def main() -> None:
                 slot_logits, grid_logits, value = model(s_map_in, s_vec, slot_mask, grid_mask, cond_slot=a_slot)
                 l_slot = (masked_slot_loss(slot_logits, a_slot, slot_mask, smoothing=0.02) * awr_w).mean()
 
-                sp_mask = is_spatial > 0.5
+                sp_mask = (is_spatial > 0.5) & (awr_w > 0.0)
                 if sp_mask.any():
                     l_grid = (
                         gaussian_grid_loss(
@@ -1004,9 +1032,13 @@ def main() -> None:
                 else:
                     l_grid = torch.tensor(0.0, device=device)
 
+                l_ul = (
+                    masked_unlikelihood_loss(slot_logits, a_slot, slot_mask, bad_act)
+                    if args.unlikelihood_coef > 0.0 else torch.tensor(0.0, device=device)
+                )
                 l_kl = masked_kl_ref_to_theta(ref_slot_logits, slot_logits, slot_mask).mean()
                 l_val = F.mse_loss(value.float(), step_return)
-                loss = l_slot + 1.2 * l_grid + args.kl_coef * l_kl + args.critic_coef * l_val
+                loss = l_slot + 1.2 * l_grid + args.unlikelihood_coef * l_ul + args.kl_coef * l_kl + args.critic_coef * l_val
 
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()

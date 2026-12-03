@@ -277,6 +277,9 @@ class BattleTrajectoryDataset(Dataset):
             "awr_weight": torch.tensor(
                 float(ep["step_weights"][step_i]) if "step_weights" in ep else ep["awr_weight"], dtype=torch.float32
             ),
+            "bad_act": torch.tensor(
+                float(ep["bad_act_mask"][step_i]) if "bad_act_mask" in ep else 0.0, dtype=torch.float32
+            ),
         }
 
     def make_balanced_sampler(

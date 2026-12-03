@@ -350,6 +350,20 @@ def run_stage1(adb, args):
             raise RuntimeError(f"Dragon deployment did not enter battle: {phase}")
     after_dragon.save(args.output / "dragon_flank.png")
     stage_card_changes(dragon_stage, image, after_dragon, viewport, templates, persist)
+    dd_delta = float((dragon_stage.get("card_changes") or {}).get("dragon_duke", {}).get("appearance_delta") or 0.0)
+    if dd_delta < 0.15 and dragon_stage["commands"]:
+        px0, py0 = dragon_stage["commands"][0]["points"][0]
+        dx, dy = px0 - 900.0, py0 - 620.0
+        norm = max(1.0, math.hypot(dx, dy))
+        nx = int(np.clip(round(px0 + dx / norm * 55.0), 90, 1710))
+        ny = int(np.clip(round(py0 + dy / norm * 55.0), 175, 1140))
+        print(f"[PRE] Dragon card unchanged (delta={dd_delta:.2f}); retrying outward at ({nx},{ny})", flush=True)
+        retry_cmd = dict(dragon_stage["commands"][0], points=[(nx, ny)])
+        taps(adb, build_tap_batch([retry_cmd]))
+        time.sleep(0.5)
+        after_dragon, _, _, _ = read_battle_frame(adb, templates, viewport)
+        after_dragon.save(args.output / "dragon_flank.png")
+        stage_card_changes(dragon_stage, image, after_dragon, viewport, templates, persist)
 
     sx, sy = tile_to_screen(plan["dragon_flank"], deploy=True)
     dragon_seed = (sx * VIEWPORT[0] / viewport[0], sy * VIEWPORT[1] / viewport[1])
@@ -958,10 +972,15 @@ def run_stage1(adb, args):
                 break
             time.sleep(0.5)
     if result_image is not None:
+        # Wait 1.3s so the star fly-in and destruction counter animations finish BEFORE calling WinRT OCR!
+        time.sleep(1.3)
+        _, settled_img, settled_phase = read_frame(adb, templates)
+        if settled_phase == "result":
+            result_image = settled_img
         prev_pair = None
         final_stars = read_stars(result_image)
         final_dest = None
-        settle_deadline = time.monotonic() + 3.5
+        settle_deadline = time.monotonic() + 5.5
         while time.monotonic() < settle_deadline:
             try:
                 cur_dest = read_result(result_image, ROOT)
@@ -969,7 +988,7 @@ def run_stage1(adb, args):
                 report["final_destruction_error"] = str(exc)
                 cur_dest = None
             cur_stars = read_stars(result_image)
-            final_stars = cur_stars
+            final_stars = max(final_stars or 0, cur_stars)
             if cur_dest is not None:
                 final_dest = cur_dest
                 cur_pair = (cur_stars, cur_dest)
@@ -983,6 +1002,8 @@ def run_stage1(adb, args):
             else:
                 # User or game already left result screen -> keep the last valid result frame!
                 break
+        # Always re-read stars on the final saved result frame so late star pop-ins are never missed
+        final_stars = max(final_stars or 0, read_stars(result_image))
         result_image.save(args.output / "result.png")
         live_dest_vals = [float(x["destruction"]) for x in army_hp_trace if x.get("destruction") is not None]
         live_max_dest = round(max(live_dest_vals) * 100.0) if live_dest_vals else None
