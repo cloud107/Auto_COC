@@ -559,6 +559,10 @@ class BattlefieldGridEncoder:
                     matched = True
                     b.last_seen = now
                     break
+            # Guard against clock resets (e.g. funnel elapsed_b -> main_wave elapsed_main): never let a future
+            # last_seen freeze destroyed buildings alive for 30+ seconds!
+            if not matched and b.last_seen > now + 0.5:
+                b.last_seen = -99.0
             b.alive = matched or ((now - b.last_seen) <= 1.5)
             if not b.alive:
                 b.hp_frac = 0.0
@@ -669,6 +673,7 @@ class BattlefieldGridEncoder:
         self,
         now: float,
         *,
+        clock_now: float | None = None,
         transform=None,
         gray=None,
         frame_bgr: np.ndarray | None = None,
@@ -680,8 +685,9 @@ class BattlefieldGridEncoder:
         destruction_pct: float | None = None,
     ) -> dict:
         """Build S_spatial (8, 44, 44) and S_global (D,) for the current 10Hz decision tick."""
+        t_track = float(clock_now) if clock_now is not None else float(now)
         if transform is not None and gray is not None:
-            self.update_alive_buildings(now, transform, gray)
+            self.update_alive_buildings(t_track, transform, gray)
         inv = cv2.invertAffineTransform(transform) if transform is not None else None
         army_hint_tile = None
         if army_groups:
@@ -690,7 +696,7 @@ class BattlefieldGridEncoder:
                 c_px = inv @ np.r_[c_px, 1.0]
             army_hint_tile = self.viewport_to_tile(c_px)
         if frame_bgr is not None:
-            self.update_building_hp(now, transform, frame_bgr, army_tile=army_hint_tile)
+            self.update_building_hp(t_track, transform, frame_bgr, army_tile=army_hint_tile)
 
         spatial = np.zeros((len(SPATIAL_CHANNELS), GRID_SIZE, GRID_SIZE), dtype=np.float32)
 
@@ -880,9 +886,12 @@ class GuardianTracker:
         white_px = int(np.count_nonzero((v >= 185) & (s <= 75)))
         return dark_frac >= 0.20 and white_px >= 5
 
-    def observe(self, frame_bgr, now: float, transform=None):
+    def observe(self, frame_bgr, now: float, transform=None, *, shrine_alive: bool = True):
         """Leap-proof continuous Guardian tracking across the entire base; returns (feet_px | None, awake)."""
         if self.tmpl is None or self.badge_pos is None or self.init_badge is None:
+            if not shrine_alive:
+                self.alive = False
+                return None, False
             return (self.shrine_px.copy(), False) if self.alive else (None, False)
         anchor = (transform @ np.r_[self.init_badge, 1.0]) if transform is not None else self.init_badge
         inv = cv2.invertAffineTransform(transform) if transform is not None else None
@@ -1064,7 +1073,11 @@ class GuardianTracker:
                 self.alive = True
                 if float(np.linalg.norm(self.badge_pos - self.init_badge)) >= 12.0:
                     self.awake = True
-            elif self.awake and (now - self.last_seen) >= 10.0:
+            elif (
+                (self.last_seen > 0.0 and (now - self.last_seen) >= (8.0 if self.awake else 10.0))
+                or (self.last_seen <= 0.0 and now >= 12.0)
+                or (not self.awake and not shrine_alive and (now - self.last_seen) >= 4.0)
+            ):
                 self.alive = False
                 return None, False
         if not self.alive:
@@ -1074,18 +1087,19 @@ class GuardianTracker:
 
 
 def detect_enemy_hero_bars(image, pre_bgr, roi):
-    """Detect defending enemy hero/Guardian purple health bars (zero-label Guardian detection)."""
+    """Detect defending enemy hero/Guardian purple health bars, requiring a level badge to reject building bars."""
     left, top, right, bottom = roi
     if right <= left + 8 or bottom <= top + 8:
         return []
     region = image[top:bottom, left:right]
     pre_reg = pre_bgr[top:bottom, left:right]
     hue, sat, val = cv2.split(cv2.cvtColor(region, cv2.COLOR_BGR2HSV))
-    # Defending heroes & Guardian have a distinct magenta/purple HP bar with dark border.
+    # Defending heroes & Guardian have a distinct magenta/purple HP bar with dark border AND a left level badge!
     purple = (hue >= 132) & (hue <= 165) & (sat >= 120) & (val >= 100)
     dark = val < 85
     diff_pre = np.abs(region.astype(np.int16) - pre_reg.astype(np.int16)).mean(axis=2)
     _, _, stats, _ = cv2.connectedComponentsWithStats(purple.astype(np.uint8))
+    img_h, img_w = image.shape[:2]
     bars = []
     for x, y, w, h, area in stats[1:]:
         if not (16 <= w <= 56 and 2 <= h <= 6 and w >= 3.2 * h and area >= 0.60 * w * h):
@@ -1094,6 +1108,21 @@ def detect_enemy_hero_bars(image, pre_bgr, roi):
             continue
         outline = max(dark[y - 2:y, x:x + w].mean(), dark[y + h:y + h + 3, x:x + w].mean())
         if outline < 0.35 or diff_pre[y:y + h, x:x + w].mean() < 18.0:
+            continue
+        # Reject ordinary damaged buildings (Gold/Elixir Storages, Defenses) which have purple HP bars
+        # but NO dark level badge with bright white digits immediately to the left of the bar!
+        bx = left + x
+        cy = top + y + h // 2
+        bx0, bx1 = max(0, bx - 22), min(img_w, bx + 1)
+        by0, by1 = max(0, cy - 7), min(img_h, cy + 8)
+        if bx1 - bx0 < 10 or by1 - by0 < 8:
+            continue
+        badge_patch = image[by0:by1, bx0:bx1]
+        bhsv = cv2.cvtColor(badge_patch, cv2.COLOR_BGR2HSV)
+        bs, bv = bhsv[:, :, 1], bhsv[:, :, 2]
+        dark_frac = float(np.count_nonzero(bv < 95)) / max(1, bv.size)
+        white_px = int(np.count_nonzero((bv >= 185) & (bs <= 80)))
+        if dark_frac < 0.18 or white_px < 5:
             continue
         bars.append((float(left + x + w / 2.0), float(top + y + h + 18.0)))
     return bars

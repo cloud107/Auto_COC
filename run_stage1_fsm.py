@@ -503,7 +503,12 @@ def run_stage1(adb, args):
             if ftr is not None and fgray is not None:
                 encoder.update_alive_buildings(elapsed_b, ftr, fgray)
             if guardian_tracker is not None and ftr is not None:
-                guardian_tracker.observe(fs.frame, elapsed_b, transform=ftr)
+                guardian_tracker.observe(
+                    fs.frame,
+                    elapsed_b,
+                    transform=ftr,
+                    shrine_alive=(encoder.guardian.alive if encoder.guardian is not None else True),
+                )
             update_dragon_life(fs.image, elapsed_b)
             dragon_hud_hp = hero_hp_fraction(fs.image, SLOTS["dragon_duke"])
             obs = None
@@ -756,8 +761,14 @@ def run_stage1(adb, args):
             # Continuously track the walking Guardian using unified battle clock (stops cleanly upon Guardian KO!)
             live_guardian_tile = None
             guardian_awake = False
+            battle_clock_now = ts - battle_started_at
             if guardian_tracker is not None:
-                g_feet_ref, guardian_awake = guardian_tracker.observe(frame, ts - battle_started_at, transform=tr)
+                g_feet_ref, guardian_awake = guardian_tracker.observe(
+                    frame,
+                    battle_clock_now,
+                    transform=tr,
+                    shrine_alive=(encoder.guardian.alive if encoder.guardian is not None else True),
+                )
                 if g_feet_ref is not None:
                     live_guardian_tile = encoder.viewport_to_tile(g_feet_ref)
                 elif encoder.guardian is not None:
@@ -845,6 +856,7 @@ def run_stage1(adb, args):
 
             state = encoder.encode(
                 elapsed_main,
+                clock_now=battle_clock_now,
                 transform=tr,
                 gray=gray,
                 frame_bgr=frame,
@@ -853,6 +865,8 @@ def run_stage1(adb, args):
                 card_counts=card_counts,
                 hero_states=hero_states,
             )
+            if guardian_tracker is not None and not guardian_tracker.alive and encoder.guardian is not None:
+                encoder.guardian.alive = False
 
             # Revive Spell: STRICTLY reserved for Dragon Duke while ANY defense remains alive.
             # If an alive Monolith (<=11.5t) or Smasher (<=10.5t) is sitting right on Dragon Duke's death spot,
