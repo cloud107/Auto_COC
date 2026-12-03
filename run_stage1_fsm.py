@@ -115,6 +115,7 @@ def run_stage1(adb, args):
     layout = predict_layout(
         model, args.output / "pre.png", args.weights, 0.22, args.device, [960, 1280], viewport_width=1000
     )
+    del model
     # Optional 9-class Hero + Guardian pre-battle pass (~12ms on GPU): records defending hero locations
     # and recovers any walking Guardian missed by the building model.
     if args.hero_weights is not None and Path(args.hero_weights).exists():
@@ -123,6 +124,7 @@ def run_stage1(adb, args):
             hero_layout = predict_layout(
                 hero_model, args.output / "pre.png", args.hero_weights, 0.35, args.device, [960], viewport_width=1000
             )
+            del hero_model
             def_heroes = [d for d in hero_layout.get("detections", []) if d["class"].startswith("hero_")]
             layout["defending_heroes"] = def_heroes
             has_guardian = any(d["class"].startswith("guardian_") for d in layout.get("detections", []))
@@ -133,6 +135,12 @@ def run_stage1(adb, args):
             print(f"[PRE] Hero+Guardian pass: {len(def_heroes)} defending heroes", flush=True)
         except Exception as exc:
             print(f"[PRE] Hero+Guardian pass skipped: {exc}", flush=True)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
     (args.output / "layout.json").write_text(json.dumps(layout, indent=2) + "\n")
 
     with Image.open(args.output / "pre.png") as source:
