@@ -1,4 +1,4 @@
-"""Multi-task ResNet Opening Planner evaluating canonicalized (40, 44, 44) + (16,) opening plans."""
+"""Multi-task ResNet Opening Planner v2 evaluating canonicalized (40, 44, 44) + (21,) opening plans."""
 
 from __future__ import annotations
 
@@ -31,12 +31,14 @@ class _ResBlock(nn.Module):
 
 
 class OpeningPlannerNet(nn.Module):
-    """Canonical-frame opening evaluator with explicit quadrant pooling (Dragon SW / Queen SE / Core NW+NE).
+    """Canonical-frame opening evaluator with explicit 2x2 quadrant pooling (Dragon SW / Queen SE / Core NW+NE).
 
-    Predicts 5 multi-task heads for any candidate opening plan:
+    Predicts 7 multi-task heads for any candidate opening plan:
       - destruction:      predicted final destruction in [0, 1]
+      - two_star_logit:   logit for >=2 stars (Town Hall secured — prevents far-TH 1-star blunders!)
       - three_star_logit: logit for 3-star probability
       - dragon_surv:      predicted Dragon Duke full-battle survival score in [0, 1]
+      - funnel_quality:   predicted funnel quality (clean edge clear + intact center + army compactness) in [0, 1]
       - dragon_clear:     predicted Dragon flank clear ratio in [0, 1]
       - queen_surv:       predicted Queen survival & funnel score in [0, 1]
     """
@@ -45,22 +47,22 @@ class OpeningPlannerNet(nn.Module):
         self,
         in_channels: int = OPENING_NUM_CHANNELS,
         scalar_dim: int = OPENING_SCALAR_DIM,
-        base_ch: int = 32,
-        dropout: float = 0.25,
+        base_ch: int = 24,
+        dropout: float = 0.30,
     ):
         super().__init__()
         self.in_channels = in_channels
         self.scalar_dim = scalar_dim
         self.base_ch = base_ch
 
-        c1 = base_ch          # 32
-        c2 = base_ch * 2      # 64
-        c3 = base_ch * 3      # 96
-        c4 = base_ch * 4      # 128
+        c1 = base_ch          # 24
+        c2 = base_ch * 2      # 48
+        c3 = base_ch * 3      # 72
+        c4 = base_ch * 4      # 96
 
         self.stem = nn.Sequential(
             nn.Conv2d(in_channels, c1, kernel_size=3, stride=1, padding=1, bias=False),
-            nn.GroupNorm(8, c1),
+            nn.GroupNorm(min(8, c1), c1),
             nn.SiLU(),
         )
         self.stage1 = _ResBlock(c1, c1, stride=1)  # 44x44
@@ -76,16 +78,15 @@ class OpeningPlannerNet(nn.Module):
         )
 
         self.scalar_mlp = nn.Sequential(
-            nn.Linear(scalar_dim, 48),
-            nn.LayerNorm(48),
+            nn.Linear(scalar_dim, 64),
+            nn.LayerNorm(64),
             nn.SiLU(),
             nn.Dropout(dropout * 0.5),
-            nn.Linear(48, 48),
+            nn.Linear(64, 64),
             nn.SiLU(),
         )
 
-        # Global avg (c4) + 2x2 quadrant pool (32*4=128) + scalar (48)
-        fused_dim = c4 + 128 + 48
+        fused_dim = c4 + 128 + 64
         self.head_trunk = nn.Sequential(
             nn.Linear(fused_dim, 128),
             nn.LayerNorm(128),
@@ -97,8 +98,10 @@ class OpeningPlannerNet(nn.Module):
         )
 
         self.head_dest = nn.Linear(64, 1)
+        self.head_2star = nn.Linear(64, 1)
         self.head_3star = nn.Linear(64, 1)
         self.head_dragon_surv = nn.Linear(64, 1)
+        self.head_funnel = nn.Linear(64, 1)
         self.head_dragon_clear = nn.Linear(64, 1)
         self.head_queen_surv = nn.Linear(64, 1)
 
@@ -107,17 +110,19 @@ class OpeningPlannerNet(nn.Module):
         x = self.stage1(x)
         x = self.stage2(x)
         x = self.stage3(x)
-        x = self.stage4(x)  # (B, c4, 6, 6)
+        x = self.stage4(x)
 
-        g_avg = x.mean(dim=(-2, -1))  # (B, c4)
-        q_feat = F.adaptive_avg_pool2d(self.quad_proj(x), (2, 2)).flatten(1)  # (B, 128)
-        s_feat = self.scalar_mlp(scalars)  # (B, 48)
+        g_avg = x.mean(dim=(-2, -1))
+        q_feat = F.adaptive_avg_pool2d(self.quad_proj(x), (2, 2)).flatten(1)
+        s_feat = self.scalar_mlp(scalars)
 
         h = self.head_trunk(torch.cat([g_avg, q_feat, s_feat], dim=-1))
         return {
             "destruction": torch.sigmoid(self.head_dest(h)).squeeze(-1),
+            "two_star_logit": self.head_2star(h).squeeze(-1),
             "three_star_logit": self.head_3star(h).squeeze(-1),
             "dragon_surv": torch.sigmoid(self.head_dragon_surv(h)).squeeze(-1),
+            "funnel_quality": torch.sigmoid(self.head_funnel(h)).squeeze(-1),
             "dragon_clear": torch.sigmoid(self.head_dragon_clear(h)).squeeze(-1),
             "queen_surv": torch.sigmoid(self.head_queen_surv(h)).squeeze(-1),
         }
@@ -127,14 +132,19 @@ class OpeningPlannerNet(nn.Module):
         preds: dict[str, torch.Tensor],
         *,
         w_dest: float = 1.0,
-        w_3star: float = 0.25,
+        w_2star: float = 0.35,
+        w_3star: float = 0.30,
         w_dragon_surv: float = 0.18,
+        w_funnel: float = 0.12,
         w_queen_surv: float = 0.05,
     ) -> torch.Tensor:
+        p2 = torch.sigmoid(preds["two_star_logit"])
         p3 = torch.sigmoid(preds["three_star_logit"])
         return (
             w_dest * preds["destruction"]
+            + w_2star * p2
             + w_3star * p3
             + w_dragon_surv * preds["dragon_surv"]
+            + w_funnel * preds["funnel_quality"]
             + w_queen_surv * preds["queen_surv"]
         )

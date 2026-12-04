@@ -215,7 +215,7 @@ def run_stage1(adb, args):
     init_state = encoder.encode(0.0)
     opening_meta = {"planner_mode": "heuristic"}
     if args.opening_planner is not None or args.opening_candidate >= 0 or args.opening_explore != "none":
-        from opening_planner.encoder import enumerate_24_candidates, extract_static_buildings
+        from opening_planner.encoder import enumerate_72_candidates, extract_static_buildings
         from opening_planner.inference import OpeningPlannerPolicy, pick_diverse_exploration_candidate
 
         static_blds = extract_static_buildings(
@@ -232,25 +232,26 @@ def run_stage1(adb, args):
             visit_counts = {int(k): int(v) for k, v in raw_vc.items()}
 
         if args.opening_candidate >= 0:
-            cands24 = enumerate_24_candidates(encoder.deployable_mask, th_tile=th_tile_open, buildings=static_blds)
-            plan = cands24[int(args.opening_candidate)]
+            cands72 = enumerate_72_candidates(encoder.deployable_mask, th_tile=th_tile_open, buildings=static_blds)
+            plan = cands72[int(args.opening_candidate)]
             opening_meta = {
                 "planner_mode": "fixed_candidate",
                 "candidate_id": plan["candidate_id"],
                 "side": plan["side"],
                 "wing_swap": plan["wing_swap"],
                 "dragon_shift": plan["dragon_shift"],
+                "queen_shift": plan["queen_shift"],
             }
             print(
                 f"[OPENING] Fixed candidate #{plan['candidate_id']} "
-                f"(side={plan['side']} swap={plan['wing_swap']} dshift={plan['dragon_shift_name']})",
+                f"(side={plan['side']} swap={plan['wing_swap']} d={plan['dragon_shift_name']} q={plan['queen_shift_name']})",
                 flush=True,
             )
         elif args.opening_planner is not None:
             op_dev = "cuda" if (args.device != "cpu") else "cpu"
             op_policy = OpeningPlannerPolicy(args.opening_planner, device=op_dev)
             ucb_c = 0.22 if args.opening_explore == "ucb" else 0.0
-            plan, ranked24 = op_policy.select_plan(
+            plan, ranked72 = op_policy.select_plan(
                 static_blds,
                 encoder.deployable_mask,
                 th_tile=th_tile_open,
@@ -266,29 +267,34 @@ def run_stage1(adb, args):
                 "side": plan["side"],
                 "wing_swap": plan["wing_swap"],
                 "dragon_shift": plan["dragon_shift"],
+                "queen_shift": plan["queen_shift"],
                 "top5": [
                     {
                         "cid": x["candidate_id"],
                         "side": x["side"],
                         "swap": x["wing_swap"],
-                        "dshift": x["dragon_shift"],
+                        "ds": x["dragon_shift"],
+                        "qs": x["queen_shift"],
                         "score": x["nn_score"],
                         "dest": x["pred_dest"],
+                        "p2": x["pred_2star"],
                         "p3": x["pred_3star"],
                         "dsurv": x["pred_dragon_surv"],
+                        "fq": x["pred_funnel"],
                     }
-                    for x in ranked24[:5]
+                    for x in ranked72[:5]
                 ],
             }
             print(
                 f"[OPENING-NN] Picked #{plan['candidate_id']} "
-                f"(side={plan['side']} swap={plan['wing_swap']} dshift={plan['dragon_shift_name']}) "
-                f"score={plan['nn_score']:.3f} pred_dest={plan['pred_dest']*100:.1f}% "
-                f"p3={plan['pred_3star']*100:.0f}% dsurv={plan['pred_dragon_surv']:.2f}",
+                f"(side={plan['side']} swap={plan['wing_swap']} d={plan['dragon_shift_name']} q={plan['queen_shift_name']}) "
+                f"score={plan['nn_score']:.3f} dest={plan['pred_dest']*100:.1f}% "
+                f"p2={plan['pred_2star']*100:.0f}% p3={plan['pred_3star']*100:.0f}% dsurv={plan['pred_dragon_surv']:.2f} "
+                f"drift=(d:{plan.get('d_inward_drift',0):.2f},q:{plan.get('q_inward_drift',0):.2f})",
                 flush=True,
             )
         else:
-            plan, ranked24 = pick_diverse_exploration_candidate(
+            plan, ranked72 = pick_diverse_exploration_candidate(
                 static_blds,
                 encoder.deployable_mask,
                 th_tile=th_tile_open,
@@ -301,13 +307,17 @@ def run_stage1(adb, args):
                 "side": plan["side"],
                 "wing_swap": plan["wing_swap"],
                 "dragon_shift": plan["dragon_shift"],
+                "queen_shift": plan["queen_shift"],
                 "explore_score": plan.get("explore_score"),
                 "prior_score": plan.get("prior_score"),
+                "d_inward_drift": plan.get("d_inward_drift"),
+                "q_inward_drift": plan.get("q_inward_drift"),
             }
             print(
                 f"[OPENING-EXPLORE] Picked #{plan['candidate_id']} "
-                f"(side={plan['side']} swap={plan['wing_swap']} dshift={plan['dragon_shift_name']}) "
-                f"explore={plan.get('explore_score')} prior={plan.get('prior_score')}",
+                f"(side={plan['side']} swap={plan['wing_swap']} d={plan['dragon_shift_name']} q={plan['queen_shift_name']}) "
+                f"explore={plan.get('explore_score')} prior={plan.get('prior_score')} "
+                f"drift=(d:{plan.get('d_inward_drift',0):.2f},q:{plan.get('q_inward_drift',0):.2f})",
                 flush=True,
             )
     else:
@@ -704,12 +714,23 @@ def run_stage1(adb, args):
     queen_alive_at_main_wave = bool(queen_still_alive)
     dragon_flank_cleared_ratio = _flank_cleared_ratio(plan["dragon_flank"])
     queen_flank_cleared_ratio = _flank_cleared_ratio(plan["queen_flank"])
+    # Center corridor intact ratio: we WANT outer buildings directly in front of main_wave STILL ALIVE
+    # (so Dragon/Queen didn't hollow out the center and cause Miners/Hogs to split sideways!)
     all_b_funnel = [*encoder.buildings, *encoder.non_defense_buildings]
+    center_near_b = [
+        b for b in all_b_funnel
+        if math.hypot(float(b.tile[0]) - plan["center"][0], float(b.tile[1]) - plan["center"][1]) <= 10.5
+    ]
+    center_corridor_intact_ratio = (
+        round(sum(1 for b in center_near_b if b.alive) / len(center_near_b), 3)
+        if center_near_b else None
+    )
     funnel_dest_est = (
         round(sum(1 for b in all_b_funnel if not b.alive) / len(all_b_funnel), 3)
         if all_b_funnel else None
     )
     th_destroyed_t_s: float | None = None
+    army_compact_samples: list[float] = []
 
     # --- PHASE 2 & 3: MAIN_PUSH (@ t=34s) + DYNAMIC OUTER-BUILDING ALIGNMENT + 10Hz CLOSED_LOOP_MICRO ---
     # Re-aim main_wave directly at the remaining alive outer buildings on the entry rim (using live 44-class
@@ -814,40 +835,65 @@ def run_stage1(adb, args):
                         )
             finished = pending.result()
         main_stage["dispatch_finished_monotonic_s"] = finished
-        # Closed-loop main_wave landing verification: inspect card deltas right after dispatch and
-        # retry any undeployed units nudged 35px inward toward base center (never double-tapping a
-        # deployed hero whose HUD HP bar is already visible!).
+        # Ironclad closed-loop main_wave landing verification (fixes 0..100 delta scale bug & red-border taps!):
+        #   - Heroes (grand_warden / royal_champion): verified via live green HUD HP bar (> 0.0)!
+        #   - Squads (miner_squad / druid / hog_squad): verified via `remaining` count AND real appearance_delta!
+        #   - Bidirectional retry: first step OUTWARD 42px (clears outer-building red border), then INWARD 38px (clears trees)!
         after_mw = next(frames)
         if after_mw.phase == "battle":
             stage_card_changes(main_stage, before.image, after_mw.image, viewport, templates, persist)
-            cc_mw = main_stage.get("card_changes") or {}
-            retry_cmds = []
-            for cmd in main_stage["commands"]:
-                u = cmd["unit"]
-                sl = int(cmd["slot"])
-                delta = float((cc_mw.get(u) or {}).get("appearance_delta") or 0.0)
-                if u in ("grand_warden", "royal_champion"):
-                    if delta >= 0.08 or hero_hp_fraction(after_mw.image, sl) > 0.0:
-                        continue
-                else:
-                    if delta >= 0.12:
-                        continue
-                nudged = []
-                for px0, py0 in cmd["points"]:
-                    dx, dy = 900.0 - px0, 620.0 - py0
-                    norm = max(1.0, math.hypot(dx, dy))
-                    nx = int(np.clip(round(px0 + dx / norm * 35.0), 90, 1710))
-                    ny = int(np.clip(round(py0 + dy / norm * 35.0), 175, 1140))
-                    nudged.append((nx, ny))
-                retry_cmds.append(dict(cmd, points=nudged, pause_after=0.0))
-            if retry_cmds:
+
+            def _find_undeployed(img_now, cc_now):
+                bad = []
+                for cmd in main_stage["commands"]:
+                    u = cmd["unit"]
+                    sl = int(cmd["slot"])
+                    info = cc_now.get(u) or {}
+                    delta = float(info.get("appearance_delta") or 0.0)
+                    rem = info.get("remaining")
+                    if u in ("grand_warden", "royal_champion"):
+                        if hero_hp_fraction(img_now, sl) <= 0.0:
+                            bad.append(cmd)
+                    else:
+                        if rem is not None and int(rem) > 0:
+                            bad.append(cmd)
+                        elif u == "miner_squad" and delta < 22.0:
+                            bad.append(cmd)
+                        elif u == "druid" and delta < 22.0:
+                            bad.append(cmd)
+                return bad
+
+            retried_log = []
+            cur_img_mw = after_mw.image
+            for attempt_idx, (direction, step_px) in enumerate((("outward", -42.0), ("inward", 38.0)), start=1):
+                cc_mw = main_stage.get("card_changes") or {}
+                bad_cmds = _find_undeployed(cur_img_mw, cc_mw)
+                if not bad_cmds:
+                    break
+                retry_cmds = []
+                for cmd in bad_cmds:
+                    nudged = []
+                    for px0, py0 in cmd["points"]:
+                        dx, dy = 900.0 - px0, 620.0 - py0
+                        norm = max(1.0, math.hypot(dx, dy))
+                        nx = int(np.clip(round(px0 + dx / norm * step_px), 80, 1720))
+                        ny = int(np.clip(round(py0 + dy / norm * step_px), 175, 1140))
+                        nudged.append((nx, ny))
+                    retry_cmds.append(dict(cmd, points=nudged, pause_after=0.0))
                 retry_names = [c["unit"] for c in retry_cmds]
-                print(f"[MAIN] Undeployed cards detected ({retry_names}); retrying 35px inward", flush=True)
+                print(
+                    f"[MAIN] Undeployed cards detected ({retry_names}); retry #{attempt_idx} {abs(int(step_px))}px {direction}",
+                    flush=True,
+                )
                 taps(adb, build_tap_batch(retry_cmds))
-                after_mw2 = next(frames)
-                if after_mw2.phase == "battle":
-                    stage_card_changes(main_stage, before.image, after_mw2.image, viewport, templates, persist)
-                main_stage["retry_units"] = retry_names
+                after_retry = next(frames)
+                if after_retry.phase != "battle":
+                    break
+                cur_img_mw = after_retry.image
+                stage_card_changes(main_stage, before.image, cur_img_mw, viewport, templates, persist)
+                retried_log.extend(retry_names)
+            if retried_log:
+                main_stage["retry_units"] = retried_log
                 persist()
         hero_states[2] = 1  # Warden ready
         hero_states[3] = 1  # Royal Champion ready
@@ -909,6 +955,9 @@ def run_stage1(adb, args):
                 if (elapsed_main - rc_zero_since) >= 1.8 and hero_states[3] == 1:
                     hero_states[3] = 2
             groups = tracker.observe(frame, ts, transform=tr, warden_alive=warden_alive)
+            if 1.5 <= elapsed_main <= 15.0 and groups:
+                n_g = len(groups)
+                army_compact_samples.append(1.0 if n_g == 1 else (0.55 if n_g == 2 else 0.25))
 
             # Continuously track the walking Guardian using unified battle clock (stops cleanly upon Guardian KO!)
             live_guardian_tile = None
@@ -1238,6 +1287,24 @@ def run_stage1(adb, args):
             final_dest = int(np.clip(live_max_dest, 0, 100))
         report["final_stars"] = final_stars
         report["final_destruction"] = final_dest
+        try:
+            from result_audit import audit_result_screen
+
+            audit_res = audit_result_screen(args.output / "result.png", threshold=0.75)
+            report["result_audit"] = audit_res
+            if audit_res["all_core_deployed"]:
+                min_sc = min(audit_res["core_scores"].values()) if audit_res["core_scores"] else 0.0
+                print(
+                    f"[AUDIT] PASS ({audit_res['deployed_count']}/{audit_res['total_core']} core units deployed, min_score={min_sc:.3f})",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[AUDIT] FAIL ({audit_res['deployed_count']}/{audit_res['total_core']}) missing={audit_res['missing_core']}",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[AUDIT] Warning: result screen audit skipped: {exc}", flush=True)
         if video_recorder is not None:
             res_bgr = cv2.cvtColor(np.asarray(result_image.convert("RGB")), cv2.COLOR_RGB2BGR)
             video_recorder.write_still(res_bgr, seconds=2.5)
@@ -1263,6 +1330,7 @@ def run_stage1(adb, args):
         "side": plan.get("side"),
         "wing_swap": plan.get("wing_swap"),
         "dragon_shift": plan.get("dragon_shift"),
+        "queen_shift": plan.get("queen_shift"),
         "dragon_total_alive_s": round(dragon_total_alive_s, 2),
         "dragon_first_death_t_s": dragon_first_death_t_s,
         "dragon_alive_at_main_wave": dragon_alive_at_main_wave,
@@ -1274,6 +1342,8 @@ def run_stage1(adb, args):
         "queen_alive_at_main_wave": queen_alive_at_main_wave,
         "queen_final_alive": bool(queen_still_alive),
         "queen_flank_cleared_ratio": queen_flank_cleared_ratio,
+        "center_corridor_intact_ratio": center_corridor_intact_ratio,
+        "army_compactness_15s": round(float(np.mean(army_compact_samples)), 3) if army_compact_samples else None,
         "funnel_dest_est": funnel_dest_est,
         "th_destroyed_t_s": th_destroyed_t_s,
         "battle_duration_s": battle_total_dur_s,

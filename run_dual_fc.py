@@ -357,6 +357,7 @@ def main() -> None:
     parser.add_argument("--defender-accounts", default="", help="Optional comma-separated Defender training accounts to cycle (e.g. A,B)")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--cooldown", type=float, default=3.0)
+    parser.add_argument("--max-consecutive-failures", type=int, default=2, help="Abort batch immediately after N consecutive broken/failed/undeployed battles (0=disabled)")
     args = parser.parse_args()
 
     layouts = [int(x.strip()) for x in args.layouts.split(",") if x.strip()]
@@ -391,6 +392,7 @@ def main() -> None:
     if args.opening_explore != "none":
         from opening_planner.encoder import (
             infer_dragon_shift_from_plan,
+            infer_queen_shift_from_plan,
             infer_wing_swap_from_plan,
             spec_to_candidate_id,
         )
@@ -404,11 +406,10 @@ def main() -> None:
                     pl = rj_data.get("plan") or {}
                     if not pl.get("side"):
                         continue
-                    cid = pl.get("candidate_id")
-                    if cid is None:
-                        ws = infer_wing_swap_from_plan(pl)
-                        ds = infer_dragon_shift_from_plan(pl)
-                        cid = spec_to_candidate_id(str(pl["side"]), ws, ds)
+                    ws = infer_wing_swap_from_plan(pl)
+                    ds = infer_dragon_shift_from_plan(pl)
+                    qs = infer_queen_shift_from_plan(pl)
+                    cid = spec_to_candidate_id(str(pl["side"]), ws, ds, qs)
                     h_acc = None
                     if name.startswith("acc") and "-layout-" in name:
                         h_acc = name.split("-layout-")[0][3:].upper()
@@ -421,6 +422,7 @@ def main() -> None:
                 except Exception:
                     continue
         print(f"[DUAL-FC] Loaded opening visit history for {len(opening_visits)} (account, layout) bases", flush=True)
+    consecutive_failures = 0
 
     for rnd in range(1, args.rounds + 1):
         for acc in accounts:
@@ -459,6 +461,13 @@ def main() -> None:
                         time.sleep(2.0)
                 if not setup_ok:
                     results.append({"episode": ep_num, "account": acc, "layout": slot, "round": rnd, "error": str(last_exc)})
+                    consecutive_failures += 1
+                    if args.max_consecutive_failures > 0 and consecutive_failures >= args.max_consecutive_failures:
+                        print(
+                            f"[CIRCUIT-BREAKER] Aborting batch after {consecutive_failures} consecutive setup/audit failures!",
+                            flush=True,
+                        )
+                        sys.exit(2)
                     continue
 
                 cmd = [
@@ -524,12 +533,26 @@ def main() -> None:
                     entry["candidate_id"] = (data.get("plan") or {}).get("candidate_id")
                     entry["wing_swap"] = (data.get("plan") or {}).get("wing_swap")
                     entry["dragon_shift"] = (data.get("plan") or {}).get("dragon_shift")
+                    entry["queen_shift"] = (data.get("plan") or {}).get("queen_shift")
                     entry["dragon_alive_s"] = telem.get("dragon_total_alive_s")
                     entry["dragon_final_alive"] = telem.get("dragon_final_alive")
+                    ra = data.get("result_audit")
+                    if isinstance(ra, dict):
+                        entry["audit_pass"] = bool(ra.get("all_core_deployed"))
+                        entry["audit_missing"] = ra.get("missing_core", [])
                     if entry["candidate_id"] is not None:
                         bucket = opening_visits.setdefault((acc, slot), {})
                         cid_i = int(entry["candidate_id"])
                         bucket[cid_i] = bucket.get(cid_i, 0) + 1
+                ep_healthy = (
+                    proc.returncode == 0
+                    and entry.get("final_destruction") is not None
+                    and entry.get("audit_pass", True)
+                )
+                if ep_healthy:
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
                 results.append(entry)
 
                 # Aggregate overall + per-layout metrics
@@ -562,13 +585,25 @@ def main() -> None:
                     "episodes": results,
                 }
                 summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+                audit_tag = (
+                    "audit=PASS"
+                    if entry.get("audit_pass", True)
+                    else f"audit=FAIL(missing={entry.get('audit_missing')})"
+                )
                 print(
                     f"[DUAL-FC {ep_num}/{total}] {'acc=' + acc + ' ' if acc else ''}layout=#{slot} rc={proc.returncode} dur={dur}s "
-                    f"stars={entry.get('final_stars')} dest={entry.get('final_destruction')}% "
+                    f"stars={entry.get('final_stars')} dest={entry.get('final_destruction')}% {audit_tag} "
                     f"bc_steps={entry.get('bc_steps')} guardian={entry.get('guardian')} "
                     f"| overall_avg={summary['mean_destruction']}% 3-stars={three}/{len(valid_s)}",
                     flush=True,
                 )
+                if args.max_consecutive_failures > 0 and consecutive_failures >= args.max_consecutive_failures:
+                    print(
+                        f"[CIRCUIT-BREAKER] Aborting batch after {consecutive_failures} consecutive broken/undeployed battles! "
+                        f"Check {ep_dir} before resuming.",
+                        flush=True,
+                    )
+                    sys.exit(2)
                 if ep_num < total:
                     time.sleep(args.cooldown)
 

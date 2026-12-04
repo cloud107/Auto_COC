@@ -1,18 +1,23 @@
-"""Full-building 40-channel egocentric encoder and 24-candidate opening generator.
+"""Full-building 40-channel egocentric encoder and 72-candidate anti-inward flank-wrap generator.
 
-Action space (24 candidates):
+Action space (72 candidates):
   4 entry sides (north, east, south, west)
   x 2 wing assignments (wing_swap=0: Dragon left/CCW, Queen right/CW; wing_swap=1: swapped)
-  x 3 Dragon Duke drop offsets (dragon_shift in {-1: deep_wrap, 0: mid_wrap, +1: corner_near})
+  x 3 Dragon Duke adjacent-flank offsets (dragon_shift in {-1: deep_wrap, 0: mid_wrap, +1: corner_wrap})
+  x 3 Queen+Siege adjacent-flank offsets (queen_shift  in {-1: deep_wrap, 0: mid_wrap, +1: corner_wrap})
+
+CRITICAL FUNNELING DESIGN:
+  BOTH Dragon Duke (West adjacent edge) and Queen+2xIG+Siege (East adjacent edge) wrap PAST their
+  respective corners onto the two adjacent perpendicular edges instead of dropping on the main entry
+  edge. In addition, we simulate each candidate's exact 4-step nearest-neighbor building targeting
+  chain from all ~88 YOLO buildings and paint both chains directly into the canonical (40, 44, 44)
+  spatial tensor + inward-drift scalar features so the CNN directly sees whether Dragon or Queen
+  rides cleanly along the outside edge ("溜边") or hooks inward into the center corridor.
 
 Every candidate is transformed via an exact D4 symmetry into a canonical egocentric frame where:
   - Main push ALWAYS enters from South (r' ~ 43) pushing North (-r')
-  - Dragon Duke ALWAYS funnels on West / Left flank (small c', large r')
-  - Queen + 2x Ice Golem + Siege Barracks ALWAYS funnel on East / Right flank (large c', large r')
-
-This gives 8x exact geometric weight-sharing so a single scalar/multi-task evaluator learns
-transferable opening principles (e.g. keeping Dragon Duke away from Monolith, Spiky Tower,
-and dense Air Defenses) from dozens of real battles without memorizing specific base rotations.
+  - Dragon Duke ALWAYS funnels on West / Left adjacent edge (c' ~ 0, moving upward along flank)
+  - Queen + 2x Ice Golem + Siege Barracks ALWAYS funnel on East / Right adjacent edge (c' ~ 43)
 """
 
 from __future__ import annotations
@@ -34,9 +39,11 @@ from export_yolo_layout import intersection_over_union
 from grid_projection import GRID_SIZE
 
 SIDES = ("north", "east", "south", "west")
-DRAGON_SHIFTS = (-1, 0, 1)
-DRAGON_SHIFT_NAMES = {-1: "deep_wrap", 0: "mid_wrap", 1: "corner_near"}
-NUM_CANDIDATES = len(SIDES) * 2 * len(DRAGON_SHIFTS)  # 24
+FLANK_SHIFTS = (-1, 0, 1)
+DRAGON_SHIFTS = FLANK_SHIFTS
+QUEEN_SHIFTS = FLANK_SHIFTS
+SHIFT_NAMES = {-1: "deep_wrap", 0: "mid_wrap", 1: "corner_wrap"}
+NUM_CANDIDATES = len(SIDES) * 2 * len(DRAGON_SHIFTS) * len(QUEEN_SHIFTS)  # 72
 
 HIGH_HP_NON_DEFENSE = {
     "gold_storage",
@@ -116,9 +123,9 @@ OPENING_CHANNEL_NAMES = (
     "guardian_threat_field", # 32 (Guardian wake/attack zone)
     "all_buildings_occ",     # 33 (total building footprint density)
     "deployable_mask",       # 34 (calibrated outer-lawn deployable mask)
-    # 35..37: Exact candidate action geometry in canonical frame
-    "cand_dragon_drop",      # 35 (exact Dragon Duke drop spot + funnel stub)
-    "cand_queen_drop",       # 36 (exact Queen + 2xIG + Siege Barracks drop spots)
+    # 35..37: Exact candidate action geometry + simulated 4-step funnel pathing chains!
+    "cand_dragon_path",      # 35 (exact Dragon drop spot + 4-step nearest-neighbor clear chain!)
+    "cand_queen_path",       # 36 (exact Queen+Siege drop spot + 4-step nearest-neighbor clear chain!)
     "cand_main_corridor",    # 37 (exact main_line + corridor ray to TH)
     # 38..39: CoordConv canonical coordinates
     "coord_c",               # 38
@@ -126,7 +133,7 @@ OPENING_CHANNEL_NAMES = (
 )
 
 OPENING_NUM_CHANNELS = len(OPENING_CHANNEL_NAMES)  # 40
-OPENING_SCALAR_DIM = 16
+OPENING_SCALAR_DIM = 21
 
 _CH_IDX = {name: i for i, name in enumerate(OPENING_CHANNEL_NAMES)}
 
@@ -193,22 +200,25 @@ _COORD_C = (_CELL_C - GRID_SIZE * 0.5) / (GRID_SIZE * 0.5)
 _COORD_R = (_CELL_R - GRID_SIZE * 0.5) / (GRID_SIZE * 0.5)
 
 
-def spec_to_candidate_id(side: str, wing_swap: int, dragon_shift: int) -> int:
+def spec_to_candidate_id(side: str, wing_swap: int, dragon_shift: int, queen_shift: int = 0) -> int:
     side_idx = SIDES.index(side)
     ws = 1 if int(wing_swap) else 0
     ds_idx = DRAGON_SHIFTS.index(int(dragon_shift))
-    return side_idx * 6 + ws * 3 + ds_idx
+    qs_idx = QUEEN_SHIFTS.index(int(queen_shift))
+    return side_idx * 18 + ws * 9 + ds_idx * 3 + qs_idx
 
 
-def candidate_id_to_spec(cand_id: int) -> tuple[str, int, int]:
+def candidate_id_to_spec(cand_id: int) -> tuple[str, int, int, int]:
     cid = int(cand_id)
     if not (0 <= cid < NUM_CANDIDATES):
         raise ValueError(f"candidate_id out of range [0, {NUM_CANDIDATES}): {cand_id}")
-    side_idx = cid // 6
-    rem = cid % 6
-    wing_swap = rem // 3
-    dragon_shift = DRAGON_SHIFTS[rem % 3]
-    return SIDES[side_idx], wing_swap, dragon_shift
+    side_idx = cid // 18
+    rem = cid % 18
+    wing_swap = rem // 9
+    rem2 = rem % 9
+    dragon_shift = DRAGON_SHIFTS[rem2 // 3]
+    queen_shift = QUEEN_SHIFTS[rem2 % 3]
+    return SIDES[side_idx], wing_swap, dragon_shift, queen_shift
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +227,6 @@ def candidate_id_to_spec(cand_id: int) -> tuple[str, int, int]:
 # ---------------------------------------------------------------------------
 
 def world_to_canonical_tile(c: float, r: float, side: str, wing_swap: int) -> tuple[float, float]:
-    """Transform continuous tile (c, r) in [0, 44] from world to canonical egocentric frame."""
     N = float(GRID_SIZE)
     if side == "south":
         cc, cr = c, r
@@ -235,7 +244,6 @@ def world_to_canonical_tile(c: float, r: float, side: str, wing_swap: int) -> tu
 
 
 def canonical_to_world_tile(cc: float, cr: float, side: str, wing_swap: int) -> tuple[float, float]:
-    """Exact inverse of world_to_canonical_tile."""
     N = float(GRID_SIZE)
     if wing_swap:
         cc = N - cc
@@ -253,19 +261,16 @@ def canonical_to_world_tile(cc: float, cr: float, side: str, wing_swap: int) -> 
 
 
 def world_to_canonical_cell(col: int, row: int, side: str, wing_swap: int) -> tuple[int, int]:
-    """Transform integer grid cell (col, row) in [0, 43] to canonical integer cell."""
     cc, cr = world_to_canonical_tile(col + 0.5, row + 0.5, side, wing_swap)
     return int(np.clip(math.floor(cc), 0, GRID_SIZE - 1)), int(np.clip(math.floor(cr), 0, GRID_SIZE - 1))
 
 
 def canonical_to_world_cell(cc: int, cr: int, side: str, wing_swap: int) -> tuple[int, int]:
-    """Exact inverse of world_to_canonical_cell."""
     c, r = canonical_to_world_tile(cc + 0.5, cr + 0.5, side, wing_swap)
     return int(np.clip(math.floor(c), 0, GRID_SIZE - 1)), int(np.clip(math.floor(r), 0, GRID_SIZE - 1))
 
 
 def world_to_canonical_angle(rad: float, side: str, wing_swap: int) -> float:
-    """Transform directional angle (radians, atan2(dr, dc)) from world to canonical frame."""
     if side == "south":
         ang = rad
     elif side == "east":
@@ -278,12 +283,10 @@ def world_to_canonical_angle(rad: float, side: str, wing_swap: int) -> float:
         raise ValueError(f"Unknown side: {side}")
     if wing_swap:
         ang = math.pi - ang
-    # Wrap to (-pi, pi]
     return float((ang + math.pi) % (2.0 * math.pi) - math.pi)
 
 
 def world_to_canonical_grid(arr: np.ndarray, side: str, wing_swap: int) -> np.ndarray:
-    """Transform (H, W) or (C, H, W) array indexed as [..., row, col] into canonical frame."""
     axes = (-2, -1)
     if side == "south":
         out = arr
@@ -301,7 +304,6 @@ def world_to_canonical_grid(arr: np.ndarray, side: str, wing_swap: int) -> np.nd
 
 
 def infer_wing_swap_from_plan(plan: dict) -> int:
-    """Infer wing_swap (0 or 1) from any plan dict containing side, dragon_flank, queen_flank."""
     if "wing_swap" in plan and plan["wing_swap"] is not None:
         return 1 if int(plan["wing_swap"]) else 0
     side = str(plan.get("side", "south"))
@@ -311,12 +313,10 @@ def infer_wing_swap_from_plan(plan: dict) -> int:
         return 0
     dc0, _ = world_to_canonical_tile(float(df[0]) + 0.5, float(df[1]) + 0.5, side, 0)
     qc0, _ = world_to_canonical_tile(float(qf[0]) + 0.5, float(qf[1]) + 0.5, side, 0)
-    # In wing_swap=0, Dragon is on Left (dc0 < qc0); if dc0 > qc0 then wings are swapped!
     return 1 if dc0 > qc0 else 0
 
 
 def infer_dragon_shift_from_plan(plan: dict) -> int:
-    """Infer closest dragon_shift (-1, 0, +1) from any plan dict."""
     if "dragon_shift" in plan and plan["dragon_shift"] is not None:
         val = int(plan["dragon_shift"])
         if val in DRAGON_SHIFTS:
@@ -327,16 +327,88 @@ def infer_dragon_shift_from_plan(plan: dict) -> int:
     if df is None:
         return 0
     dc, dr = world_to_canonical_tile(float(df[0]) + 0.5, float(df[1]) + 0.5, side, ws)
-    # Deep wrap has smaller r' (~29), mid wrap ~34, corner_near >= 39
-    if dr <= 31.5:
+    if dr <= 30.5:
         return -1
-    if dr >= 38.5 or dc >= 4.0:
+    if dr >= 37.5 or dc >= 4.0:
+        return 1
+    return 0
+
+
+def infer_queen_shift_from_plan(plan: dict) -> int:
+    if "queen_shift" in plan and plan["queen_shift"] is not None:
+        val = int(plan["queen_shift"])
+        if val in QUEEN_SHIFTS:
+            return val
+    side = str(plan.get("side", "south"))
+    ws = infer_wing_swap_from_plan(plan)
+    qf = plan.get("queen_flank")
+    if qf is None:
+        return 1
+    qc, qr = world_to_canonical_tile(float(qf[0]) + 0.5, float(qf[1]) + 0.5, side, ws)
+    if qr <= 31.5:
+        return -1
+    if qr >= 37.5 or qc <= 40.0:
         return 1
     return 0
 
 
 # ---------------------------------------------------------------------------
-# Lightweight parsed pre-battle building representation (works both live & offline)
+# Exact 4-Step Nearest-Neighbor Funnel Pathing Simulation
+# ---------------------------------------------------------------------------
+
+def simulate_funnel_chain(
+    start_can: tuple[float, float],
+    building_pts_can: list[tuple[float, float]],
+    steps: int = 4,
+) -> list[tuple[float, float]]:
+    """Simulate a troop/hero's greedy nearest-neighbor building targeting chain from `start_can`."""
+    rem = list(building_pts_can)
+    cur = (float(start_can[0]), float(start_can[1]))
+    path = [cur]
+    for _ in range(steps):
+        if not rem:
+            break
+        best_i = min(range(len(rem)), key=lambda i: (rem[i][0] - cur[0]) ** 2 + (rem[i][1] - cur[1]) ** 2)
+        cur = rem.pop(best_i)
+        path.append(cur)
+    return path
+
+
+def _path_inward_metrics(
+    path: list[tuple[float, float]],
+    center_c: float,
+    flank_side: str,  # "left" (Dragon) or "right" (Queen)
+) -> tuple[float, float]:
+    """Return (inward_drift_norm, min_center_gap_norm) for a simulated funnel chain.
+
+    inward_drift_norm in [0, 1]: how far the path hooks toward `center_c` relative to its starting c'.
+      - For Left flank (Dragon, small c'): moving RIGHT (+c') into center_c is bad inward drift!
+      - For Right flank (Queen, large c'): moving LEFT (-c') into center_c is bad inward drift!
+    min_center_gap_norm in [0, 1]: closest horizontal distance between any targeted building and `center_c` (/20).
+    """
+    if len(path) <= 1:
+        return 0.0, 1.0
+    c0 = path[0][0]
+    targets = path[1:]
+    if flank_side == "left":
+        # Only penalize moving PAST c0+3 toward center_c (normal 1st-building entry from edge c=0.5 -> ~5.0 is ~4.5t)
+        max_c = max(p[0] for p in targets)
+        # Check whether target 2..4 move FURTHER right than target 1 (hooking inward instead of riding edge!)
+        c1 = targets[0][0]
+        hook = max(0.0, max(p[0] for p in targets[1:]) - c1) if len(targets) > 1 else 0.0
+        # Also penalize if any target enters the center corridor (|c - center_c| < 8)
+        inward_pen = max(0.0, hook) + max(0.0, (max_c - (center_c - 7.0)))
+    else:
+        min_c = min(p[0] for p in targets)
+        c1 = targets[0][0]
+        hook = max(0.0, c1 - min(p[0] for p in targets[1:])) if len(targets) > 1 else 0.0
+        inward_pen = max(0.0, hook) + max(0.0, ((center_c + 7.0) - min_c))
+    min_gap = min(abs(p[0] - center_c) for p in targets)
+    return float(np.clip(inward_pen / 14.0, 0.0, 1.0)), float(np.clip(min_gap / 20.0, 0.0, 1.0))
+
+
+# ---------------------------------------------------------------------------
+# Static Building Parser (works both live from encoder and offline from layout.json)
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -359,7 +431,6 @@ def extract_static_buildings(
     profiles: dict | None = None,
     norm_grid=None,
 ) -> list[StaticBuilding]:
-    """Extract all static buildings + defending heroes from either a live encoder or an offline layout.json."""
     items: list[StaticBuilding] = []
 
     if encoder_buildings is not None:
@@ -469,22 +540,23 @@ def _append_defending_heroes(items: list[StaticBuilding], layout: dict, norm_gri
 
 
 # ---------------------------------------------------------------------------
-# 24-Candidate Generator (exact calibrated outer-lawn legal points)
+# 72-Candidate Anti-Inward Flank-Wrap Generator
 # ---------------------------------------------------------------------------
 
 def _nearest_legal(cells: list[tuple[int, int]], target: tuple[float, float]) -> tuple[int, int]:
     return min(cells, key=lambda c: (c[0] - target[0]) ** 2 + (c[1] - target[1]) ** 2)
 
 
-def enumerate_24_candidates(
+def enumerate_72_candidates(
     deployable_mask: np.ndarray,
     th_tile: tuple[float, float] | None = None,
     buildings: list[StaticBuilding] | None = None,
 ) -> list[dict]:
-    """Generate all 24 structured opening candidates: 4 sides x 2 wing swaps x 3 Dragon shifts.
+    """Generate all 72 structured flank-wrap opening candidates:
+      4 sides x 2 wing swaps x 3 Dragon adjacent-edge shifts x 3 Queen adjacent-edge shifts.
 
-    Every candidate dict is directly drop-in compatible with `run_stage1_fsm.py`'s `plan` dict:
-      side, wing_swap, dragon_shift, candidate_id, dragon_flank, queen_flank, siege_flank, center, main_line
+    Both Dragon Duke (West adjacent edge) and Queen+2xIG+Siege (East adjacent edge) wrap cleanly
+    past the two corners onto the adjacent perpendicular edges so neither walks into `main_line`!
     """
     if th_tile is None:
         if buildings:
@@ -514,68 +586,76 @@ def enumerate_24_candidates(
                 [(int(c), int(r)) for r, c in zip(rows, cols) if c <= min_c + 2],
                 key=lambda cell: cell[1],
             )
+            east_cells = sorted(
+                [(int(c), int(r)) for r, c in zip(rows, cols) if c >= max_c - 2],
+                key=lambda cell: cell[1],
+            )
             if len(south_cells) < 10:
                 south_cells = sorted(all_can_cells, key=lambda cell: (-cell[1], cell[0]))[:24]
             if len(west_cells) < 6:
                 west_cells = sorted(all_can_cells, key=lambda cell: (cell[0], -cell[1]))[:20]
+            if len(east_cells) < 6:
+                east_cells = sorted(all_can_cells, key=lambda cell: (-cell[0], -cell[1]))[:20]
 
             th_cc, th_cr = world_to_canonical_tile(th_tile[0], th_tile[1], side, wing_swap)
-            # Clamp main entry center inside [min_c + 10, max_c - 10] so both Dragon and Queen flanks have room
-            target_center_c = float(np.clip(th_cc, min_c + 10.0, max_c - 10.0))
+            # Keep main_line strictly centered between both corners ([min_c+12, max_c-12]) so it never clips a flank
+            target_center_c = float(np.clip(th_cc, min_c + 12.0, max_c - 12.0))
             center_can = _nearest_legal(south_cells, (target_center_c, float(max_r)))
             main_line_can = [
                 min(south_cells, key=lambda cell: abs(cell[0] - (center_can[0] + off)))
                 for off in (-2, -1, 1, 2)
             ]
 
-            # Queen + 2x Ice Golem + Siege Barracks sit on the East / Right flank (high c')
-            queen_target_c = min(float(max_c), float(center_can[0]) + 16.0)
-            siege_target_c = min(float(max_c), float(center_can[0]) + 10.0)
-            queen_can = _nearest_legal(south_cells, (queen_target_c, float(max_r)))
-            siege_can = _nearest_legal(south_cells, (siege_target_c, float(max_r)))
-
-            # 3 Dragon Duke drop offsets on West / Left flank:
-            #   -1 (deep_wrap):   14 tiles up West adjacent edge -> avoids SW-corner Monolith/Spiky Tower
-            #    0 (mid_wrap):     9 tiles up West adjacent edge -> standard wrap funnel
-            #   +1 (corner_near): near SW corner / South edge (c' ~ center-12) -> avoids mid-West Monolith/Spiky Tower
+            # ALL 3 Dragon shifts sit on the West adjacent edge (past SW corner -> rides outer flank!)
             dragon_targets_can = {
-                -1: (west_cells, (float(min_c), float(max(min_r + 6, max_r - 14)))),
-                0:  (west_cells, (float(min_c), float(max(min_r + 10, max_r - 9)))),
-                1:  (south_cells, (max(float(min_c + 2), float(center_can[0]) - 12.0), float(max_r))),
+                -1: (float(min_c), float(max(min_r + 6, max_r - 16))),  # deep_wrap:   16t up West edge
+                0:  (float(min_c), float(max(min_r + 10, max_r - 10))), # mid_wrap:    10t up West edge
+                1:  (float(min_c), float(max(min_r + 14, max_r - 4))),  # corner_wrap:  4t up West edge
+            }
+            # ALL 3 Queen+2xIG+Siege shifts sit on the East adjacent edge (past SE corner -> rides outer flank!)
+            queen_targets_can = {
+                -1: (float(max_c), float(max(min_r + 6, max_r - 14))),  # deep_wrap:   14t up East edge
+                0:  (float(max_c), float(max(min_r + 10, max_r - 9))),  # mid_wrap:     9t up East edge
+                1:  (float(max_c), float(max(min_r + 14, max_r - 4))),  # corner_wrap:  4t up East edge
             }
 
             center_w = canonical_to_world_cell(center_can[0], center_can[1], side, wing_swap)
-            queen_w = canonical_to_world_cell(queen_can[0], queen_can[1], side, wing_swap)
-            siege_w = canonical_to_world_cell(siege_can[0], siege_can[1], side, wing_swap)
             main_line_w = [canonical_to_world_cell(c[0], c[1], side, wing_swap) for c in main_line_can]
+            dist_th = math.hypot(center_w[0] + 0.5 - th_tile[0], center_w[1] + 0.5 - th_tile[1])
 
             for d_shift in DRAGON_SHIFTS:
-                pool, tgt = dragon_targets_can[d_shift]
-                dragon_can = _nearest_legal(pool, tgt)
+                dragon_can = _nearest_legal(west_cells, dragon_targets_can[d_shift])
                 dragon_w = canonical_to_world_cell(dragon_can[0], dragon_can[1], side, wing_swap)
-                cid = spec_to_candidate_id(side, wing_swap, d_shift)
-                dist_th = math.hypot(center_w[0] + 0.5 - th_tile[0], center_w[1] + 0.5 - th_tile[1])
-                candidates.append({
-                    "candidate_id": cid,
-                    "side": side,
-                    "wing_swap": wing_swap,
-                    "dragon_shift": d_shift,
-                    "dragon_shift_name": DRAGON_SHIFT_NAMES[d_shift],
-                    "dragon_flank": dragon_w,
-                    "queen_flank": queen_w,
-                    "siege_flank": siege_w,
-                    "center": center_w,
-                    "main_line": main_line_w,
-                    "dist_th": round(dist_th, 2),
-                    "score": round(dist_th, 2),
-                })
+                for q_shift in QUEEN_SHIFTS:
+                    queen_can = _nearest_legal(east_cells, queen_targets_can[q_shift])
+                    # Siege Barracks drops 1 tile closer to SE corner on the same East flank so PEKKA+Wizards push with Queen
+                    siege_can = _nearest_legal(east_cells, (float(max_c), min(float(max_r - 2), float(queen_can[1]) + 1.5)))
+                    queen_w = canonical_to_world_cell(queen_can[0], queen_can[1], side, wing_swap)
+                    siege_w = canonical_to_world_cell(siege_can[0], siege_can[1], side, wing_swap)
+                    cid = spec_to_candidate_id(side, wing_swap, d_shift, q_shift)
+                    candidates.append({
+                        "candidate_id": cid,
+                        "side": side,
+                        "wing_swap": wing_swap,
+                        "dragon_shift": d_shift,
+                        "dragon_shift_name": SHIFT_NAMES[d_shift],
+                        "queen_shift": q_shift,
+                        "queen_shift_name": SHIFT_NAMES[q_shift],
+                        "dragon_flank": dragon_w,
+                        "queen_flank": queen_w,
+                        "siege_flank": siege_w,
+                        "center": center_w,
+                        "main_line": main_line_w,
+                        "dist_th": round(dist_th, 2),
+                        "score": round(dist_th, 2),
+                    })
 
     candidates.sort(key=lambda item: item["candidate_id"])
     return candidates
 
 
 # ---------------------------------------------------------------------------
-# 40-Channel Full-Building Egocentric Tensor + 16-Dim Physics Summary
+# 40-Channel Full-Building Egocentric Tensor + 21-Dim Physics & Pathing Summary
 # ---------------------------------------------------------------------------
 
 def _stamp_gaussian(buf: np.ndarray, c: float, r: float, sigma: float = 1.15, amp: float = 1.0) -> None:
@@ -624,20 +704,19 @@ def encode_opening_candidate(
     deployable_mask: np.ndarray,
     plan: dict,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Encode a full-building layout + opening plan into canonical (40, 44, 44) spatial + (16,) scalars."""
+    """Encode full-building layout + candidate plan + 4-step funnel chains into (40, 44, 44) + (21,)."""
     side = str(plan["side"])
     wing_swap = infer_wing_swap_from_plan(plan)
     dragon_shift = infer_dragon_shift_from_plan(plan)
+    queen_shift = infer_queen_shift_from_plan(plan)
 
     spatial = np.zeros((OPENING_NUM_CHANNELS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
 
-    # Canonical deployable mask & CoordConv
     can_deploy = world_to_canonical_grid((np.asarray(deployable_mask) >= 0.5).astype(np.float32), side, wing_swap)
     spatial[_CH_IDX["deployable_mask"]] = can_deploy
     spatial[_CH_IDX["coord_c"]] = _COORD_C
     spatial[_CH_IDX["coord_r"]] = _COORD_R
 
-    # Canonical candidate drop points
     df_w = plan["dragon_flank"]
     qf_w = plan["queen_flank"]
     sf_w = plan.get("siege_flank", qf_w)
@@ -650,8 +729,8 @@ def encode_opening_candidate(
     cc, cr = world_to_canonical_tile(float(ct_w[0]) + 0.5, float(ct_w[1]) + 0.5, side, wing_swap)
     ml_can = [world_to_canonical_tile(float(p[0]) + 0.5, float(p[1]) + 0.5, side, wing_swap) for p in ml_w]
 
-    # Transform all buildings into canonical frame and stamp every single one!
     th_can = (GRID_SIZE * 0.5, GRID_SIZE * 0.5)
+    all_bld_pts_can: list[tuple[float, float]] = []
     monolith_pts: list[tuple[float, float, float]] = []
     spiky_pts: list[tuple[float, float, float]] = []
     ad_pts: list[tuple[float, float, float]] = []
@@ -659,7 +738,6 @@ def encode_opening_candidate(
     guardian_pts: list[tuple[float, float]] = []
     fs_cones: list[tuple[float, float, float, float, float, float]] = []
     high_hp_pts: list[tuple[float, float]] = []
-    trash_pts: list[tuple[float, float]] = []
 
     for b in buildings:
         bc, br = world_to_canonical_tile(b.tile[0], b.tile[1], side, wing_swap)
@@ -667,7 +745,8 @@ def encode_opening_candidate(
             _stamp_gaussian(spatial[_CH_IDX["defending_heroes"]], bc, br, sigma=1.1, amp=1.0)
             continue
 
-        # 1. Exact building class channel
+        all_bld_pts_can.append((bc, br))
+
         if b.name == "x_bow":
             ch_name = "x_bow_ground" if b.mode == "ground" else "x_bow_air"
             if ch_name == "x_bow_air":
@@ -685,10 +764,7 @@ def encode_opening_candidate(
             th_can = (bc, br)
         if ch_name == "high_hp_storage":
             high_hp_pts.append((bc, br))
-        elif ch_name == "low_hp_trash":
-            trash_pts.append((bc, br))
 
-        # 2. Explicit threat / coverage fields
         rng = b.outer_range if b.outer_range > 0.0 else _DEFAULT_RANGES.get(b.name, 0.0)
         if b.name == "monolith":
             monolith_pts.append((bc, br, rng))
@@ -721,7 +797,6 @@ def encode_opening_candidate(
                 w_sp = 0.85 if b.name in ("firecracker_tower", "scattershot", "super_wizard_tower", *GUARDIAN_CLASSES) else 0.45
                 _add_disk(spatial[_CH_IDX["ground_splash_field"]], bc, br, rng, b.min_range, amp=w_sp)
 
-    # Normalize additive threat fields softly into [0, 1]
     spatial[_CH_IDX["monolith_range"]] = np.clip(spatial[_CH_IDX["monolith_range"]], 0.0, 1.0)
     spatial[_CH_IDX["spiky_tower_range"]] = np.clip(spatial[_CH_IDX["spiky_tower_range"]], 0.0, 1.0)
     spatial[_CH_IDX["air_threat_field"]] = np.clip(spatial[_CH_IDX["air_threat_field"]] / 3.0, 0.0, 1.0)
@@ -729,44 +804,50 @@ def encode_opening_candidate(
     spatial[_CH_IDX["firespitter_cone"]] = np.clip(spatial[_CH_IDX["firespitter_cone"]], 0.0, 1.0)
     spatial[_CH_IDX["guardian_threat_field"]] = np.clip(spatial[_CH_IDX["guardian_threat_field"]], 0.0, 1.0)
 
-    # 3. Stamp exact candidate action geometry in canonical frame
-    _stamp_gaussian(spatial[_CH_IDX["cand_dragon_drop"]], dc, dr, sigma=1.6, amp=1.0)
-    # Short inward funnel stub for Dragon Duke (toward base interior ~7 tiles)
-    in_dx, in_dy = 22.0 - dc, 22.0 - dr
-    in_n = max(1.0, math.hypot(in_dx, in_dy))
-    d_in = (dc + 7.5 * in_dx / in_n, dr + 7.5 * in_dy / in_n)
-    _stamp_segment(spatial[_CH_IDX["cand_dragon_drop"]], (dc, dr), d_in, sigma=1.8, amp=0.50)
+    # Simulate exact 4-step nearest-neighbor funnel paths for Dragon Duke & Queen+Siege!
+    dragon_path = simulate_funnel_chain((dc, dr), all_bld_pts_can, steps=4)
+    queen_path = simulate_funnel_chain((qc, qr), all_bld_pts_can, steps=4)
+    d_inward_drift, d_min_cgap = _path_inward_metrics(dragon_path, cc, "left")
+    q_inward_drift, q_min_cgap = _path_inward_metrics(queen_path, cc, "right")
 
-    _stamp_gaussian(spatial[_CH_IDX["cand_queen_drop"]], qc, qr, sigma=1.6, amp=1.0)
-    _stamp_gaussian(spatial[_CH_IDX["cand_queen_drop"]], sc, sr, sigma=1.4, amp=0.65)
+    # Paint drop spots AND exact 4-step targeting chains (with decaying amplitude along steps 1..4)
+    _stamp_gaussian(spatial[_CH_IDX["cand_dragon_path"]], dc, dr, sigma=1.5, amp=1.0)
+    for k in range(len(dragon_path) - 1):
+        amp_k = max(0.35, 0.85 - 0.14 * k)
+        _stamp_segment(spatial[_CH_IDX["cand_dragon_path"]], dragon_path[k], dragon_path[k + 1], sigma=1.35, amp=amp_k)
+
+    _stamp_gaussian(spatial[_CH_IDX["cand_queen_path"]], qc, qr, sigma=1.5, amp=1.0)
+    _stamp_gaussian(spatial[_CH_IDX["cand_queen_path"]], sc, sr, sigma=1.25, amp=0.70)
+    for k in range(len(queen_path) - 1):
+        amp_k = max(0.35, 0.85 - 0.14 * k)
+        _stamp_segment(spatial[_CH_IDX["cand_queen_path"]], queen_path[k], queen_path[k + 1], sigma=1.35, amp=amp_k)
 
     for mc, mr in ml_can:
         _stamp_gaussian(spatial[_CH_IDX["cand_main_corridor"]], mc, mr, sigma=1.4, amp=1.0)
     _stamp_segment(spatial[_CH_IDX["cand_main_corridor"]], (cc, cr), th_can, sigma=2.2, amp=0.55)
 
-    # 4. Structured 16-dim scalar physics summary (all learned weights in NN; zero hand-tuned scoring!)
-    # Measure Dragon danger both at drop point AND 5 tiles inward (where Dragon engages outer/2nd-layer defenses!)
-    d_probe = (dc + 5.0 * in_dx / in_n, dr + 5.0 * in_dy / in_n)
-    q_in_dx, q_in_dy = 22.0 - qc, 22.0 - qr
-    q_in_n = max(1.0, math.hypot(q_in_dx, q_in_dy))
-    q_probe = (qc + 5.0 * q_in_dx / q_in_n, qr + 5.0 * q_in_dy / q_in_n)
+    # Evaluate Dragon & Queen exposure along their REAL simulated 4-step paths (not just a single heuristic probe!)
+    d_eval_pts = dragon_path[1:4] if len(dragon_path) > 1 else [(dc, dr)]
+    q_eval_pts = queen_path[1:4] if len(queen_path) > 1 else [(qc, qr)]
 
-    def _min_dist(pts, p, default=35.0):
-        if not pts:
+    def _min_dist_path(def_pts, path_pts, default=30.0):
+        if not def_pts:
             return default
-        return min(math.hypot(pt[0] - p[0], pt[1] - p[1]) for pt in pts)
+        return min(math.hypot(dx - px, dy - py) for dx, dy, *_ in def_pts for px, py in path_pts)
 
-    def _in_range_count(pts_r, p, pad=0.0):
-        return sum(1 for x, y, r in pts_r if math.hypot(x - p[0], y - p[1]) <= r + pad)
+    def _in_range_path_count(pts_r, path_pts, pad=0.0):
+        return sum(
+            1 for x, y, r in pts_r
+            if any(math.hypot(x - px, y - py) <= r + pad for px, py in path_pts)
+        )
 
-    d_mono = _min_dist(monolith_pts, d_probe)
-    d_spiky = _min_dist(spiky_pts, d_probe)
-    d_guard = _min_dist(guardian_pts, d_probe)
-    q_mono = _min_dist(monolith_pts, q_probe)
-    q_guard = _min_dist(guardian_pts, q_probe)
+    d_mono = _min_dist_path(monolith_pts, d_eval_pts)
+    d_spiky = _min_dist_path(spiky_pts, d_eval_pts)
+    d_guard = _min_dist_path(guardian_pts, d_eval_pts)
+    q_mono = _min_dist_path(monolith_pts, q_eval_pts)
+    q_guard = _min_dist_path(guardian_pts, q_eval_pts)
     dist_th = math.hypot(cc - th_can[0], cr - th_can[1])
 
-    # Corridor Firespitter head-on exposure & Dragon Firespitter exposure
     fs_corridor = 0.0
     for alpha in np.linspace(0.0, 1.0, 12):
         sx = cc + alpha * (th_can[0] - cc)
@@ -779,42 +860,50 @@ def encode_opening_candidate(
                     fs_corridor += 1.0 / 12.0
 
     dragon_in_fs = 0.0
-    for fx, fy, fr, fmin, fang, fhalf in fs_cones:
-        dd = math.hypot(d_probe[0] - fx, d_probe[1] - fy)
-        if fmin <= dd <= fr:
-            aa = abs((math.atan2(d_probe[1] - fy, d_probe[0] - fx) - fang + math.pi) % (2.0 * math.pi) - math.pi)
-            if aa <= fhalf:
-                dragon_in_fs = 1.0
+    for px, py in d_eval_pts:
+        for fx, fy, fr, fmin, fang, fhalf in fs_cones:
+            dd = math.hypot(px - fx, py - fy)
+            if fmin <= dd <= fr:
+                aa = abs((math.atan2(py - fy, px - fx) - fang + math.pi) % (2.0 * math.pi) - math.pi)
+                if aa <= fhalf:
+                    dragon_in_fs = 1.0
 
+    # CRITICAL: saturate Monolith & Spiky safe distances at 16.0 tiles (beyond 16t = safely out of range;
+    # prevents chasing 30t Monolith distance at the expense of attacking 34t away from the Town Hall!)
     scalars = np.array([
-        min(d_mono / 30.0, 1.0),                                   # 0: Dragon probe -> nearest Monolith dist
-        float(_in_range_count(monolith_pts, d_probe, pad=1.5) > 0),# 1: Dragon probe inside Monolith threat
-        min(d_spiky / 30.0, 1.0),                                  # 2: Dragon probe -> nearest Spiky Tower dist
-        min(_in_range_count(spiky_pts, d_probe, pad=1.5) / 2.0, 1.0), # 3: Spiky Towers covering Dragon probe
-        min(_in_range_count(ad_pts, d_probe, pad=2.0) / 3.0, 1.0), # 4: Air Defenses covering Dragon probe
-        min(_in_range_count(xbow_air_pts, d_probe, pad=1.5) / 3.0, 1.0), # 5: Air X-Bows covering Dragon probe
-        dragon_in_fs,                                              # 6: Dragon probe inside Firespitter cone
-        min(d_guard / 30.0, 1.0),                                  # 7: Dragon probe -> Guardian dist
-        min(q_mono / 30.0, 1.0),                                   # 8: Queen probe -> Monolith dist
-        min(q_guard / 30.0, 1.0),                                  # 9: Queen probe -> Guardian dist
-        min(dist_th / 40.0, 1.0),                                  # 10: Main center -> Town Hall dist
-        min(fs_corridor, 1.0),                                     # 11: Main corridor Firespitter exposure
-        (th_can[0] - 22.0) / 22.0,                                 # 12: Canonical TH lateral offset
-        (th_can[1] - 22.0) / 22.0,                                 # 13: Canonical TH depth
-        min(sum(1 for x, y in high_hp_pts if math.hypot(x - d_probe[0], y - d_probe[1]) <= 9.0) / 4.0, 1.0), # 14: High-HP storages near Dragon
-        float(dragon_shift),                                       # 15: Dragon shift (-1, 0, +1)
+        min(d_mono / 16.0, 1.0),                                      # 0: Dragon path -> Monolith (saturated @ 16t!)
+        float(_in_range_path_count(monolith_pts, d_eval_pts, 1.0) > 0), # 1: Dragon path enters Monolith range
+        min(d_spiky / 16.0, 1.0),                                     # 2: Dragon path -> Spiky (saturated @ 16t!)
+        min(_in_range_path_count(spiky_pts, d_eval_pts, 1.0) / 2.0, 1.0), # 3: Spiky Towers covering Dragon path
+        min(_in_range_path_count(ad_pts, d_eval_pts, 1.5) / 3.0, 1.0),# 4: Air Defenses covering Dragon path
+        min(_in_range_path_count(xbow_air_pts, d_eval_pts, 1.0) / 3.0, 1.0), # 5: Air X-Bows covering Dragon path
+        dragon_in_fs,                                                 # 6: Dragon path enters Firespitter cone
+        min(d_guard / 18.0, 1.0),                                     # 7: Dragon path -> Guardian dist
+        min(q_mono / 16.0, 1.0),                                      # 8: Queen path -> Monolith dist
+        min(q_guard / 18.0, 1.0),                                     # 9: Queen path -> Guardian dist
+        min(dist_th / 38.0, 1.0),                                     # 10: Main center -> Town Hall dist
+        min(fs_corridor, 1.0),                                        # 11: Main corridor Firespitter exposure
+        (th_can[0] - 22.0) / 22.0,                                    # 12: Canonical TH lateral offset
+        (th_can[1] - 22.0) / 22.0,                                    # 13: Canonical TH depth
+        min(sum(1 for x, y in high_hp_pts if any(math.hypot(x - px, y - py) <= 6.5 for px, py in d_eval_pts)) / 4.0, 1.0), # 14: High-HP storages on Dragon path
+        float(dragon_shift),                                          # 15: Dragon shift (-1, 0, +1)
+        float(queen_shift),                                           # 16: Queen shift (-1, 0, +1)
+        d_inward_drift,                                               # 17: Dragon inward hook toward center (0=clean edge wrap!)
+        d_min_cgap,                                                   # 18: Dragon path min gap from center corridor
+        q_inward_drift,                                               # 19: Queen inward hook toward center (0=clean edge wrap!)
+        q_min_cgap,                                                   # 20: Queen path min gap from center corridor
     ], dtype=np.float32)
 
     return spatial, scalars
 
 
-def encode_all_24_candidates(
+def encode_all_candidates(
     buildings: list[StaticBuilding],
     deployable_mask: np.ndarray,
     th_tile: tuple[float, float] | None = None,
 ) -> tuple[list[dict], np.ndarray, np.ndarray]:
-    """Enumerate and encode all 24 candidates into batched (24, 40, 44, 44) and (24, 16) tensors."""
-    cands = enumerate_24_candidates(deployable_mask, th_tile=th_tile, buildings=buildings)
+    """Enumerate and encode all 72 candidates into batched (72, 40, 44, 44) and (72, 21) tensors."""
+    cands = enumerate_72_candidates(deployable_mask, th_tile=th_tile, buildings=buildings)
     sp_list, sc_list = [], []
     for cand in cands:
         sp, sc = encode_opening_candidate(buildings, deployable_mask, cand)

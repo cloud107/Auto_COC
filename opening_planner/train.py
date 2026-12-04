@@ -1,12 +1,10 @@
-"""Train the 24-choose-1 Multi-Task Opening Planner on collected A/B battle episodes.
+"""Train the 72-choose-1 Multi-Task Opening Planner v2 on verified A/B battle episodes.
 
-Strictly enforces Device 4 holdout: any directory whose name contains 'val-dev4' is rejected
-unless `--allow-val-dirs` is explicitly passed (never used for training).
-
-Usage:
-  python -m opening_planner.train \
-    --data-dirs D:\\AI4COC\\runs\\grp-stage2-dps-ab18-r1 D:\\AI4COC\\runs\\grp-opening-ab18-r1 \
-    --out D:\\AI4COC\\models\\opening-planner-v1.pt
+Strictly enforces:
+  1. Device 4 holdout: refuses any 'val-dev4*' directory unless `--allow-val-dirs` is explicitly set.
+  2. Result-screen troop-deployment audit: automatically drops any episode whose `result.png` shows
+     missing core troops/heroes (e.g. undeployed main_wave) so broken runs NEVER pollute training!
+  3. Base-grouped CV split: validation strictly measures generalization to UNSEEN base layouts.
 """
 
 from __future__ import annotations
@@ -26,7 +24,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from grid_projection import GRID_SIZE, GridProjection
-from outer_lawn_deployment import outer_lawn_cells
+from result_audit import audit_result_screen
 
 from .encoder import (
     OPENING_NUM_CHANNELS,
@@ -34,6 +32,7 @@ from .encoder import (
     encode_opening_candidate,
     extract_static_buildings,
     infer_dragon_shift_from_plan,
+    infer_queen_shift_from_plan,
     infer_wing_swap_from_plan,
     spec_to_candidate_id,
 )
@@ -50,12 +49,16 @@ class OpeningEpisodeSample:
     side: str
     wing_swap: int
     dragon_shift: int
+    queen_shift: int
     spatial: np.ndarray        # (40, 44, 44)
-    scalars: np.ndarray        # (16,)
+    scalars: np.ndarray        # (21,)
     destruction: float         # [0, 1]
+    two_star: float            # 0.0 or 1.0 (TH secured!)
     three_star: float          # 0.0 or 1.0
     dragon_surv: float         # [0, 1]
-    has_dragon_surv: float     # 1.0 if measured, 0.0 if missing
+    has_dragon_surv: float
+    funnel_quality: float      # [0, 1]
+    has_funnel_quality: float
     dragon_clear: float        # [0, 1]
     has_dragon_clear: float
     queen_surv: float          # [0, 1]
@@ -76,7 +79,6 @@ def _default_deployable_mask(norm_grid: GridProjection) -> np.ndarray:
 
 def _compute_base_key(buildings, ep_dir: Path | None = None) -> str:
     """Group episodes by physical base layout for leak-free CV and same-base pairwise ranking."""
-    # Prefer explicit (account, layout) identity on A/B training runs so YOLO jitter never splits the same base
     if ep_dir is not None:
         nm = ep_dir.name.lower()
         if "layout-" in nm:
@@ -98,20 +100,19 @@ def _compute_base_key(buildings, ep_dir: Path | None = None) -> str:
     return hashlib.md5(raw.encode("utf-8")).hexdigest()[:10]
 
 
-def _extract_targets(run_data: dict) -> tuple[float, float, float, float, float, float, float, float]:
+def _extract_targets(run_data: dict) -> tuple[float, float, float, float, float, float, float, float, float, float, float]:
     dest = float(run_data["final_destruction"]) / 100.0
     stars = int(run_data.get("final_stars") or 0)
+    two_star = 1.0 if stars >= 2 else 0.0
     three_star = 1.0 if stars >= 3 else 0.0
 
     telem = run_data.get("opening_telemetry") or {}
     if telem and telem.get("dragon_total_alive_s") is not None:
         d_alive_s = float(telem["dragon_total_alive_s"])
         d_end = 1.0 if telem.get("dragon_final_alive") else 0.0
-        # Rewards both long survival across the battle AND living all the way to the end!
         dragon_surv = float(np.clip(0.55 * min(d_alive_s / 95.0, 1.0) + 0.45 * d_end, 0.0, 1.0))
         has_d_surv = 1.0
     else:
-        # Backward-compatible fallback for historical runs: infer Dragon early death if Revive cast on Dragon or early battle
         dragon_surv = 0.5
         has_d_surv = 0.0
 
@@ -131,19 +132,52 @@ def _extract_targets(run_data: dict) -> tuple[float, float, float, float, float,
         queen_surv = 0.5
         has_q_surv = 0.0
 
-    return dest, three_star, dragon_surv, has_d_surv, dragon_clear, has_d_clear, queen_surv, has_q_surv
+    # Funnel quality target: combines flank clearance + intact center corridor + army compactness (or fallback to flanks)
+    fq_parts = []
+    if telem.get("dragon_flank_cleared_ratio") is not None:
+        fq_parts.append(float(telem["dragon_flank_cleared_ratio"]))
+    if telem.get("queen_flank_cleared_ratio") is not None:
+        fq_parts.append(float(telem["queen_flank_cleared_ratio"]))
+    if telem.get("center_corridor_intact_ratio") is not None:
+        fq_parts.append(float(telem["center_corridor_intact_ratio"]))
+    if telem.get("army_compactness_15s") is not None:
+        fq_parts.append(float(telem["army_compactness_15s"]))
+    if fq_parts:
+        funnel_q = float(np.clip(np.mean(fq_parts), 0.0, 1.0))
+        has_fq = 1.0
+    else:
+        funnel_q = 0.5
+        has_fq = 0.0
+
+    return dest, two_star, three_star, dragon_surv, has_d_surv, funnel_q, has_fq, dragon_clear, has_d_clear, queen_surv, has_q_surv
 
 
-def _is_ghost_undeployed_run(run_data: dict) -> bool:
-    """Filter out historical pre-fix ghost runs where main_wave Miners never landed."""
+def _is_broken_or_ghost_run(ep_dir: Path, run_data: dict) -> tuple[bool, str]:
+    """Reject any episode with undeployed core troops via result.png audit OR card_changes fallback."""
+    # 1. Ground-truth visual audit from cached run_data or live result.png
+    ra = run_data.get("result_audit")
+    if isinstance(ra, dict) and "all_core_deployed" in ra:
+        if not ra["all_core_deployed"]:
+            return True, f"result_audit missing={ra.get('missing_core')}"
+    else:
+        rpng = ep_dir / "result.png"
+        if rpng.exists():
+            res = audit_result_screen(rpng, threshold=0.75)
+            if not res["all_core_deployed"]:
+                return True, f"result.png missing={res['missing_core']}"
+
+    # 2. Fallback check on card_changes if result.png was absent
     for st in run_data.get("stages") or []:
         if isinstance(st, dict) and st.get("name") == "main_wave":
             cc = st.get("card_changes") or {}
             miner = cc.get("miner_squad") or {}
+            rem = miner.get("remaining")
             delta = miner.get("appearance_delta")
-            if delta is not None and float(delta) < 12.0 and not st.get("retried_units"):
-                return True
-    return False
+            if rem is not None and int(rem) >= 3:
+                return True, f"miner remaining={rem}"
+            if delta is not None and float(delta) < 18.0 and not st.get("retried_units"):
+                return True, f"miner delta={delta}"
+    return False, ""
 
 
 def load_opening_episodes(
@@ -157,13 +191,9 @@ def load_opening_episodes(
     if not cal_path.exists():
         cal_path = ROOT / "captures" / "yolo26s-self-loop" / "calibration.json"
     cal = json.loads(cal_path.read_text(encoding="utf-8"))
-    # Normalize calibration to 1000x800 norm_grid space (matching BattlefieldGridEncoder)
     cal_w = float(cal.get("width", 1.0))
     cal_h = float(cal.get("height", 1.0))
-    if cal_w <= 2.0 and cal_h <= 2.0:
-        scale = (1000.0, 800.0)
-    else:
-        scale = (1000.0 / cal_w, 800.0 / cal_h)
+    scale = (1000.0, 800.0) if (cal_w <= 2.0 and cal_h <= 2.0) else (1000.0 / cal_w, 800.0 / cal_h)
     norm_grid = GridProjection.from_corners(
         (cal["origin"][0] * scale[0], cal["origin"][1] * scale[1]),
         (cal["column_end"][0] * scale[0], cal["column_end"][1] * scale[1]),
@@ -175,7 +205,7 @@ def load_opening_episodes(
     deploy_mask = _default_deployable_mask(norm_grid)
 
     samples: list[OpeningEpisodeSample] = []
-    skipped_ghost = 0
+    dropped: list[str] = []
     for d in data_dirs:
         if not d.exists():
             print(f"[OPENING-DATA] Skip missing dir: {d}")
@@ -195,8 +225,9 @@ def load_opening_episodes(
                 continue
             if rj.get("final_destruction") is None or not rj.get("plan"):
                 continue
-            if _is_ghost_undeployed_run(rj):
-                skipped_ghost += 1
+            broken, why = _is_broken_or_ghost_run(ep_dir, rj)
+            if broken:
+                dropped.append(f"{ep_dir.parent.name}/{ep_dir.name}({why})")
                 continue
 
             buildings = extract_static_buildings(lj, profiles=profiles, norm_grid=norm_grid)
@@ -207,10 +238,11 @@ def load_opening_episodes(
             side = str(plan["side"])
             ws = infer_wing_swap_from_plan(plan)
             ds = infer_dragon_shift_from_plan(plan)
-            cid = int(plan["candidate_id"]) if plan.get("candidate_id") is not None else spec_to_candidate_id(side, ws, ds)
+            qs = infer_queen_shift_from_plan(plan)
+            cid = spec_to_candidate_id(side, ws, ds, qs)
 
             spatial, scalars = encode_opening_candidate(buildings, deploy_mask, plan)
-            dest, p3, d_surv, has_ds, d_clr, has_dc, q_surv, has_qs = _extract_targets(rj)
+            dest, s2, s3, d_surv, has_ds, fq, has_fq, d_clr, has_dc, q_surv, has_qs = _extract_targets(rj)
 
             samples.append(OpeningEpisodeSample(
                 ep_dir=str(ep_dir),
@@ -219,19 +251,23 @@ def load_opening_episodes(
                 side=side,
                 wing_swap=ws,
                 dragon_shift=ds,
+                queen_shift=qs,
                 spatial=spatial,
                 scalars=scalars,
                 destruction=dest,
-                three_star=p3,
+                two_star=s2,
+                three_star=s3,
                 dragon_surv=d_surv,
                 has_dragon_surv=has_ds,
+                funnel_quality=fq,
+                has_funnel_quality=has_fq,
                 dragon_clear=d_clr,
                 has_dragon_clear=has_dc,
                 queen_surv=q_surv,
                 has_queen_surv=has_qs,
             ))
-    if skipped_ghost:
-        print(f"[OPENING-DATA] Filtered {skipped_ghost} undeployed-main-wave ghost episodes")
+    if dropped:
+        print(f"[OPENING-DATA] Filtered {len(dropped)} broken/undeployed episodes: {', '.join(dropped[:6])}{' ...' if len(dropped) > 6 else ''}")
     return samples
 
 
@@ -248,7 +284,6 @@ class OpeningDataset(Dataset):
         sp = s.spatial.copy()
         sc = s.scalars.copy()
         if self.augment:
-            # Tiny +-1 tile spatial jitter (25% prob) to improve unseen-base shift invariance
             if random.random() < 0.25:
                 dc = random.choice((-1, 0, 1))
                 dr = random.choice((-1, 0, 1))
@@ -260,9 +295,12 @@ class OpeningDataset(Dataset):
             "spatial": torch.from_numpy(sp),
             "scalars": torch.from_numpy(sc),
             "destruction": torch.tensor(s.destruction, dtype=torch.float32),
+            "two_star": torch.tensor(s.two_star, dtype=torch.float32),
             "three_star": torch.tensor(s.three_star, dtype=torch.float32),
             "dragon_surv": torch.tensor(s.dragon_surv, dtype=torch.float32),
             "has_dragon_surv": torch.tensor(s.has_dragon_surv, dtype=torch.float32),
+            "funnel_quality": torch.tensor(s.funnel_quality, dtype=torch.float32),
+            "has_funnel_quality": torch.tensor(s.has_funnel_quality, dtype=torch.float32),
             "dragon_clear": torch.tensor(s.dragon_clear, dtype=torch.float32),
             "has_dragon_clear": torch.tensor(s.has_dragon_clear, dtype=torch.float32),
             "queen_surv": torch.tensor(s.queen_surv, dtype=torch.float32),
@@ -281,10 +319,9 @@ def _pairwise_ranking_loss(
     scores: torch.Tensor,
     outcomes: torch.Tensor,
     base_keys: list[str],
-    margin: float = 0.04,
-    tau: float = 0.12,
+    margin: float = 0.05,
+    tau: float = 0.14,
 ) -> torch.Tensor:
-    """Bradley-Terry pairwise loss across different opening plans played on the SAME base."""
     losses = []
     n = len(base_keys)
     for i in range(n):
@@ -303,28 +340,30 @@ def _pairwise_ranking_loss(
 
 
 def print_feature_diagnostics(samples: list[OpeningEpisodeSample]) -> None:
-    """Print empirical correlations between physical opening features and battle outcomes."""
     if len(samples) < 5:
         return
     sc = np.stack([s.scalars for s in samples], axis=0)
     dest = np.array([s.destruction for s in samples])
+    s2 = np.array([s.two_star for s in samples])
     s3 = np.array([s.three_star for s in samples])
     has_ds = np.array([s.has_dragon_surv > 0.5 for s in samples])
     d_surv = np.array([s.dragon_surv for s in samples])
     names = [
-        "d_mono_dist", "d_in_mono", "d_spiky_dist", "d_in_spiky", "d_ad_cnt", "d_xbow_air",
-        "d_in_fs", "d_guard_dist", "q_mono_dist", "q_guard_dist", "dist_th", "fs_corridor",
-        "th_can_c", "th_can_r", "d_high_hp", "dragon_shift",
+        "d_mono_sat16", "d_in_mono", "d_spiky_sat16", "d_in_spiky", "d_ad_cnt", "d_xbow_air",
+        "d_in_fs", "d_guard_dist", "q_mono_sat16", "q_guard_dist", "dist_th", "fs_corridor",
+        "th_can_c", "th_can_r", "d_high_hp", "dragon_shift", "queen_shift",
+        "d_inward_drift", "d_min_cgap", "q_inward_drift", "q_min_cgap",
     ]
-    print(f"\n[DIAG] Loaded {len(samples)} episodes across {len({s.base_key for s in samples})} distinct base layouts "
-          f"| mean_dest={dest.mean()*100:.1f}% | 3*={int(s3.sum())}/{len(samples)} ({s3.mean()*100:.1f}%) "
-          f"| telemetry={int(has_ds.sum())}/{len(samples)}")
-    print("  Feature          | corr(dest) | corr(3*)   | corr(dragon_surv)")
+    print(f"\n[DIAG] Loaded {len(samples)} valid episodes across {len({s.base_key for s in samples})} distinct base layouts "
+          f"| mean_dest={dest.mean()*100:.1f}% | >=2*={int(s2.sum())}/{len(samples)} ({s2.mean()*100:.1f}%) "
+          f"| 3*={int(s3.sum())}/{len(samples)} ({s3.mean()*100:.1f}%) | telemetry={int(has_ds.sum())}/{len(samples)}")
+    print("  Feature          | corr(dest) | corr(2*)   | corr(3*)   | corr(dragon_surv)")
     for i, nm in enumerate(names):
         col = sc[:, i]
         if col.std() < 1e-6:
             continue
         cd = float(np.corrcoef(col, dest)[0, 1]) if dest.std() > 1e-6 else 0.0
+        c2 = float(np.corrcoef(col, s2)[0, 1]) if s2.std() > 1e-6 else 0.0
         c3 = float(np.corrcoef(col, s3)[0, 1]) if s3.std() > 1e-6 else 0.0
         cs = (
             float(np.corrcoef(col[has_ds], d_surv[has_ds])[0, 1])
@@ -332,20 +371,20 @@ def print_feature_diagnostics(samples: list[OpeningEpisodeSample]) -> None:
             else float("nan")
         )
         cs_str = f"{cs:+.3f}" if not math.isnan(cs) else "  n/a "
-        print(f"  {nm:16s} |   {cd:+.3f}    |   {c3:+.3f}    |   {cs_str}")
+        print(f"  {nm:16s} |   {cd:+.3f}    |   {c2:+.3f}    |   {c3:+.3f}    |   {cs_str}")
 
 
 def train_opening_planner(
     samples: list[OpeningEpisodeSample],
     out_path: Path,
     *,
-    epochs: int = 35,
-    batch_size: int = 16,
+    epochs: int = 40,
+    batch_size: int = 48,
     lr: float = 3e-4,
-    weight_decay: float = 1e-3,
+    weight_decay: float = 2e-3,
     val_frac: float = 0.20,
     seed: int = 42,
-    base_ch: int = 32,
+    base_ch: int = 24,
 ) -> dict:
     random.seed(seed)
     np.random.seed(seed)
@@ -353,7 +392,6 @@ def train_opening_planner(
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Split STRICTLY by base_key so validation measures generalization to UNSEEN base layouts!
     base_keys = sorted({s.base_key for s in samples})
     rng = random.Random(seed)
     rng.shuffle(base_keys)
@@ -376,11 +414,11 @@ def train_opening_planner(
         "in_channels": OPENING_NUM_CHANNELS,
         "scalar_dim": OPENING_SCALAR_DIM,
         "base_ch": base_ch,
-        "dropout": 0.25,
+        "dropout": 0.30,
     }
     model = OpeningPlannerNet(**model_cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"[OPENING-TRAIN] OpeningPlannerNet params={n_params:,}")
+    print(f"[OPENING-TRAIN] OpeningPlannerNet v2 params={n_params:,}")
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
@@ -397,9 +435,12 @@ def train_opening_planner(
             sp = batch["spatial"].to(device)
             sc = batch["scalars"].to(device)
             y_dest = batch["destruction"].to(device)
+            y_2s = batch["two_star"].to(device)
             y_3s = batch["three_star"].to(device)
             y_ds = batch["dragon_surv"].to(device)
             m_ds = batch["has_dragon_surv"].to(device)
+            y_fq = batch["funnel_quality"].to(device)
+            m_fq = batch["has_funnel_quality"].to(device)
             y_dc = batch["dragon_clear"].to(device)
             m_dc = batch["has_dragon_clear"].to(device)
             y_qs = batch["queen_surv"].to(device)
@@ -408,16 +449,33 @@ def train_opening_planner(
 
             preds = model(sp, sc)
             l_dest = F.smooth_l1_loss(preds["destruction"], y_dest, beta=0.08)
+            l_2s = F.binary_cross_entropy_with_logits(preds["two_star_logit"], y_2s)
             l_3s = F.binary_cross_entropy_with_logits(preds["three_star_logit"], y_3s)
             l_ds = _masked_huber(preds["dragon_surv"], y_ds, m_ds)
+            l_fq = _masked_huber(preds["funnel_quality"], y_fq, m_fq)
             l_dc = _masked_huber(preds["dragon_clear"], y_dc, m_dc)
             l_qs = _masked_huber(preds["queen_surv"], y_qs, m_qs)
 
             comp_pred = OpeningPlannerNet.composite_score(preds)
-            comp_true = y_dest + 0.25 * y_3s + 0.18 * (y_ds * m_ds + 0.5 * (1.0 - m_ds))
+            comp_true = (
+                y_dest
+                + 0.35 * y_2s
+                + 0.30 * y_3s
+                + 0.18 * (y_ds * m_ds + 0.5 * (1.0 - m_ds))
+                + 0.12 * (y_fq * m_fq + 0.5 * (1.0 - m_fq))
+            )
             l_rank = _pairwise_ranking_loss(comp_pred, comp_true, bkeys)
 
-            loss = l_dest + 0.35 * l_3s + 0.60 * l_ds + 0.20 * l_dc + 0.20 * l_qs + 0.40 * l_rank
+            loss = (
+                l_dest
+                + 0.55 * l_2s
+                + 0.40 * l_3s
+                + 0.60 * l_ds
+                + 0.35 * l_fq
+                + 0.15 * l_dc
+                + 0.15 * l_qs
+                + 0.45 * l_rank
+            )
             opt.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -427,30 +485,40 @@ def train_opening_planner(
             tr_n += len(y_dest)
         sched.step()
 
-        # Validation
         model.eval()
         with torch.no_grad():
-            va_losses, va_dest_mae, va_3s_acc, va_ds_mae = [], [], [], []
+            va_losses, va_dest_mae, va_2s_acc, va_3s_acc, va_ds_mae = [], [], [], [], []
             va_pair_ok, va_pair_tot = 0, 0
             for batch in va_loader:
                 sp = batch["spatial"].to(device)
                 sc = batch["scalars"].to(device)
                 y_dest = batch["destruction"].to(device)
+                y_2s = batch["two_star"].to(device)
                 y_3s = batch["three_star"].to(device)
                 y_ds = batch["dragon_surv"].to(device)
                 m_ds = batch["has_dragon_surv"].to(device)
+                y_fq = batch["funnel_quality"].to(device)
+                m_fq = batch["has_funnel_quality"].to(device)
                 bkeys = list(batch["base_key"])
                 preds = model(sp, sc)
                 l_dest = F.smooth_l1_loss(preds["destruction"], y_dest, beta=0.08)
+                l_2s = F.binary_cross_entropy_with_logits(preds["two_star_logit"], y_2s)
                 l_3s = F.binary_cross_entropy_with_logits(preds["three_star_logit"], y_3s)
                 l_ds = _masked_huber(preds["dragon_surv"], y_ds, m_ds)
+                l_fq = _masked_huber(preds["funnel_quality"], y_fq, m_fq)
                 comp_p = OpeningPlannerNet.composite_score(preds)
-                comp_t = y_dest + 0.25 * y_3s + 0.18 * (y_ds * m_ds + 0.5 * (1.0 - m_ds))
+                comp_t = (
+                    y_dest
+                    + 0.35 * y_2s
+                    + 0.30 * y_3s
+                    + 0.18 * (y_ds * m_ds + 0.5 * (1.0 - m_ds))
+                    + 0.12 * (y_fq * m_fq + 0.5 * (1.0 - m_fq))
+                )
                 l_rank = _pairwise_ranking_loss(comp_p, comp_t, bkeys)
-                va_losses.append(float((l_dest + 0.35 * l_3s + 0.60 * l_ds + 0.40 * l_rank).item()))
+                va_losses.append(float((l_dest + 0.55 * l_2s + 0.40 * l_3s + 0.60 * l_ds + 0.35 * l_fq + 0.45 * l_rank).item()))
                 va_dest_mae.append(float((preds["destruction"] - y_dest).abs().mean().item()))
-                p3 = (torch.sigmoid(preds["three_star_logit"]) >= 0.5).float()
-                va_3s_acc.append(float((p3 == y_3s).float().mean().item()))
+                va_2s_acc.append(float(((torch.sigmoid(preds["two_star_logit"]) >= 0.5).float() == y_2s).float().mean().item()))
+                va_3s_acc.append(float(((torch.sigmoid(preds["three_star_logit"]) >= 0.5).float() == y_3s).float().mean().item()))
                 if m_ds.sum() > 0:
                     va_ds_mae.append(float((((preds["dragon_surv"] - y_ds).abs() * m_ds).sum() / m_ds.sum()).item()))
                 for i in range(len(bkeys)):
@@ -458,7 +526,7 @@ def train_opening_planner(
                         if bkeys[i] != bkeys[j]:
                             continue
                         diff_t = float((comp_t[i] - comp_t[j]).item())
-                        if abs(diff_t) < 0.04:
+                        if abs(diff_t) < 0.05:
                             continue
                         va_pair_tot += 1
                         if diff_t * float((comp_p[i] - comp_p[j]).item()) > 0:
@@ -466,7 +534,8 @@ def train_opening_planner(
 
         va_loss = float(np.mean(va_losses))
         va_mae = float(np.mean(va_dest_mae))
-        va_acc = float(np.mean(va_3s_acc))
+        va_2a = float(np.mean(va_2s_acc))
+        va_3a = float(np.mean(va_3s_acc))
         va_pair_acc = (va_pair_ok / va_pair_tot) if va_pair_tot > 0 else None
         ds_str = f"ds_mae={np.mean(va_ds_mae):.3f}" if va_ds_mae else "ds_mae=n/a"
         pr_str = f"pair={va_pair_ok}/{va_pair_tot}({va_pair_acc*100:.0f}%)" if va_pair_tot > 0 else "pair=n/a"
@@ -478,7 +547,8 @@ def train_opening_planner(
                 "best_epoch": ep,
                 "val_loss": round(va_loss, 4),
                 "val_dest_mae": round(va_mae, 4),
-                "val_3star_acc": round(va_acc, 4),
+                "val_2star_acc": round(va_2a, 4),
+                "val_3star_acc": round(va_3a, 4),
                 "val_dragon_surv_mae": round(float(np.mean(va_ds_mae)), 4) if va_ds_mae else None,
                 "val_pair_acc": round(va_pair_acc, 4) if va_pair_acc is not None else None,
                 "val_pair_total": va_pair_tot,
@@ -489,7 +559,7 @@ def train_opening_planner(
         if ep == 1 or ep % 5 == 0 or ep == epochs or star:
             print(
                 f"Ep {ep:02d}/{epochs} | tr={tr_loss_sum/max(1,tr_n):.4f} "
-                f"| val_loss={va_loss:.4f} dest_mae={va_mae*100:.1f}% 3*_acc={va_acc:.3f} {ds_str} {pr_str}{star}"
+                f"| val_loss={va_loss:.4f} dest_mae={va_mae*100:.1f}% 2*={va_2a:.2f} 3*={va_3a:.2f} {ds_str} {pr_str}{star}"
             )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -511,10 +581,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dirs", type=Path, nargs="+", required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--epochs", type=int, default=35)
-    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--batch-size", type=int, default=48)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--base-ch", type=int, default=32)
+    parser.add_argument("--base-ch", type=int, default=24)
     parser.add_argument("--diag-only", action="store_true")
     parser.add_argument("--allow-val-dirs", action="store_true")
     args = parser.parse_args()
