@@ -196,6 +196,7 @@ def _draw_bottom_panel(
     t_max: float,
     spell_events: list[dict],
     heal_thresh: float = 0.50,
+    burst_dps_thresh: float = 850.0,
 ) -> np.ndarray:
     panel = np.full((height, width, 3), (20, 22, 26), dtype=np.uint8)
     pad_l, pad_r, pad_t, pad_b = 58, 18, 32, 30
@@ -208,33 +209,91 @@ def _draw_bottom_panel(
     sp_cols = {9: (40, 185, 255), 10: (255, 165, 65), 11: (50, 235, 195), 12: (255, 225, 85), 17: (225, 85, 240), 18: (80, 210, 90)}
     sp_lbls = {9: "Tome", 10: "RC", 11: "Heal", 12: "Frz", 17: "Rage", 18: "OG"}
 
-    # --- LEFT CHART: Live Incoming Local DPS (Total / Splash / Eff-DPS) ---
+    # --- LEFT CHART: Gated Damage-Load Integral (Ch 8, exposure_norm [0..1]) + Recommended Heal Zone ---
     lx0, lw = pad_l, half_w - pad_l - pad_r
     ly0, lh = pad_t, height - pad_t - pad_b
     cv2.rectangle(panel, (lx0, ly0), (lx0 + lw, ly0 + lh), (30, 33, 40), -1)
+
+    y_thresh = int(round(ly0 + lh * (1.0 - heal_thresh)))
+    zone_ov = panel.copy()
+    cv2.rectangle(zone_ov, (lx0 + 1, ly0 + 1), (lx0 + lw - 1, y_thresh), (38, 38, 125), -1)
+    panel = cv2.addWeighted(zone_ov, 0.45, panel, 0.55, 0.0)
+
+    # Shaded protection bands: Gold=Warden Tome invulnerable, Green=Active Heal
+    for i in range(len(t_hist)):
+        x1 = _tx(t_hist[i], lx0, lw)
+        x2 = _tx(t_hist[i + 1] if i + 1 < len(t_hist) else t_hist[i] + 0.15, lx0, lw)
+        if tome_hist[i]:
+            cv2.rectangle(panel, (x1, ly0 + 1), (max(x1 + 1, x2), ly0 + lh - 1), (35, 115, 165), -1)
+        elif heal_hist[i]:
+            cv2.rectangle(panel, (x1, ly0 + 1), (max(x1 + 1, x2), ly0 + lh - 1), (45, 115, 70), -1)
+
     cv2.rectangle(panel, (lx0, ly0), (lx0 + lw, ly0 + lh), (72, 78, 90), 1)
     cv2.putText(
         panel,
-        "Incoming Local DPS | Orange=Total | Red Fill=Splash/AoE | Yellow=Eff-DPS",
-        (lx0, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (225, 232, 242), 1, cv2.LINE_AA,
+        "Gated Damage Load (Ch 8, Heal) | Red>=0.50 Heal Zone | Gold=Tome | Green=Heal",
+        (lx0, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (225, 232, 242), 1, cv2.LINE_AA,
     )
 
-    dps_ceil = max(1000.0, float(max(dps_tot_hist, default=0.0)) * 1.15)
-    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-        yy = int(round(ly0 + lh * (1.0 - frac)))
-        cv2.line(panel, (lx0, yy), (lx0 + lw, yy), (46, 50, 58), 1)
-        cv2.putText(panel, f"{int(round(dps_ceil * frac))}", (lx0 - 46, yy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (150, 160, 175), 1)
+    for v_tick in (0.0, 0.25, 0.50, 0.75, 1.0):
+        yy = int(round(ly0 + lh * (1.0 - v_tick)))
+        col_g = (95, 100, 220) if abs(v_tick - heal_thresh) < 1e-3 else (46, 50, 58)
+        cv2.line(panel, (lx0, yy), (lx0 + lw, yy), col_g, 1)
+        cv2.putText(panel, f"{v_tick:.2f}", (lx0 - 44, yy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.37, (150, 160, 175), 1)
+    cv2.putText(panel, "HEAL ZONE (>=0.50)", (lx0 + 8, ly0 + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (145, 155, 255), 1)
+
+    for se in spell_events:
+        st, sl = se["t"], se["slot"]
+        if 0.0 <= st <= t_span and sl in sp_cols:
+            sx = _tx(st, lx0, lw)
+            cv2.line(panel, (sx, ly0), (sx, ly0 + lh), sp_cols[sl], 1)
+            cv2.putText(panel, sp_lbls[sl], (sx + 2, ly0 + lh - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.34, sp_cols[sl], 1)
 
     if len(t_hist) >= 2:
-        pts_spl = [(_tx(t_hist[0], lx0, lw), ly0 + lh)]
+        pts_ld = [
+            (_tx(t_v, lx0, lw), int(round(ly0 + lh * (1.0 - np.clip(lv, 0.0, 1.0)))))
+            for t_v, lv in zip(t_hist, load_hist)
+        ]
+        cv2.polylines(panel, [np.array(pts_ld, np.int32)], False, (255, 235, 95), 2, cv2.LINE_AA)
+
+    cx_l = _tx(cur_t, lx0, lw)
+    cv2.line(panel, (cx_l, ly0), (cx_l, ly0 + lh), (255, 255, 255), 1)
+
+    # --- RIGHT CHART: Instantaneous Total / Splash DPS + Recommended Tome/Rage Burst Peak Zone ---
+    rx0, rw = half_w + pad_l, width - (half_w + pad_l) - pad_r
+    ry0, rh = pad_t, height - pad_t - pad_b
+    cv2.rectangle(panel, (rx0, ry0), (rx0 + rw, ry0 + rh), (30, 33, 40), -1)
+
+    dps_ceil = max(1200.0, float(max(dps_tot_hist, default=0.0)) * 1.15)
+    y_burst = int(round(ry0 + rh * (1.0 - np.clip(burst_dps_thresh / dps_ceil, 0.0, 1.0))))
+    burst_ov = panel.copy()
+    cv2.rectangle(burst_ov, (rx0 + 1, ry0 + 1), (rx0 + rw - 1, y_burst), (35, 80, 130), -1)
+    panel = cv2.addWeighted(burst_ov, 0.42, panel, 0.58, 0.0)
+
+    cv2.rectangle(panel, (rx0, ry0), (rx0 + rw, ry0 + rh), (72, 78, 90), 1)
+    cv2.putText(
+        panel,
+        "Instant DPS (Tome/Rage) | Orange=Total | Red=Splash | Amber Zone>=850 Peak",
+        (rx0, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (225, 232, 242), 1, cv2.LINE_AA,
+    )
+
+    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+        yy = int(round(ry0 + rh * (1.0 - frac)))
+        cv2.line(panel, (rx0, yy), (rx0 + rw, yy), (46, 50, 58), 1)
+        cv2.putText(panel, f"{int(round(dps_ceil * frac))}", (rx0 - 46, yy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (150, 160, 175), 1)
+    cv2.line(panel, (rx0, y_burst), (rx0 + rw, y_burst), (60, 180, 255), 1)
+    cv2.putText(panel, "TOME/RAGE PEAK (>=850 DPS)", (rx0 + 8, ry0 + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.37, (95, 210, 255), 1)
+
+    if len(t_hist) >= 2:
+        pts_spl = [(_tx(t_hist[0], rx0, rw), ry0 + rh)]
         pts_tot = []
         pts_eff = []
         for t_v, dtot, dspl, deff in zip(t_hist, dps_tot_hist, dps_spl_hist, dps_eff_hist):
-            px = _tx(t_v, lx0, lw)
-            pts_tot.append((px, int(round(ly0 + lh * (1.0 - np.clip(dtot / dps_ceil, 0.0, 1.0))))))
-            pts_spl.append((px, int(round(ly0 + lh * (1.0 - np.clip(dspl / dps_ceil, 0.0, 1.0))))))
-            pts_eff.append((px, int(round(ly0 + lh * (1.0 - np.clip(deff / dps_ceil, 0.0, 1.0))))))
-        pts_spl.append((_tx(t_hist[-1], lx0, lw), ly0 + lh))
+            px = _tx(t_v, rx0, rw)
+            pts_tot.append((px, int(round(ry0 + rh * (1.0 - np.clip(dtot / dps_ceil, 0.0, 1.0))))))
+            pts_spl.append((px, int(round(ry0 + rh * (1.0 - np.clip(dspl / dps_ceil, 0.0, 1.0))))))
+            pts_eff.append((px, int(round(ry0 + rh * (1.0 - np.clip(deff / dps_ceil, 0.0, 1.0))))))
+        pts_spl.append((_tx(t_hist[-1], rx0, rw), ry0 + rh))
         ov = panel.copy()
         cv2.fillPoly(ov, [np.array(pts_spl, np.int32)], (45, 50, 195))
         panel = cv2.addWeighted(ov, 0.52, panel, 0.48, 0.0)
@@ -245,60 +304,9 @@ def _draw_bottom_panel(
     for se in spell_events:
         st, sl = se["t"], se["slot"]
         if 0.0 <= st <= t_span and sl in sp_cols:
-            sx = _tx(st, lx0, lw)
-            cv2.line(panel, (sx, ly0), (sx, ly0 + lh), sp_cols[sl], 1)
-            cv2.putText(panel, sp_lbls[sl], (sx + 2, ly0 + 12), cv2.FONT_HERSHEY_SIMPLEX, 0.34, sp_cols[sl], 1)
-
-    cx_l = _tx(cur_t, lx0, lw)
-    cv2.line(panel, (cx_l, ly0), (cx_l, ly0 + lh), (255, 255, 255), 1)
-
-    # --- RIGHT CHART: Leaky Damage-Load Integral (Ch 8, [0..1]) + Recommended Heal Zone ---
-    rx0, rw = half_w + pad_l, width - (half_w + pad_l) - pad_r
-    ry0, rh = pad_t, height - pad_t - pad_b
-    cv2.rectangle(panel, (rx0, ry0), (rx0 + rw, ry0 + rh), (30, 33, 40), -1)
-
-    # Shaded Recommended Heal Zone (>= 0.50) at top of chart
-    y_thresh = int(round(ry0 + rh * (1.0 - heal_thresh)))
-    zone_ov = panel.copy()
-    cv2.rectangle(zone_ov, (rx0 + 1, ry0 + 1), (rx0 + rw - 1, y_thresh), (38, 38, 125), -1)
-    panel = cv2.addWeighted(zone_ov, 0.45, panel, 0.55, 0.0)
-
-    # Shaded protection bands: Gold=Warden Tome invulnerable, Yellow-Green=Active Heal
-    for i in range(len(t_hist)):
-        x1 = _tx(t_hist[i], rx0, rw)
-        x2 = _tx(t_hist[i + 1] if i + 1 < len(t_hist) else t_hist[i] + 0.15, rx0, rw)
-        if tome_hist[i]:
-            cv2.rectangle(panel, (x1, ry0 + 1), (max(x1 + 1, x2), ry0 + rh - 1), (35, 115, 165), -1)
-        elif heal_hist[i]:
-            cv2.rectangle(panel, (x1, ry0 + 1), (max(x1 + 1, x2), ry0 + rh - 1), (45, 115, 70), -1)
-
-    cv2.rectangle(panel, (rx0, ry0), (rx0 + rw, ry0 + rh), (72, 78, 90), 1)
-    cv2.putText(
-        panel,
-        "Damage-Load Integral (Ch 8) | Red Zone>=0.50 Heal | Gold=Tome | Green=Heal",
-        (rx0, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (225, 232, 242), 1, cv2.LINE_AA,
-    )
-
-    for v_tick in (0.0, 0.25, 0.50, 0.75, 1.0):
-        yy = int(round(ry0 + rh * (1.0 - v_tick)))
-        col_g = (90, 95, 210) if abs(v_tick - heal_thresh) < 1e-3 else (46, 50, 58)
-        cv2.line(panel, (rx0, yy), (rx0 + rw, yy), col_g, 1)
-        cv2.putText(panel, f"{v_tick:.2f}", (rx0 - 44, yy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.37, (150, 160, 175), 1)
-    cv2.putText(panel, "HEAL ZONE (>=0.50)", (rx0 + 8, ry0 + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (140, 150, 255), 1)
-
-    for se in spell_events:
-        st, sl = se["t"], se["slot"]
-        if 0.0 <= st <= t_span and sl in sp_cols:
             sx = _tx(st, rx0, rw)
             cv2.line(panel, (sx, ry0), (sx, ry0 + rh), sp_cols[sl], 1)
-            cv2.putText(panel, sp_lbls[sl], (sx + 2, ry0 + rh - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.34, sp_cols[sl], 1)
-
-    if len(t_hist) >= 2:
-        pts_ld = [
-            (_tx(t_v, rx0, rw), int(round(ry0 + rh * (1.0 - np.clip(lv, 0.0, 1.0)))))
-            for t_v, lv in zip(t_hist, load_hist)
-        ]
-        cv2.polylines(panel, [np.array(pts_ld, np.int32)], False, (255, 235, 95), 2, cv2.LINE_AA)
+            cv2.putText(panel, sp_lbls[sl], (sx + 2, ry0 + 12), cv2.FONT_HERSHEY_SIMPLEX, 0.34, sp_cols[sl], 1)
 
     cx_r = _tx(cur_t, rx0, rw)
     cv2.line(panel, (cx_r, ry0), (cx_r, ry0 + rh), (255, 255, 255), 1)
@@ -458,6 +466,26 @@ def render_audit_video(ep_dir: Path, out_mp4: Path, *, max_seconds: float = 65.0
             active_spells=active_spells,
             warden_tome_active=warden_tome_active,
         )
+
+        # 0. Draw live Town Hall 9.0-tile Overgrowth exclusion dashed circle (auto-lifts once TH falls!)
+        th_b = next((b for b in encoder.buildings if b.is_town_hall and b.alive), None)
+        if th_b is not None:
+            th_c, th_r = float(th_b.tile[0]), float(th_b.tile[1])
+            n_seg = 64
+            ring_pts = [
+                tuple(np.rint(encoder.tile_to_viewport(
+                    (th_c + 9.0 * math.cos(2.0 * math.pi * k / n_seg), th_r + 9.0 * math.sin(2.0 * math.pi * k / n_seg)),
+                    transform=tr,
+                )).astype(int))
+                for k in range(n_seg + 1)
+            ]
+            for k in range(0, n_seg, 2):
+                cv2.line(vis, ring_pts[k], ring_pts[k + 1], (75, 235, 255), 2, cv2.LINE_AA)
+            th_vp = tuple(np.rint(encoder.tile_to_viewport((th_c, th_r), transform=tr)).astype(int))
+            cv2.drawMarker(vis, th_vp, (75, 235, 255), cv2.MARKER_DIAMOND, 12, 2)
+            lbl_pt = ring_pts[n_seg * 3 // 4]
+            cv2.putText(vis, "OG NO-TH (9t)", (lbl_pt[0] - 46, max(135, lbl_pt[1] - 8)), font, 0.44, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(vis, "OG NO-TH (9t)", (lbl_pt[0] - 46, max(135, lbl_pt[1] - 8)), font, 0.44, (75, 235, 255), 1, cv2.LINE_AA)
 
         # 1. Draw active spell rings on battlefield (Heal=gold, Freeze=cyan, Overgrowth=green)
         for sp in active_spells:

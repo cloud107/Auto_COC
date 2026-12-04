@@ -62,8 +62,17 @@ def compute_action_masks(
     hero_states: list[int],
     deployable_mask: np.ndarray,
     selected_slot: int | None = None,
+    *,
+    th_channel: np.ndarray | None = None,
+    overgrowth_th_exclusion_radius: float = 9.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute legal slot mask (17,) and spatial grid mask (44, 44) for BC/RL compatibility."""
+    """Compute legal slot mask (19,) and spatial grid mask (44, 44) for BC/RL compatibility.
+
+    TH19 Overgrowth safety rule: when `selected_slot == 18` (overgrowth_spell) and the Town Hall is still
+    alive (`th_channel.max() > 0.25`), mask out all grid cells within `<= 9.0` tiles of the Town Hall center
+    (7-tile Overgrowth radius + 2-tile TH half-width) so Overgrowth can NEVER seal off the TH for 26s and
+    force a 1-star bypass. Automatically lifts once the Town Hall is destroyed!
+    """
     slot_mask = np.zeros(NUM_SLOTS + 1, dtype=bool)
     slot_mask[0] = True  # No-Op is always legal
     hero_slot_order = (7, 8, 9, 10)
@@ -77,6 +86,17 @@ def compute_action_masks(
 
     if selected_slot is None or selected_slot == 0 or selected_slot in SPELL_SLOTS:
         grid_mask = np.ones((GRID_SIZE, GRID_SIZE), dtype=bool)
+        if (
+            selected_slot == SLOTS["overgrowth_spell"]
+            and th_channel is not None
+            and float(th_channel.max()) > 0.25
+        ):
+            # Locate live Town Hall center from spatial[0] Gaussian peak
+            r_th, c_th = np.unravel_index(int(np.argmax(th_channel)), th_channel.shape)
+            th_c, th_r = float(c_th) + 0.5, float(r_th) + 0.5
+            yy, xx = np.mgrid[:GRID_SIZE, :GRID_SIZE]
+            dist_sq = (xx.astype(np.float32) + 0.5 - th_c) ** 2 + (yy.astype(np.float32) + 0.5 - th_r) ** 2
+            grid_mask[dist_sq <= (overgrowth_th_exclusion_radius ** 2)] = False
     else:
         grid_mask = deployable_mask >= 0.5
     return slot_mask, grid_mask
@@ -517,7 +537,7 @@ class PotentialFieldFSM:
         # Drain queued opening / main-push taps one per tick
         if self.pending_queue:
             slot, cell, reason = self.pending_queue.pop(0)
-            _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], slot)
+            _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], slot, th_channel=spatial[0])
             if slot_mask[slot] and gmask[cell[1], cell[0]]:
                 return FactorizedAction(slot, cell, "deploy", reason, self.phase, slot_mask, gmask)
             return noop(f"skipped_illegal_{reason}")
@@ -966,7 +986,7 @@ class PotentialFieldFSM:
                         if min_range_margin <= 3.5:
                             gx = int(np.clip(round(float(best_cand[0])), 2, GRID_SIZE - 3))
                             gy = int(np.clip(round(float(best_cand[1])), 2, GRID_SIZE - 3))
-                            _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], og_slot)
+                            _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], og_slot, th_channel=spatial[0])
                             self.record_spell(now, og_slot, (gx, gy))
                             return FactorizedAction(
                                 og_slot, (gx, gy), "spell", f"{og_reason}_n{best_cnt}", self.phase, slot_mask, gmask

@@ -137,7 +137,7 @@ class Stage2PolicyAgent:
         slot_mask_t = torch.from_numpy(sm_use[None, ...]).to(self.device)
 
         def grid_mask_fn(chosen_slot: int) -> torch.Tensor:
-            _, gm = compute_action_masks(card_counts, hero_states, spatial[7], chosen_slot)
+            _, gm = compute_action_masks(card_counts, hero_states, spatial[7], chosen_slot, th_channel=spatial[0])
             return torch.from_numpy(gm[None, ...]).to(self.device)
 
         slot, grid, prob, val_est = self.model.act(
@@ -180,6 +180,6 @@ class Stage2PolicyAgent:
             )
         if slot in HERO_SLOTS:
             return FactorizedAction(slot, None, "hero_ability", f"stage2_hero_p={prob:.2f}_v={val_est:.2f}", phase, slot_mask, None)
-        _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], slot)
+        _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], slot, th_channel=spatial[0])
         kind = "spell" if slot in SPELL_SLOTS else "deploy"
         return FactorizedAction(slot, grid, kind, f"stage2_{kind}_p={prob:.2f}_v={val_est:.2f}", phase, slot_mask, gmask)
