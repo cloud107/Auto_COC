@@ -601,9 +601,10 @@ def enumerate_72_candidates(
             # Keep main_line strictly centered between both corners ([min_c+12, max_c-12]) so it never clips a flank
             target_center_c = float(np.clip(th_cc, min_c + 12.0, max_c - 12.0))
             center_can = _nearest_legal(south_cells, (target_center_c, float(max_r)))
+            # Spread default Miner line 12 tiles wide (-6,-2,+2,+6) so Miners clear wide outer rims rapidly
             main_line_can = [
                 min(south_cells, key=lambda cell: abs(cell[0] - (center_can[0] + off)))
-                for off in (-2, -1, 1, 2)
+                for off in (-6, -2, 2, 6)
             ]
 
             # ALL 3 Dragon shifts sit on the West adjacent edge (past SW corner -> rides outer flank!)

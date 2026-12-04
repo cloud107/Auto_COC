@@ -751,14 +751,16 @@ def run_stage1(adb, args):
         main_line_now = retarget["main_line"]
         core_line_now = retarget.get("core_line", main_line_now[1:3])
         center_now = retarget["center"]
-        # Spread 4 Miner squads across ALL surviving outer buildings + 0.65s head-start so outer trash melts
-        # simultaneously before Warden + Druids + Hogs + RC charge tightly through the center together!
+        miner_pause_s = float(retarget.get("miner_headstart_s", 1.35))
+        # Spread 4 Miner squads across ALL surviving outer buildings + drop Grand Warden immediately for aura,
+        # then pause dynamically (0.9..2.2s) so Miners chew through the outer rim before Druids + Hogs + RC
+        # jump in — preventing Hogs from racing ahead into core fire alone!
         main_stage["commands"] = [
             {
                 "unit": u,
                 "slot": CARDS[u],
                 "points": [tile_to_screen(c, deploy=True) for c in cells],
-                **({"pause_after": 0.65} if u == "miner_squad" else {}),
+                **({"pause_after": miner_pause_s} if u == "grand_warden" else {}),
             }
             for u, cells in (
                 ("miner_squad", main_line_now),
@@ -769,12 +771,17 @@ def run_stage1(adb, args):
             )
         ]
         print(
-            f"[MAIN] Retargeted main_wave onto {len(retarget['outer_targets'])} surviving outer buildings: "
+            f"[MAIN] Retargeted main_wave onto {len(retarget['outer_targets'])} surviving outer buildings "
+            f"(span={retarget.get('rim_span', 0.0)}t, headstart={miner_pause_s:.2f}s): "
             f"miner_line={main_line_now} core_line={core_line_now} center={center_now}",
             flush=True,
         )
     else:
         center_now = plan["center"]
+        # Even without retargeting, give fanned Miners + Warden a 1.1s head-start before Hogs jump in
+        for cmd in main_stage["commands"]:
+            if cmd["unit"] == "grand_warden":
+                cmd["pause_after"] = 1.10
     persist()
 
     fsm = PotentialFieldFSM(

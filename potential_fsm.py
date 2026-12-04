@@ -323,20 +323,20 @@ def retarget_main_line_to_outer_buildings(
 
     # Flexible multi-point Miner sweep:
     # - Few/tight outer buildings (<= 3.5t span): keep 4 taps tight right on them.
-    # - Many outer buildings across a wide rim: fan the 4 Miner squads across the surviving building quantiles
-    #   (up to 16 tiles wide!) so ALL surviving outer buildings get cleared simultaneously in ~2s instead of
-    #   bunching at 1 point and walking sideways!
-    raw_lo = max(lo_ax, min(ax_vals), med_ax - 8.0)
-    raw_hi = min(hi_ax, max(ax_vals), med_ax + 8.0)
-    if raw_hi - raw_lo < 3.5:
-        target_axes = [med_ax - 1.5, med_ax - 0.5, med_ax + 0.5, med_ax + 1.5]
+    # - Wide outer rim (especially when BOTH Dragon & Queen wrap onto the side flanks): fan the 4 Miner
+    #   squads up to 22 tiles wide (+/- 11t) across ALL surviving outer buildings so they clear the full
+    #   rim simultaneously instead of lingering outside while Hogs rush into core fire alone!
+    raw_lo = max(lo_ax, min(ax_vals), med_ax - 11.0)
+    raw_hi = min(hi_ax, max(ax_vals), med_ax + 11.0)
+    rim_span = max(0.0, raw_hi - raw_lo)
+    if rim_span < 3.5:
+        target_axes = [med_ax - 2.0, med_ax - 0.7, med_ax + 0.7, med_ax + 2.0]
     else:
         clamped_vals = [float(np.clip(v, raw_lo, raw_hi)) for v in ax_vals]
         q_axes = [float(v) for v in np.quantile(clamped_vals, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0])]
-        # Guarantee minimum 2.0-tile spacing between taps when rim is wide so squads don't stack on one tile
-        if q_axes[-1] - q_axes[0] >= 6.0:
+        if q_axes[-1] - q_axes[0] >= 5.0:
             lin_axes = [float(v) for v in np.linspace(raw_lo, raw_hi, 4)]
-            target_axes = [0.65 * q + 0.35 * l for q, l in zip(q_axes, lin_axes)]
+            target_axes = [0.55 * q + 0.45 * l for q, l in zip(q_axes, lin_axes)]
         else:
             target_axes = q_axes
 
@@ -345,17 +345,22 @@ def retarget_main_line_to_outer_buildings(
         for tax in target_axes
     ]
     new_center = min(side_cells, key=lambda cell: abs(cell[axis] - med_ax))
-    # Keep Hogs + Druids tightly focused near center (+/- 1.5t) so they stay unified under Grand Warden's aura!
+    # Keep Hogs + Druids focused near center (+/- 2.0t) so they stay unified under Grand Warden's aura!
     core_line = [
-        min(side_cells, key=lambda cell: abs(cell[axis] - (med_ax - 1.5))),
-        min(side_cells, key=lambda cell: abs(cell[axis] - (med_ax + 1.5))),
+        min(side_cells, key=lambda cell: abs(cell[axis] - (med_ax - 2.0))),
+        min(side_cells, key=lambda cell: abs(cell[axis] - (med_ax + 2.0))),
     ]
+    # Dynamic Miner head-start before dropping Hogs/Druids/RC: wider/denser surviving outer rim needs
+    # 1.2..2.2s so Miners finish chewing the outer layer and enter the core synchronized with Hogs!
+    miner_headstart_s = round(float(np.clip(0.85 + 0.14 * len(rim) + 0.04 * rim_span, 0.9, 2.2)), 2)
 
     return {
         "main_line": new_main_line,
         "core_line": core_line,
         "center": new_center,
         "retargeted": True,
+        "rim_span": round(rim_span, 1),
+        "miner_headstart_s": miner_headstart_s,
         "outer_targets": [
             {
                 "name": item[2].name,
