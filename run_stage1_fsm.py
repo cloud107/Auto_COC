@@ -706,6 +706,7 @@ def run_stage1(adb, args):
         unknown_since = None
         warden_zero_since: float | None = None
         rc_zero_since: float | None = None
+        warden_tome_until: float = -99.0
         last_revive_attempt_at = -99.0
         revive_pending_hero: int | None = None
         revive_attempts = 0
@@ -864,6 +865,8 @@ def run_stage1(adb, args):
                 active_spells=fsm.active_spells,
                 card_counts=card_counts,
                 hero_states=hero_states,
+                live_guardian_tile=live_guardian_tile,
+                warden_tome_active=(elapsed_main <= warden_tome_until),
             )
             if guardian_tracker is not None and not guardian_tracker.alive and encoder.guardian is not None:
                 encoder.guardian.alive = False
@@ -946,20 +949,26 @@ def run_stage1(adb, args):
                     active_spells=pre_active_spells,
                     hero_hps=hero_hps,
                 )
-            # Record compact live main-army HP telemetry (always active, even with --no-record-bc)
+            # Record compact live main-army damage-load & DPS telemetry (always active, even with --no-record-bc)
             if (elapsed_main - last_hp_trace_t) >= 0.20 or act.slot != 0:
                 last_hp_trace_t = elapsed_main
-                hm = groups[0].get("hp_mass", {}) if groups else {}
-                bc = hm.get("bar_counts", {})
+                ds_info = state.get("damage_state", {})
+                dl_val = float(state.get("damage_load", 0.0))
                 raw_army_mass = float(state["spatial"][4].sum())
                 dest_est = float(np.clip(state["global"][1], 0.0, 1.0))
                 army_mass_raw.append(raw_army_mass)
                 army_hp_trace.append({
                     "t": round(float(elapsed_main), 2),
-                    "hurt_ratio": round(float(hm.get("hurt_ratio", 0.0)), 3),
-                    "green": round(float(bc.get("green", 0.0)), 2),
-                    "yellow": round(float(bc.get("yellow", 0.0)), 2),
-                    "red": round(float(bc.get("red", 0.0)), 2),
+                    "hurt_ratio": round(dl_val, 3),
+                    "damage_load": round(dl_val, 3),
+                    "total_dps": float(ds_info.get("total_dps", 0.0)),
+                    "splash_dps": float(ds_info.get("splash_dps", 0.0)),
+                    "eff_dps": float(ds_info.get("eff_dps", 0.0)),
+                    "under_heal": bool(ds_info.get("under_heal", False)),
+                    "under_tome": bool(ds_info.get("under_tome", False)),
+                    "green": len(groups[0].get("bars", [])) if groups else 0,
+                    "yellow": 0,
+                    "red": 0,
                     "army_ratio": None,
                     "destruction": round(dest_est, 3),
                 })
@@ -981,6 +990,7 @@ def run_stage1(adb, args):
                             hero_states[1] = 2
                         elif act.slot == SLOTS["grand_warden"]:
                             hero_states[2] = 2
+                            warden_tome_until = elapsed_main + 8.0
                         elif act.slot == SLOTS["royal_champion"]:
                             hero_states[3] = 2
                     elif act.kind == "revive_hud" and act.grid is not None:

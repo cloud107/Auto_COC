@@ -465,6 +465,111 @@ def estimate_army_incoming_dps(
     }
 
 
+class ArmyDamageLoadTracker:
+    """Smooth 4.5s leaky integral of effective incoming DPS (virtual damage load in [0, 1]) for Ch 8.
+
+    Replaces noisy single-frame troop HP bar reading with a burrow-immune, explosion-immune physical model:
+      - Effective swarm DPS: `eff_dps = splash_dps + 0.35 * single_dps` (AoE/splash weighted dominant).
+      - Normal exposure: 4.5s leaky integration of `max(0, eff_dps - free_dps) / dps_ref` into `[0, 1]`.
+      - Grand Warden Eternal Tome (`warden_tome_active=True`): army is invulnerable -> rapid decay (`tau=1.0s`).
+      - Active Healing Spell coverage (`under_heal=True`): subtracts Heal mitigation & rapidly decays (`tau=1.6s`),
+        naturally preventing back-to-back double-Heal stacking and Tome+Heal overlap!
+    """
+
+    def __init__(
+        self,
+        *,
+        tau_s: float = 4.5,
+        free_dps: float = 80.0,
+        dps_ref: float = 620.0,
+        single_weight: float = 0.35,
+        heal_offset_dps: float = 700.0,
+        heal_rec_threshold: float = 0.50,
+    ):
+        self.tau_s = float(tau_s)
+        self.free_dps = float(free_dps)
+        self.dps_ref = float(dps_ref)
+        self.single_weight = float(single_weight)
+        self.heal_offset_dps = float(heal_offset_dps)
+        self.heal_rec_threshold = float(heal_rec_threshold)
+        self.load: float = 0.0
+        self.last_t: float | None = None
+
+    @staticmethod
+    def _is_under_heal(army_tile, active_spells: list[dict] | None, now: float) -> bool:
+        if army_tile is None or not active_spells:
+            return False
+        ax, ay = float(army_tile[0]), float(army_tile[1])
+        for sp in active_spells:
+            if int(sp.get("slot", 0)) != 11:
+                continue
+            if float(sp.get("end", 0.0)) <= now:
+                continue
+            st = sp.get("tile")
+            rad = float(sp.get("radius", 5.0))
+            if st is not None and math.hypot(ax - float(st[0]), ay - float(st[1])) <= rad + 1.2:
+                return True
+        return False
+
+    def update(
+        self,
+        now: float,
+        dps_info: dict,
+        *,
+        army_tile=None,
+        active_spells: list[dict] | None = None,
+        warden_tome_active: bool = False,
+    ) -> dict:
+        total_dps = float(dps_info.get("total_dps", 0.0))
+        splash_dps = float(dps_info.get("splash_dps", 0.0))
+        single_dps = max(0.0, total_dps - splash_dps)
+        eff_dps = splash_dps + self.single_weight * single_dps
+        under_heal = self._is_under_heal(army_tile, active_spells, now)
+
+        dt = 0.0 if self.last_t is None else float(np.clip(now - self.last_t, 0.0, 0.50))
+        self.last_t = float(now)
+
+        if dt > 0.0:
+            if warden_tome_active:
+                # Invulnerable under Eternal Tome: zero damage intake + rapid reset
+                self.load *= math.exp(-dt / 1.0)
+            elif under_heal:
+                # Active Healing Spell restores pack HP & strongly suppresses damage load
+                net_dps = max(0.0, eff_dps - self.heal_offset_dps)
+                target = min(0.45, net_dps / 900.0)
+                alpha_h = 1.0 - math.exp(-dt / 1.6)
+                self.load = float(np.clip(self.load + alpha_h * (target - self.load), 0.0, 1.0))
+            else:
+                drive = max(0.0, eff_dps - self.free_dps) / max(1.0, self.dps_ref)
+                target = min(1.35, drive)
+                alpha = 1.0 - math.exp(-dt / max(0.5, self.tau_s))
+                self.load = float(np.clip(self.load + alpha * (target - self.load), 0.0, 1.0))
+
+        heal_rec = (not warden_tome_active) and (not under_heal) and (self.load >= self.heal_rec_threshold)
+        if warden_tome_active:
+            status = "INVULN_TOME"
+        elif under_heal:
+            status = "UNDER_HEAL"
+        elif heal_rec:
+            status = "HEAL_RECOMMENDED"
+        elif self.load >= 0.25:
+            status = "MODERATE_FIRE"
+        else:
+            status = "SAFE_LOW_FIRE"
+
+        return {
+            "damage_load": round(self.load, 3),
+            "eff_dps": round(eff_dps, 1),
+            "total_dps": round(total_dps, 1),
+            "splash_dps": round(splash_dps, 1),
+            "single_dps": round(single_dps, 1),
+            "under_heal": under_heal,
+            "under_tome": bool(warden_tome_active),
+            "heal_recommended": heal_rec,
+            "status": status,
+        }
+
+
 class BattlefieldGridEncoder:
     """Maintain alive defense map and encode 10Hz perception into (S_spatial, S_global)."""
 
@@ -505,6 +610,7 @@ class BattlefieldGridEncoder:
         yy, xx = np.mgrid[:GRID_SIZE, :GRID_SIZE]
         self._gx = xx.astype(np.float32) + 0.5
         self._gy = yy.astype(np.float32) + 0.5
+        self.damage_tracker = ArmyDamageLoadTracker()
 
     def _init_non_defense_buildings(self, norm_pre, reference_gray):
         """Detect non-defense buildings inside the red border with zero manual labels (strips grass, walls, & YOLO boxes)."""
@@ -817,6 +923,8 @@ class BattlefieldGridEncoder:
         card_counts: dict[int, int] | None = None,
         hero_states: list[int] | None = None,
         destruction_pct: float | None = None,
+        live_guardian_tile=None,
+        warden_tome_active: bool = False,
     ) -> dict:
         """Build S_spatial (8, 44, 44) and S_global (D,) for the current 10Hz decision tick."""
         t_track = float(clock_now) if clock_now is not None else float(now)
@@ -925,14 +1033,26 @@ class BattlefieldGridEncoder:
         heroes_vec = [float(h) / 2.0 for h in (hero_states or [0, 0, 0, 0])[:4]]
         global_vec = np.array([min(1.0, now / 180.0), destruction_est, *counts_vec, *heroes_vec], dtype=np.float32)
 
+        g_tile_eff = (
+            live_guardian_tile
+            if live_guardian_tile is not None
+            else (self.guardian.tile if (self.guardian is not None and self.guardian.alive) else None)
+        )
         incoming_dps = estimate_army_incoming_dps(
             self.buildings,
             army_tile,
             active_spells=active_spells,
             now=now,
-            live_guardian_tile=(self.guardian.tile if (self.guardian is not None and self.guardian.alive) else None),
+            live_guardian_tile=g_tile_eff,
             guardian_name=(self.guardian.name if self.guardian is not None else None),
             guardian_alive=bool(self.guardian is not None and self.guardian.alive),
+        )
+        damage_state = self.damage_tracker.update(
+            now,
+            incoming_dps,
+            army_tile=army_tile,
+            active_spells=active_spells,
+            warden_tome_active=warden_tome_active,
         )
 
         return {
@@ -946,6 +1066,8 @@ class BattlefieldGridEncoder:
             "alive_buildings": [b for b in self.buildings if b.alive],
             "alive_non_defense": [nb for nb in self.non_defense_buildings if nb.alive],
             "incoming_dps": incoming_dps,
+            "damage_load": damage_state["damage_load"],
+            "damage_state": damage_state,
         }
 
 
@@ -1314,12 +1436,12 @@ class TrajectoryRecorder:
         self.spatials.append(state["spatial"].astype(np.float16))
         self.globals.append(state["global"].astype(np.float32))
         extra = np.zeros((5, GRID_SIZE, GRID_SIZE), dtype=np.float32)
-        # Extra Ch 0: Weighted army hurt heat (length-inverse hurt_ratio at army_tile)
-        if state.get("army_tile") is not None and army_groups:
-            hm = army_groups[0].get("hp_mass", {})
-            hr = float(hm.get("hurt_ratio", 0.0))
-            if hr > 0.0:
-                self._splat(extra[0], state["army_tile"], sigma=2.0, weight=hr)
+        # Extra Ch 0 (Ch 8 of S_map): Normalized leaky incoming-DPS damage load [0, 1] at army_tile
+        # (replaces noisy single-frame HP bar hurt_ratio; burrow-immune & pauses under Tome/Heal!)
+        if state.get("army_tile") is not None:
+            dl = float(state.get("damage_load", 0.0))
+            if dl > 0.0:
+                self._splat(extra[0], state["army_tile"], sigma=2.0, weight=dl)
         # Extra Ch 1: Live tracked Guardian position
         g_tile = live_guardian_tile
         if g_tile is None and state.get("guardian") is not None and state["guardian"].alive:

@@ -721,35 +721,18 @@ class HealingWaveTracker:
 
         age = (now - self.army_bar_seen) if self.army_bar_seen is not None else (now - self.deployed_at)
         uncertainty = float(2 * np.sqrt(np.linalg.eigvalsh(self.army_kf.cov[:2, :2])[-1]))
-        hp_mass = measure_cluster_hp_mass(
-            frame, pre_aligned, self.army_kf.state[:2], self.army_radius, include_detail=True
-        )
-        if hp_mass["hp_valid"]:
-            self.last_valid_hurt = float(hp_mass["hurt_ratio"])
-            self.last_valid_hp_pct = hp_mass["est_hp_pct"]
-            self.last_valid_hp_t = float(now)
-            self.last_valid_bars = float(hp_mass["valid_bars"])
-            hurt_age_s = 0.0
-            hp_conf = 1.0
-            effective_hurt = self.last_valid_hurt
-            hp_status = "HEALTHY" if self.last_valid_hurt < 0.12 else "DAMAGED"
-        else:
-            if self.last_valid_hp_t is not None:
-                hurt_age_s = max(0.0, float(now) - self.last_valid_hp_t)
-                hp_conf = math.exp(-hurt_age_s / 2.0) if hurt_age_s <= 4.0 else 0.0
-                effective_hurt = self.last_valid_hurt * hp_conf
-                hp_status = "BURROWED_OR_OCCLUDED"
-            else:
-                hurt_age_s = 99.0
-                hp_conf = 0.0
-                effective_hurt = 0.0
-                hp_status = "UNSEEN"
-        hp_mass["hurt_age_s"] = round(hurt_age_s, 2)
-        hp_mass["hp_conf"] = round(hp_conf, 3)
-        hp_mass["last_valid_hurt"] = round(self.last_valid_hurt, 3)
-        hp_mass["last_valid_hp_pct"] = self.last_valid_hp_pct
-        hp_mass["effective_hurt"] = round(effective_hurt, 3)
-        hp_mass["hp_status"] = hp_status
+        # Green troop bars are now used strictly for army cluster localization (Ch 4);
+        # virtual damage load (Ch 8) is computed cleanly from live incoming DPS in `BattlefieldGridEncoder`.
+        n_loc = len(selected_bars)
+        hp_mass = {
+            "green_mass": float(n_loc) * 65.0,
+            "yellow_mass": 0.0,
+            "red_mass": 0.0,
+            "hurt_mass": 0.0,
+            "hurt_ratio": 0.0,
+            "bar_counts": {"green": n_loc, "yellow": 0, "red": 0},
+            "loc_bars": n_loc,
+        }
         group = {
             "id": 1,
             "center": self.army_kf.state[:2].tolist(),
