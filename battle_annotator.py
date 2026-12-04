@@ -132,8 +132,10 @@ def draw_opening_yolo(pre_bgr: np.ndarray, layout: dict, plan: dict, encoder, gu
     cv2.rectangle(vis, (12, 38), (980, 108), (20, 20, 20), -1)
     g_txt = f"{guardian.name} @ [{guardian.tile[0]:.1f},{guardian.tile[1]:.1f}]" if guardian is not None else "None"
     fs_txt = f"  |  Firespitter cones: {', '.join(fs_summary)}" if fs_summary else ""
+    sc_val = plan.get("score", plan.get("nn_score", plan.get("explore_score", 0.0)))
+    cid_txt = f" #{plan['candidate_id']}" if plan.get("candidate_id") is not None else ""
     line1 = (
-        f"OPENING YOLO & 44x44 PLAN  |  Side: {plan['side']} (score={plan['score']})"
+        f"OPENING YOLO & 44x44 PLAN  |  Side: {plan['side']}{cid_txt} (score={sc_val})"
         f"  |  Def: {len(encoder.buildings)} NonDef: {len(getattr(encoder, 'non_defense_buildings', []))}"
     )
     line2 = f"Guardian: {g_txt}{fs_txt}"

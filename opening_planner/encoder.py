@@ -567,6 +567,7 @@ def enumerate_24_candidates(
                     "center": center_w,
                     "main_line": main_line_w,
                     "dist_th": round(dist_th, 2),
+                    "score": round(dist_th, 2),
                 })
 
     candidates.sort(key=lambda item: item["candidate_id"])

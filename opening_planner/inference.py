@@ -157,7 +157,8 @@ def pick_diverse_exploration_candidate(
         explore_score = prior - 2.0 * n_v - 0.85 * sw_visits - 0.35 * side_visits
         item = dict(cand)
         item["explore_score"] = round(explore_score, 4)
-        item["prior_score"] = round(prior, 4)
+        item["prior_score"] = round(prior_score := prior, 4)
+        item["score"] = round(-explore_score, 4)
         scored.append(item)
 
     scored.sort(key=lambda x: x["explore_score"], reverse=True)
