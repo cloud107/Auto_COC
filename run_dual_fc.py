@@ -349,6 +349,10 @@ def main() -> None:
     parser.add_argument("--save-clean-frames", action="store_true", help="Save clean unannotated frames")
     parser.add_argument("--stage2-policy", type=Path, default=None, help="Optional Stage 2 checkpoint .pt")
     parser.add_argument("--stage2-temp", type=float, default=0.0)
+    parser.add_argument("--opening-planner", type=Path, default=None, help="Optional Stage 1 OpeningPlannerNet .pt checkpoint (24-choose-1)")
+    parser.add_argument("--opening-temp", type=float, default=0.0, help="Opening planner sampling temperature (0.0=greedy)")
+    parser.add_argument("--opening-explore", choices=("none", "diverse", "ucb"), default="none", help="Opening exploration mode for paired A/B collection")
+    parser.add_argument("--opening-history-dirs", type=Path, nargs="*", default=[], help="Past run dirs whose visited candidate_ids count toward exploration diversity")
     parser.add_argument("--chat-mode", choices=("clan", "group"), default="clan", help="Friendly Challenge chat drawer mode")
     parser.add_argument("--defender-accounts", default="", help="Optional comma-separated Defender training accounts to cycle (e.g. A,B)")
     parser.add_argument("--device", default="auto")
@@ -381,6 +385,42 @@ def main() -> None:
     results: list[dict] = []
     total = len(accounts) * len(layouts) * args.rounds
     ep_num = 0
+
+    # Track per-(account, layout) visited opening candidate IDs across past history dirs + current batch
+    opening_visits: dict[tuple[str | None, int], dict[int, int]] = {}
+    if args.opening_explore != "none":
+        from opening_planner.encoder import (
+            infer_dragon_shift_from_plan,
+            infer_wing_swap_from_plan,
+            spec_to_candidate_id,
+        )
+        for hdir in [*(args.opening_history_dirs or []), args.out_root]:
+            if not hdir.exists():
+                continue
+            for rj_path in hdir.rglob("run.json"):
+                try:
+                    name = rj_path.parent.name
+                    rj_data = json.loads(rj_path.read_text(encoding="utf-8"))
+                    pl = rj_data.get("plan") or {}
+                    if not pl.get("side"):
+                        continue
+                    cid = pl.get("candidate_id")
+                    if cid is None:
+                        ws = infer_wing_swap_from_plan(pl)
+                        ds = infer_dragon_shift_from_plan(pl)
+                        cid = spec_to_candidate_id(str(pl["side"]), ws, ds)
+                    h_acc = None
+                    if name.startswith("acc") and "-layout-" in name:
+                        h_acc = name.split("-layout-")[0][3:].upper()
+                    if "layout-" in name:
+                        h_slot = int(name.split("layout-")[1].split("-")[0])
+                    else:
+                        continue
+                    bucket = opening_visits.setdefault((h_acc, h_slot), {})
+                    bucket[int(cid)] = bucket.get(int(cid), 0) + 1
+                except Exception:
+                    continue
+        print(f"[DUAL-FC] Loaded opening visit history for {len(opening_visits)} (account, layout) bases", flush=True)
 
     for rnd in range(1, args.rounds + 1):
         for acc in accounts:
@@ -443,6 +483,16 @@ def main() -> None:
                     cmd.append("--no-record-video")
                 if args.stage2_policy:
                     cmd.extend(["--stage2-policy", str(args.stage2_policy), "--stage2-temp", str(args.stage2_temp)])
+                if args.opening_planner:
+                    cmd.extend(["--opening-planner", str(args.opening_planner), "--opening-temp", str(args.opening_temp)])
+                if args.opening_explore != "none":
+                    cmd.extend(["--opening-explore", args.opening_explore, "--opening-round", str(rnd)])
+                    visits_for_base = opening_visits.get((acc, slot), {})
+                    if visits_for_base:
+                        ep_dir.mkdir(parents=True, exist_ok=True)
+                        vpath = ep_dir / "_opening_visits.json"
+                        vpath.write_text(json.dumps({str(k): v for k, v in visits_for_base.items()}), encoding="utf-8")
+                        cmd.extend(["--opening-visits-json", str(vpath)])
 
                 proc = subprocess.run(cmd, cwd=str(ROOT))
                 dur = round(time.monotonic() - t0, 1)
@@ -470,6 +520,16 @@ def main() -> None:
                     entry["bc_steps"] = data.get("bc_steps_recorded")
                     entry["guardian"] = (data.get("guardian") or {}).get("name")
                     entry["side"] = (data.get("plan") or {}).get("side")
+                    telem = data.get("opening_telemetry") or {}
+                    entry["candidate_id"] = (data.get("plan") or {}).get("candidate_id")
+                    entry["wing_swap"] = (data.get("plan") or {}).get("wing_swap")
+                    entry["dragon_shift"] = (data.get("plan") or {}).get("dragon_shift")
+                    entry["dragon_alive_s"] = telem.get("dragon_total_alive_s")
+                    entry["dragon_final_alive"] = telem.get("dragon_final_alive")
+                    if entry["candidate_id"] is not None:
+                        bucket = opening_visits.setdefault((acc, slot), {})
+                        cid_i = int(entry["candidate_id"])
+                        bucket[cid_i] = bucket.get(cid_i, 0) + 1
                 results.append(entry)
 
                 # Aggregate overall + per-layout metrics

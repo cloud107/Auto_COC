@@ -213,7 +213,105 @@ def run_stage1(adb, args):
     fire = DefenseFire(layout, profiles, live_grid, camera.reference)
 
     init_state = encoder.encode(0.0)
-    plan = score_entry_sides(init_state["spatial"], encoder.buildings)
+    opening_meta = {"planner_mode": "heuristic"}
+    if args.opening_planner is not None or args.opening_candidate >= 0 or args.opening_explore != "none":
+        from opening_planner.encoder import enumerate_24_candidates, extract_static_buildings
+        from opening_planner.inference import OpeningPlannerPolicy, pick_diverse_exploration_candidate
+
+        static_blds = extract_static_buildings(
+            layout,
+            encoder_buildings=encoder.buildings,
+            encoder_non_defense=encoder.non_defense_buildings,
+            norm_grid=norm_grid,
+        )
+        th_blds = [b.tile for b in static_blds if b.name == "town_hall"]
+        th_tile_open = th_blds[0] if th_blds else None
+        visit_counts: dict[int, int] = {}
+        if args.opening_visits_json is not None and args.opening_visits_json.exists():
+            raw_vc = json.loads(args.opening_visits_json.read_text(encoding="utf-8"))
+            visit_counts = {int(k): int(v) for k, v in raw_vc.items()}
+
+        if args.opening_candidate >= 0:
+            cands24 = enumerate_24_candidates(encoder.deployable_mask, th_tile=th_tile_open, buildings=static_blds)
+            plan = cands24[int(args.opening_candidate)]
+            opening_meta = {
+                "planner_mode": "fixed_candidate",
+                "candidate_id": plan["candidate_id"],
+                "side": plan["side"],
+                "wing_swap": plan["wing_swap"],
+                "dragon_shift": plan["dragon_shift"],
+            }
+            print(
+                f"[OPENING] Fixed candidate #{plan['candidate_id']} "
+                f"(side={plan['side']} swap={plan['wing_swap']} dshift={plan['dragon_shift_name']})",
+                flush=True,
+            )
+        elif args.opening_planner is not None:
+            op_dev = "cuda" if (args.device != "cpu") else "cpu"
+            op_policy = OpeningPlannerPolicy(args.opening_planner, device=op_dev)
+            ucb_c = 0.22 if args.opening_explore == "ucb" else 0.0
+            plan, ranked24 = op_policy.select_plan(
+                static_blds,
+                encoder.deployable_mask,
+                th_tile=th_tile_open,
+                temp=args.opening_temp,
+                visit_counts=visit_counts if ucb_c > 0.0 else None,
+                ucb_c=ucb_c,
+            )
+            opening_meta = {
+                "planner_mode": "neural_ucb" if ucb_c > 0.0 else "neural",
+                "ckpt": str(args.opening_planner),
+                "temp": float(args.opening_temp),
+                "candidate_id": plan["candidate_id"],
+                "side": plan["side"],
+                "wing_swap": plan["wing_swap"],
+                "dragon_shift": plan["dragon_shift"],
+                "top5": [
+                    {
+                        "cid": x["candidate_id"],
+                        "side": x["side"],
+                        "swap": x["wing_swap"],
+                        "dshift": x["dragon_shift"],
+                        "score": x["nn_score"],
+                        "dest": x["pred_dest"],
+                        "p3": x["pred_3star"],
+                        "dsurv": x["pred_dragon_surv"],
+                    }
+                    for x in ranked24[:5]
+                ],
+            }
+            print(
+                f"[OPENING-NN] Picked #{plan['candidate_id']} "
+                f"(side={plan['side']} swap={plan['wing_swap']} dshift={plan['dragon_shift_name']}) "
+                f"score={plan['nn_score']:.3f} pred_dest={plan['pred_dest']*100:.1f}% "
+                f"p3={plan['pred_3star']*100:.0f}% dsurv={plan['pred_dragon_surv']:.2f}",
+                flush=True,
+            )
+        else:
+            plan, ranked24 = pick_diverse_exploration_candidate(
+                static_blds,
+                encoder.deployable_mask,
+                th_tile=th_tile_open,
+                visited_counts=visit_counts,
+                round_idx=args.opening_round,
+            )
+            opening_meta = {
+                "planner_mode": "explore_diverse",
+                "candidate_id": plan["candidate_id"],
+                "side": plan["side"],
+                "wing_swap": plan["wing_swap"],
+                "dragon_shift": plan["dragon_shift"],
+                "explore_score": plan.get("explore_score"),
+                "prior_score": plan.get("prior_score"),
+            }
+            print(
+                f"[OPENING-EXPLORE] Picked #{plan['candidate_id']} "
+                f"(side={plan['side']} swap={plan['wing_swap']} dshift={plan['dragon_shift_name']}) "
+                f"explore={plan.get('explore_score')} prior={plan.get('prior_score')}",
+                flush=True,
+            )
+    else:
+        plan = score_entry_sides(init_state["spatial"], encoder.buildings)
     guardian_tracker = (
         GuardianTracker(encoder.tile_to_viewport(encoder.guardian.tile), pre_bgr)
         if encoder.guardian is not None else None
@@ -258,6 +356,7 @@ def run_stage1(adb, args):
         "firespitters": firespitter_orientations,
         "x_bows": xbow_modes,
         "plan": {k: (list(v) if isinstance(v, tuple) else v) for k, v in plan.items()},
+        "opening_planner": opening_meta,
         "stages": [],
         "actions": [],
     }
@@ -381,9 +480,17 @@ def run_stage1(adb, args):
     dragon_death_count = 0
     dragon_gray_since: float | None = None
     dragon_ready_to_revive = False
+    dragon_first_death_t_s: float | None = None
+    dragon_total_alive_s = 0.0
+    dragon_life_last_t = 0.0
 
     def update_dragon_life(hud_img, t_battle: float):
-        nonlocal dragon_still_alive, dragon_prev_alive, dragon_death_count, dragon_gray_since, dragon_ready_to_revive
+        nonlocal dragon_still_alive, dragon_prev_alive, dragon_death_count, dragon_gray_since
+        nonlocal dragon_ready_to_revive, dragon_first_death_t_s, dragon_total_alive_s, dragon_life_last_t
+        dt_life = max(0.0, min(2.0, t_battle - dragon_life_last_t))
+        dragon_life_last_t = max(dragon_life_last_t, t_battle)
+        if dragon_still_alive:
+            dragon_total_alive_s += dt_life
         if t_battle < 4.0:
             return
         # While Dragon Duke is alive OR in Phoenix invulnerability, the HUD HP bar either stays colored
@@ -399,6 +506,8 @@ def run_stage1(adb, args):
             gray_dur = t_battle - dragon_gray_since
             # Continuously 0.0 (no green/yellow/red flash at all) for >= 2.5s means Phoenix is over & truly KO'd!
             if gray_dur >= 2.5:
+                if dragon_first_death_t_s is None:
+                    dragon_first_death_t_s = round(dragon_gray_since, 2)
                 dragon_still_alive = False
                 dragon_ready_to_revive = True
 
@@ -406,6 +515,26 @@ def run_stage1(adb, args):
     queen_deployed_at: float | None = None
     queen_hp_hist: list[tuple[float, float]] = []
     queen_zero_since: float | None = None
+    queen_still_alive = False
+    queen_first_death_t_s: float | None = None
+    queen_total_alive_s = 0.0
+    queen_life_last_t = 0.0
+
+    def update_queen_life(hud_img, t_battle: float):
+        nonlocal queen_still_alive, queen_first_death_t_s, queen_total_alive_s, queen_life_last_t
+        if not queen_deployed or queen_deployed_at is None:
+            return
+        dt_q = max(0.0, min(2.0, t_battle - queen_life_last_t))
+        queen_life_last_t = max(queen_life_last_t, t_battle)
+        q_hp_now = hero_hp_fraction(hud_img, SLOTS["archer_queen"])
+        if q_hp_now > 0.0:
+            queen_still_alive = True
+            queen_total_alive_s += dt_q
+        elif t_battle - queen_deployed_at >= 3.0:
+            if queen_zero_since is not None and (t_battle - queen_zero_since) >= 2.0:
+                if queen_first_death_t_s is None:
+                    queen_first_death_t_s = round(queen_zero_since, 2)
+                queen_still_alive = False
 
     def maybe_trigger_queen_ability(hud_img, frame_bgr, t_battle: float, t_log: float, phase_label: str) -> bool:
         nonlocal queen_hp_hist, queen_zero_since
@@ -484,6 +613,8 @@ def run_stage1(adb, args):
                 card_counts[SLOTS["ice_golem"]] = 0
                 queen_deployed = True
                 queen_deployed_at = time.monotonic() - battle_started_at
+                queen_still_alive = True
+                queen_life_last_t = queen_deployed_at
                 persist()
                 if video_recorder is not None:
                     video_recorder.write_banner_frame(
@@ -495,6 +626,7 @@ def run_stage1(adb, args):
                 continue
 
             # Monitor Queen HUD HP for rapid drop during funnel
+            update_queen_life(fs.image, elapsed_b)
             if maybe_trigger_queen_ability(fs.image, fs.frame, elapsed_b, -max(0.0, args.main_wave_at - elapsed_b), "FUNNEL"):
                 continue
 
@@ -559,6 +691,25 @@ def run_stage1(adb, args):
                     target_px=(obs.position if obs is not None else None),
                     seconds=0.1,
                 )
+
+    # Snapshot funnel-end telemetry (Dragon/Queen flank clearance & survival right before main_wave launches)
+    def _flank_cleared_ratio(flank_cell, radius: float = 13.5) -> float | None:
+        all_b = [*encoder.buildings, *encoder.non_defense_buildings]
+        near = [b for b in all_b if math.hypot(float(b.tile[0]) - flank_cell[0], float(b.tile[1]) - flank_cell[1]) <= radius]
+        if not near:
+            return None
+        return round(sum(1 for b in near if not b.alive) / len(near), 3)
+
+    dragon_alive_at_main_wave = bool(dragon_still_alive)
+    queen_alive_at_main_wave = bool(queen_still_alive)
+    dragon_flank_cleared_ratio = _flank_cleared_ratio(plan["dragon_flank"])
+    queen_flank_cleared_ratio = _flank_cleared_ratio(plan["queen_flank"])
+    all_b_funnel = [*encoder.buildings, *encoder.non_defense_buildings]
+    funnel_dest_est = (
+        round(sum(1 for b in all_b_funnel if not b.alive) / len(all_b_funnel), 3)
+        if all_b_funnel else None
+    )
+    th_destroyed_t_s: float | None = None
 
     # --- PHASE 2 & 3: MAIN_PUSH (@ t=34s) + DYNAMIC OUTER-BUILDING ALIGNMENT + 10Hz CLOSED_LOOP_MICRO ---
     # Re-aim main_wave directly at the remaining alive outer buildings on the entry rim (using live 44-class
@@ -792,7 +943,12 @@ def run_stage1(adb, args):
                     enemy_tiles.append(encoder.viewport_to_tile(pt))
 
             # Continue monitoring Queen HUD HP for rapid drop during main push
+            update_queen_life(img, ts - battle_started_at)
             maybe_trigger_queen_ability(img, frame, ts - battle_started_at, elapsed_main, fsm.phase)
+            if th_destroyed_t_s is None:
+                th_blds_live = [b for b in encoder.buildings if b.is_town_hall]
+                if th_blds_live and not any(b.alive for b in th_blds_live):
+                    th_destroyed_t_s = round(ts - battle_started_at, 2)
 
             # Continue tracking Dragon Duke & casting any remaining Ice Block during main push
             # ONLY when Dragon Duke is separated from the main army (never freeze the main army!).
@@ -1100,6 +1256,28 @@ def run_stage1(adb, args):
             for pt, raw_m in zip(army_hp_trace, army_mass_raw):
                 pt["army_ratio"] = round(raw_m / peak_army_mass, 3)
         report["army_hp_trace"] = army_hp_trace
+    battle_total_dur_s = round(max(0.0, time.monotonic() - battle_started_at), 2)
+    report["opening_telemetry"] = {
+        "planner_mode": opening_meta.get("planner_mode", "heuristic"),
+        "candidate_id": plan.get("candidate_id"),
+        "side": plan.get("side"),
+        "wing_swap": plan.get("wing_swap"),
+        "dragon_shift": plan.get("dragon_shift"),
+        "dragon_total_alive_s": round(dragon_total_alive_s, 2),
+        "dragon_first_death_t_s": dragon_first_death_t_s,
+        "dragon_alive_at_main_wave": dragon_alive_at_main_wave,
+        "dragon_final_alive": bool(dragon_still_alive),
+        "dragon_ice_block_times": [c["t"] for c in ice_casts],
+        "dragon_flank_cleared_ratio": dragon_flank_cleared_ratio,
+        "queen_total_alive_s": round(queen_total_alive_s, 2),
+        "queen_first_death_t_s": queen_first_death_t_s,
+        "queen_alive_at_main_wave": queen_alive_at_main_wave,
+        "queen_final_alive": bool(queen_still_alive),
+        "queen_flank_cleared_ratio": queen_flank_cleared_ratio,
+        "funnel_dest_est": funnel_dest_est,
+        "th_destroyed_t_s": th_destroyed_t_s,
+        "battle_duration_s": battle_total_dur_s,
+    }
     persist()
     if army_hp_trace:
         try:
@@ -1168,6 +1346,12 @@ def main():
     parser.add_argument("--hero-weights", type=Path, default=default_hero_weights, help="Optional 9-class Hero+Guardian YOLO weights")
     parser.add_argument("--stage2-policy", type=Path, default=None, help="Optional Stage 2 FactorizedBattlePolicy .pt checkpoint for live micro")
     parser.add_argument("--stage2-temp", type=float, default=0.0, help="Sampling temperature for Stage 2 policy (0.0=greedy, >0 for RL exploration)")
+    parser.add_argument("--opening-planner", type=Path, default=None, help="Optional Stage 1 OpeningPlannerNet .pt checkpoint (24-choose-1)")
+    parser.add_argument("--opening-temp", type=float, default=0.0, help="Sampling temperature for Opening Planner (0.0=greedy)")
+    parser.add_argument("--opening-candidate", type=int, default=-1, help="Fixed opening candidate ID in 0..23 (-1=disabled)")
+    parser.add_argument("--opening-explore", choices=("none", "diverse", "ucb"), default="none", help="Opening exploration mode for paired A/B data collection")
+    parser.add_argument("--opening-round", type=int, default=1, help="Round index for deterministic exploration diversity")
+    parser.add_argument("--opening-visits-json", type=Path, default=None, help="Optional JSON file mapping candidate_id -> visit count for this base")
     parser.add_argument("--device", default=default_device, help="Inference device: auto, 0, cpu (default: auto)")
     parser.add_argument("--ready", action="store_true", help="Already in pre-deployment screen (skip auto-entering battle)")
     parser.add_argument("--commands-open", action="store_true")
