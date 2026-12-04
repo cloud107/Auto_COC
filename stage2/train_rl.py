@@ -121,23 +121,18 @@ def _score_warden_tome(
     core_mass_mono: np.ndarray,
     core_init: float,
     army_mass: np.ndarray,
-    hurt_curve: np.ndarray,
     hero_hps: np.ndarray,
     *,
-    hurt_clean: bool = True,
+    incoming_dps: np.ndarray | None = None,
 ) -> float:
-    """Counterfactual death-risk proxy for Grand Warden Eternal Tome (slot == 9).
+    """Counterfactual burst-risk proxy for Grand Warden Eternal Tome (slot == 9).
 
-    Decoupled helper so `compute_dense_step_rewards` stays modular and ready for future IQL Q(s, slot) Critic.
-      1. Pre-cast "would-die-without-Tome" risk gate (local core fire, TH threat, and—when `hurt_clean=True`
-         on post-fix trajectories—rapid 1s hurt spike). Outer low-fire early casts are penalized regardless of
-         outer building destruction. On legacy `.npz` files with inflated `hurt_ratio`, `hurt_clean=False`
-         automatically disables noisy hurt terms so scoring relies strictly on core fire, TH, army survival, and Rage.
-      2. Post-cast 5-8s main-army survival & (when `hurt_clean=True`) hurt_ratio stabilization (penalizes heavy
-         army attrition even when Grand Warden himself survives).
-      3. Core "Warden Tome + CC Rage" (+-2.5s) burst synergy bonus.
+    Completely removes noisy single-frame HP-bar `hurt_ratio`; evaluates:
+      1. Pre-cast unfrozen incoming DPS peak (`total_dps` / `splash_dps`) + live core fire + TH proximity
+         (outer low-DPS early casts are penalized regardless of outer building destruction).
+      2. Post-cast 5-8s main-army survival & Warden survival + 6s core demolition burst.
+      3. Core "Warden Tome + CC Rage (slot 17)" (+-2.5 real seconds) synergy bonus.
     """
-    # 1. Army centroid (s_map[:, 4]) and pre-cast risk signals
     am = s_map[t, 4]
     asum = float(am.sum())
     if asum > 1e-4:
@@ -171,51 +166,39 @@ def _score_warden_tome(
     else:
         th_threat = 0.0
 
-    # Pre-cast 1.0s hurt_ratio level & spike (s_map[:, 8]) — only trusted when episode hurt_ratio is clean!
-    now_lo = _idx_at_dt(times, t, -0.3)
-    hurt_now = float(hurt_curve[now_lo : t + 1].mean())
-    prev_lo = _idx_at_dt(times, t, -1.5)
-    prev_hi = _idx_at_dt(times, t, -0.7)
-    hurt_prev = float(hurt_curve[prev_lo : max(prev_lo + 1, prev_hi)].mean()) if prev_hi > prev_lo else 0.0
-    hurt_spike = max(0.0, hurt_now - hurt_prev) if hurt_clean else 0.0
-    if hurt_clean:
-        hurt_pressure = (
-            0.65 * float(np.clip(hurt_spike / 0.16, 0.0, 1.0))
-            + 0.35 * float(np.clip((hurt_now - 0.30) / 0.35, 0.0, 1.0))
+    has_dps = incoming_dps is not None and len(incoming_dps) == t_len
+    if has_dps:
+        pk_lo = _idx_at_dt(times, t, -1.0)
+        dps_peak_1s = float(incoming_dps[pk_lo : t + 1, 0].max())
+        splash_peak_1s = float(incoming_dps[pk_lo : t + 1, 1].max())
+        dps_risk = (
+            0.55 * float(np.clip((dps_peak_1s - 280.0) / 720.0, 0.0, 1.0))
+            + 0.45 * float(np.clip((splash_peak_1s - 160.0) / 500.0, 0.0, 1.0))
         )
-        risk = float(np.clip(0.45 * core_fire + 0.30 * th_threat + 0.35 * hurt_pressure, 0.0, 1.0))
+        risk = float(np.clip(0.55 * dps_risk + 0.25 * core_fire + 0.30 * th_threat, 0.0, 1.0))
+        if dps_peak_1s < 320.0 and local_core < 45.0 and th_threat < 0.5:
+            return float(np.clip(-0.18 + 0.15 * risk, -0.18, -0.06))
     else:
-        # Legacy trajectories: ignore inflated hurt_ratio completely; rely strictly on core fire & TH proximity
         risk = float(np.clip(0.68 * core_fire + 0.42 * th_threat, 0.0, 1.0))
+        if local_core < 45.0 and th_threat < 0.5:
+            return float(np.clip(-0.18 + 0.15 * risk, -0.18, -0.06))
 
-    # Hard risk gate: outer low-fire, non-TH, non-spiking early Tome -> wasted invulnerability
-    if local_core < 45.0 and th_threat < 0.5 and (not hurt_clean or hurt_spike < 0.12):
-        return float(np.clip(-0.18 + 0.15 * risk, -0.18, -0.06))
-
-    # 2. Main-army survival & HP stabilization 5-8s after Tome (not just Warden himself!)
+    # 2. Main-army survival 5-8s after Tome (not just Warden himself!)
     base_lo = _idx_at_dt(times, t, -0.4)
     army_base = max(float(army_mass[base_lo : t + 1].mean()), 1e-3)
     lo5, hi8 = t_end5, min(t_len, t_end8 + 1)
     army_ratio_58 = float(army_mass[lo5:hi8].mean()) / army_base if hi8 > lo5 else 1.0
-    lo_h, hi_h = _idx_at_dt(times, t, 3.5), min(t_len, _idx_at_dt(times, t, 7.5) + 1)
-    hurt_post = float(hurt_curve[lo_h:hi_h].mean()) if hi_h > lo_h else hurt_now
-    hurt_stabilized = (hurt_now - hurt_post) if hurt_clean else 0.0
     warden_alive_5s = float(hero_hps[t_end5, 2]) > 0.05
 
-    # Penalize heavy core army attrition even if Warden himself survived
     if army_ratio_58 < 0.55:
-        attrition_pen = -0.20 + 0.22 * (army_ratio_58 / 0.55)  # ~ -0.20 .. -0.08
+        attrition_pen = -0.20 + 0.22 * (army_ratio_58 / 0.55)
         if not warden_alive_5s:
             attrition_pen -= 0.06
         return float(np.clip(attrition_pen, -0.24, -0.06))
 
     surv_term = float(np.clip((army_ratio_58 - 0.55) / 0.55, 0.0, 1.0))
-    stab_term = float(np.clip((hurt_stabilized + 0.04) / 0.24, 0.0, 1.0)) if hurt_clean else 0.0
     burst_term = float(np.clip(0.9 * dest_gain_6s + 0.9 * core_drop_6s + (0.18 if th_fell_8s else 0.0), 0.0, 0.35))
-
-    surv_w = 0.20 if hurt_clean else 0.26
-    stab_w = 0.10 if hurt_clean else 0.0
-    score = (surv_w * surv_term + stab_w * stab_term + 0.50 * burst_term) * (0.30 + 0.70 * risk) - 0.07 * (1.0 - risk)
+    score = (0.28 * surv_term + 0.52 * burst_term) * (0.30 + 0.70 * risk) - 0.07 * (1.0 - risk)
     if not warden_alive_5s:
         score -= 0.08
     if dest_gain_6s < 0.02 and not th_fell_8s:
@@ -226,7 +209,7 @@ def _score_warden_tome(
     has_rage_synergy = bool(len(rage_ticks) > 0 and np.min(np.abs(times[rage_ticks] - times[t])) <= 2.5)
     if (
         has_rage_synergy
-        and (local_core >= 50.0 or th_threat >= 0.5)
+        and (risk >= 0.45 or local_core >= 50.0 or th_threat >= 0.5)
         and army_ratio_58 >= 0.65
         and (dest_gain_6s >= 0.08 or core_drop_6s >= 0.10 or th_fell_8s)
     ):
@@ -280,17 +263,19 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
 
     r_env[-1] += rl_terminal_bonus(ep["dest"], ep["stars"])
 
-    # Auto-detect whether this trajectory has clean post-fix hurt_ratio (<0.35 median during opening 5s)
-    # vs legacy pixel-inflated hurt_ratio (~0.80+ right at t=0..5s)
-    n_open_hurt = max(1, _idx_at_dt(times, 0, 5.0) + 1)
-    opening_hurt_med = float(np.median(hurt_curve[:n_open_hurt])) if t_len > 0 else 0.0
-    hurt_clean = opening_hurt_med < 0.35
+    # Optional live incoming DPS array (T, 3) = [total_dps, splash_dps, eff_dps] saved by post-Stage-1 trajectories
+    inc_dps = ep.get("incoming_dps")
+    has_dps = inc_dps is not None and len(inc_dps) == t_len
+    damage_load_curve = s_map[:, 8].max(axis=(1, 2))  # Ch 8 = gated damage-load integral [0, 1] on new trajectories
 
-    # Pre-index RC Ability (slot 10) and Freeze Spell (slot 12) cast ticks for exact real-second overlap/stagger scoring
+    # Pre-index cast ticks for exact real-second overlap / synergy checks
+    tome_ticks = np.flatnonzero(a_slot == 9)
     rc_ticks = np.flatnonzero(a_slot == 10)
+    heal_ticks = np.flatnonzero(a_slot == 11)
     frz_ticks = np.flatnonzero(a_slot == 12)
     a_grid = ep.get("a_grid")
     freeze_empty_flags = np.zeros(t_len, dtype=bool)
+    og_th_seal_flags = np.zeros(t_len, dtype=bool)
 
     # 3. Action-specific local credit over the immediate 5-8s post-action window (exact real wall-clock seconds!)
     for t in range(t_len):
@@ -304,63 +289,93 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
         th_fell_6s = bool(th_alive[t] and (not th_alive[t_end6]))
         army_t = max(float(army_mass[t]), 1e-3)
         army_ratio_5s = float(army_mass[t_end5]) / army_t
+        am_t = s_map[t, 4]
+        am_sum = float(am_t.sum())
+        if am_sum > 1e-4:
+            ac_t = float((am_t * _GRID_XX).sum() / am_sum)
+            ar_t = float((am_t * _GRID_YY).sum() / am_sum)
+        else:
+            ac_t, ar_t = GRID_SIZE * 0.5, GRID_SIZE * 0.5
 
-        if s == 11:  # Healing Spell: reward real hurt_ratio reduction & army preservation (burrow-safe on clean trajectories!)
-            hb_lo = _idx_at_dt(times, t, -0.4)
-            hb_peak_lo = _idx_at_dt(times, t, -1.5)
-            h_before = float(hurt_curve[hb_lo : t + 1].mean())
-            h_before_peak = float(hurt_curve[hb_peak_lo : t + 1].max())
-            lo_a, hi_a = _idx_at_dt(times, t, 1.5), min(t_len, _idx_at_dt(times, t, 4.5) + 1)
-            h_after = float(hurt_curve[lo_a:hi_a].mean()) if hi_a > lo_a else h_before
+        if s == 11:  # Healing Spell: DPS + gated damage-load credit + anti-Tome/anti-Heal overlap (NO hurt_ratio!)
+            lo_a, hi_a = _idx_at_dt(times, t, 1.5), min(t_len, _idx_at_dt(times, t, 5.5) + 1)
             army_alive_after = float(army_mass[lo_a:hi_a].mean()) > 0.5 if hi_a > lo_a else True
-            # Measure core defense intensity near Heal drop tile (or army centroid) to recognize preventive core Heals
             hc = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
             hr = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
             if 0 <= hc < GRID_SIZE and 0 <= hr < GRID_SIZE:
                 r0, r1 = max(0, hr - 7), min(GRID_SIZE, hr + 8)
                 c0, c1 = max(0, hc - 7), min(GRID_SIZE, hc + 8)
                 heal_local_core = float(s_map[t, 1, r0:r1, c0:c1].sum())
+                active_heal_here = float(s_map[t, 11, hr, hc]) > 0.15
             else:
                 heal_local_core = 0.0
-            if hurt_clean:
-                # On clean lime-green HP bar trajectories, Miners momentarily burrow (bars==0 -> hurt=0),
-                # so use the 1.5s pre-cast peak hurt_ratio rather than a 0.4s mean that falsely zeroes out!
-                drop = h_before_peak - h_after
-                if h_before_peak < 0.10 and heal_local_core < 35.0 and dest_gain_6s < 0.04:
-                    r_act[t] = -0.12  # Wasted Heal outside combat on full-HP troops
-                elif drop >= 0.08 and army_alive_after:
-                    r_act[t] = float(np.clip(0.45 * drop + (0.04 if army_ratio_5s >= 0.60 else 0.0), 0.06, 0.30))
-                elif army_alive_after and (heal_local_core >= 45.0 or dest_gain_6s >= 0.06) and army_ratio_5s >= 0.65:
-                    r_act[t] = float(np.clip(0.08 + 0.50 * dest_gain_6s, 0.06, 0.20))
-                elif (not army_alive_after) or h_after >= h_before_peak + 0.12:
+                active_heal_here = False
+            overlaps_tome = any(0.0 <= float(times[t] - times[wt]) <= 7.5 for wt in tome_ticks)
+            overlaps_prev_heal = active_heal_here or any(
+                0.0 < float(times[t] - times[ht]) <= 8.5 for ht in heal_ticks if ht < t
+            )
+            if overlaps_tome or overlaps_prev_heal:
+                r_act[t] = -0.14  # Wasted Heal during Tome invulnerability or stacked onto active Heal
+            elif has_dps:
+                dl_now = float(damage_load_curve[_idx_at_dt(times, t, -0.5) : t + 1].max())
+                splash_now = float(inc_dps[_idx_at_dt(times, t, -1.0) : t + 1, 1].max())
+                if splash_now < 160.0 and dl_now < 0.28 and heal_local_core < 35.0:
+                    r_act[t] = -0.12  # Low incoming splash DPS & low damage load -> wasted Heal
+                elif (not army_alive_after) or army_ratio_5s < 0.30:
                     r_act[t] = -0.10  # Missed army or troops wiped under Heal
+                elif (dl_now >= 0.38 or splash_now >= 300.0) and army_ratio_5s >= 0.55 and dest_gain_6s >= 0.04:
+                    load_term = float(np.clip(0.55 * dl_now + 0.45 * np.clip(splash_now / 600.0, 0.0, 1.0), 0.0, 1.0))
+                    r_act[t] = float(np.clip(0.10 + 0.16 * load_term + 0.50 * dest_gain_6s, 0.08, 0.32))
                 else:
-                    r_act[t] = 0.02
+                    r_act[t] = float(np.clip(0.03 + 0.35 * dest_gain_6s, 0.02, 0.14))
             else:
-                if h_before < 0.15:
-                    r_act[t] = -0.12  # Wasted Heal on healthy troops
-                elif (h_before - h_after) >= 0.12 and army_alive_after:
-                    r_act[t] = float(np.clip(0.32 * (h_before - h_after), 0.05, 0.28))
-                elif h_after >= h_before + 0.05 or (not army_alive_after):
-                    r_act[t] = -0.12  # Missed army or troops wiped under Heal
+                # Fallback for older trajectories without `incoming_dps`: use core-fire density + survival (never old hurt_ratio)
+                if heal_local_core < 32.0 and dest_gain_6s < 0.04:
+                    r_act[t] = -0.12
+                elif (not army_alive_after) or army_ratio_5s < 0.30:
+                    r_act[t] = -0.10
+                elif heal_local_core >= 50.0 and army_ratio_5s >= 0.55 and dest_gain_6s >= 0.04:
+                    core_term = float(np.clip((heal_local_core - 30.0) / 110.0, 0.0, 1.0))
+                    r_act[t] = float(np.clip(0.08 + 0.14 * core_term + 0.45 * dest_gain_6s, 0.06, 0.28))
                 else:
-                    r_act[t] = 0.02
+                    r_act[t] = float(np.clip(0.03 + 0.30 * dest_gain_6s, 0.02, 0.12))
 
-        elif s == 9:  # Grand Warden Eternal Tome: counterfactual death-risk + army survival + Rage synergy
+        elif s == 9:  # Grand Warden Eternal Tome: live DPS burst peak + TH/core contact + survival + Rage synergy
             r_act[t] = _score_warden_tome(
                 t, t_len, times, s_map, a_slot, dest_mono, th_alive,
-                core_mass_mono, core_init, army_mass, hurt_curve, hero_hps,
-                hurt_clean=hurt_clean,
+                core_mass_mono, core_init, army_mass, hero_hps,
+                incoming_dps=inc_dps,
             )
 
-        elif s == 17:  # CC Rage Spell: reward core burst + TH demolition
-            burst = 1.4 * dest_gain_6s + 0.8 * core_drop_6s + (0.20 if th_fell_6s else 0.0)
-            if burst >= 0.12 or th_fell_6s:
-                r_act[t] = float(np.clip(burst, 0.08, 0.35))
-            elif dest_gain_6s < 0.02:
-                r_act[t] = -0.10
+        elif s == 17:  # CC Rage Spell: reward high-DPS core melt + incoming DPS plunge + Tome synergy
+            rc_g = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
+            rr_g = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
+            if 0 <= rc_g < GRID_SIZE and 0 <= rr_g < GRID_SIZE:
+                r0, r1 = max(0, rr_g - 6), min(GRID_SIZE, rr_g + 7)
+                c0, c1 = max(0, rc_g - 6), min(GRID_SIZE, rc_g + 7)
+                rage_core = float(s_map[t, 1, r0:r1, c0:c1].sum())
             else:
-                r_act[t] = float(np.clip(burst - 0.04, -0.05, 0.15))
+                rage_core = 0.0
+            has_tome_syn = bool(len(tome_ticks) > 0 and np.min(np.abs(times[tome_ticks] - times[t])) <= 2.5)
+            dps_drop_bonus = 0.0
+            low_dps_rage = False
+            if has_dps:
+                dps_t = float(inc_dps[_idx_at_dt(times, t, -0.5) : t + 1, 0].max())
+                dps_after = float(inc_dps[_idx_at_dt(times, t, 4.5) : min(t_len, t_end6 + 1), 0].mean())
+                if dps_t >= 450.0:
+                    dps_drop_frac = max(0.0, dps_t - dps_after) / max(300.0, dps_t)
+                    dps_drop_bonus = float(np.clip(0.14 * dps_drop_frac, 0.0, 0.12))
+                elif dps_t < 240.0 and rage_core < 35.0 and dest_gain_6s < 0.04:
+                    low_dps_rage = True
+            burst = 1.4 * dest_gain_6s + 0.8 * core_drop_6s + dps_drop_bonus + (0.18 if th_fell_6s else 0.0)
+            if has_tome_syn and (burst >= 0.12 or th_fell_6s):
+                burst += 0.08
+            if low_dps_rage or dest_gain_6s < 0.02:
+                r_act[t] = -0.10
+            elif burst >= 0.12 or th_fell_6s:
+                r_act[t] = float(np.clip(burst, 0.08, 0.36))
+            else:
+                r_act[t] = float(np.clip(burst - 0.04, -0.05, 0.16))
 
         elif s == 12:  # Freeze Spell: check live core defense density within 4 tiles + exact real-second stagger vs RC!
             dt_rc = float(np.min(np.abs(times[rc_ticks] - times[t]))) if len(rc_ticks) > 0 else 99.0
@@ -395,13 +410,36 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
                 stagger_bonus = 0.14 if (dt_rc > 7.0 and (dest_gain_6s >= 0.05 or core_drop_6s >= 0.06)) else 0.0
                 r_act[t] = float(np.clip(base_frz + stagger_bonus, -0.24, 0.36))
 
-        elif s == 18:  # CC Overgrowth: reward army preservation + continued advance (penalize freezing core!)
-            if dest_gain_6s < 0.02:
+        elif s == 18:  # CC Overgrowth: hard-penalize sealing live TH (d_th<=8.5t), reward clean flank defense seal!
+            oc = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
+            or_ = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
+            d_th = 99.0
+            d_army = 99.0
+            og_core_sum = 0.0
+            if 0 <= oc < GRID_SIZE and 0 <= or_ < GRID_SIZE:
+                d_army = float(np.hypot(oc + 0.5 - ac_t, or_ + 0.5 - ar_t))
+                if th_alive[t]:
+                    th_r, th_c = np.unravel_index(int(np.argmax(s_map[t, 0])), (GRID_SIZE, GRID_SIZE))
+                    d_th = float(np.hypot(oc - th_c, or_ - th_r))
+                r0, r1 = max(0, or_ - 7), min(GRID_SIZE, or_ + 8)
+                c0, c1 = max(0, oc - 7), min(GRID_SIZE, oc + 8)
+                sub_yy = _GRID_YY[r0:r1, c0:c1] - or_
+                sub_xx = _GRID_XX[r0:r1, c0:c1] - oc
+                circ7 = (sub_yy * sub_yy + sub_xx * sub_xx) <= 49.0
+                og_core_sum = float(s_map[t, 1, r0:r1, c0:c1][circ7].sum())
+            if th_alive[t] and d_th <= 8.5:
+                # Severe blunder: sealed off live Town Hall for 26s -> causes 1-star bypass -> AWR_w=0 + Unlikelihood!
+                og_th_seal_flags[t] = True
+                r_act[t] = -0.25
+            elif dest_gain_6s < 0.02:
                 r_act[t] = -0.18
             elif army_ratio_5s < 0.30:
                 r_act[t] = -0.14
             else:
-                r_act[t] = float(np.clip(0.8 * dest_gain_6s + 0.10 * min(1.0, army_ratio_5s), 0.04, 0.24))
+                flank_bonus = (
+                    0.08 if ((not th_alive[t] or d_th > 9.0) and d_army >= 7.5 and og_core_sum >= 8.0) else 0.0
+                )
+                r_act[t] = float(np.clip(0.8 * dest_gain_6s + 0.10 * min(1.0, army_ratio_5s) + flank_bonus, 0.04, 0.30))
 
         elif s == 10:  # Royal Champion Ability (Frost Flake): reward survival + exact real-second staggered (>7s) freeze chain
             dt_frz = float(np.min(np.abs(times[frz_ticks] - times[t]))) if len(frz_ticks) > 0 else 99.0
@@ -434,6 +472,7 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
                 r_act[t] = -0.10
 
     ep["freeze_empty_flags"] = freeze_empty_flags
+    ep["og_th_seal_flags"] = og_th_seal_flags
     return r_env, r_act
 
 
@@ -640,6 +679,8 @@ def assign_step_credit_and_gae(
     gae_by_bucket: dict[str, list[float]] = {"0-10s": [], "10-30s": [], ">30s": []}
     n_freeze_total = 0
     n_freeze_empty = 0
+    n_og_total = 0
+    n_og_th_seal = 0
 
     for ep in ds.episodes:
         if "r_tot" not in ep or "r_act" not in ep or "step_returns" not in ep:
@@ -707,6 +748,10 @@ def assign_step_credit_and_gae(
                 n_freeze_total += 1
                 if ep.get("freeze_empty_flags") is not None and bool(ep["freeze_empty_flags"][ti]):
                     n_freeze_empty += 1
+            elif int(ep["a_slot"][ti]) == 18:
+                n_og_total += 1
+                if ep.get("og_th_seal_flags") is not None and bool(ep["og_th_seal_flags"][ti]):
+                    n_og_th_seal += 1
 
     gae_mean = float(np.mean(all_act_gae)) if all_act_gae else 0.0
     gae_std = max(float(np.std(all_act_gae)), 1e-4) if all_act_gae else 1.0
@@ -772,7 +817,8 @@ def assign_step_credit_and_gae(
         print(
             f"\n[CREDIT-ASSIGNMENT] Short-Horizon Greedy Credit (gamma={gamma}, lam={gae_lambda}, "
             f"r_act_rms={r_act_scale:.3f}, bad_cap<={bad_act_max_weight:.2f}, "
-            f"max_w(r<0)={max_bad_w_seen:.2f}, capped={n_bad_capped}, freeze_empty={n_freeze_empty}/{n_freeze_total}):"
+            f"max_w(r<0)={max_bad_w_seen:.2f}, capped={n_bad_capped}, "
+            f"freeze_empty={n_freeze_empty}/{n_freeze_total}, og_th_seal={n_og_th_seal}/{n_og_total}):"
         )
         print(f"  [GAE-BY-TIME] {b_str}")
         print(

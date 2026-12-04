@@ -181,6 +181,11 @@ class BattleTrajectoryDataset(Dataset):
                     times = data["times"].astype(np.float32)
                 else:
                     times = (s_gl[:, 0] * 180.0).astype(np.float32)
+                incoming_dps = (
+                    data["incoming_dps"].astype(np.float32)
+                    if ("incoming_dps" in data and len(data["incoming_dps"]) == t_len)
+                    else None
+                )
                 dest = int(np.asarray(data["final_destruction"]).reshape(-1)[0]) if "final_destruction" in data else -1
                 stars = int(np.asarray(data["final_stars"]).reshape(-1)[0]) if "final_stars" in data else -1
 
@@ -215,6 +220,7 @@ class BattleTrajectoryDataset(Dataset):
                     "a_slot": a_slot,
                     "a_grid": a_grid,
                     "times": times,
+                    "incoming_dps": incoming_dps,
                     "ret": ret,
                     "dest": dest_eff,
                     "stars": stars,

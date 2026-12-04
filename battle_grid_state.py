@@ -1504,6 +1504,7 @@ class TrajectoryRecorder:
         self.slots = []
         self.grids = []
         self.times = []
+        self.incoming_dps = []  # (T, 3) float32: [total_dps, splash_dps, eff_dps] for DPS-grounded RL credit
         yy, xx = np.mgrid[:GRID_SIZE, :GRID_SIZE]
         self._gx = xx.astype(np.float32) + 0.5
         self._gy = yy.astype(np.float32) + 0.5
@@ -1562,6 +1563,13 @@ class TrajectoryRecorder:
             elif sp["slot"] == 12:
                 self._disk(extra[4], sp["tile"], float(sp["radius"]), frac)
         self.extras.append(extra.astype(np.float16))
+        dstate = state.get("damage_state") or {}
+        inc = state.get("incoming_dps") or {}
+        self.incoming_dps.append(np.array([
+            float(dstate.get("total_dps", inc.get("total_dps", 0.0))),
+            float(dstate.get("splash_dps", inc.get("splash_dps", 0.0))),
+            float(dstate.get("eff_dps", 0.0)),
+        ], dtype=np.float32))
         hps = hero_hps or {}
         self.hero_hps.append(np.array([float(hps.get(s, 0.0)) for s in (7, 8, 9, 10)], dtype=np.float32))
         self.slot_masks.append(
@@ -1584,6 +1592,7 @@ class TrajectoryRecorder:
             times=np.asarray(self.times, dtype=np.float32),
             S_spatial=np.stack(self.spatials, axis=0),
             S_extra=np.stack(self.extras, axis=0),
+            incoming_dps=np.stack(self.incoming_dps, axis=0),
             S_global=np.stack(self.globals, axis=0),
             hero_hps=np.stack(self.hero_hps, axis=0),
             slot_mask=np.stack(self.slot_masks, axis=0),
