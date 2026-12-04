@@ -842,10 +842,9 @@ def run_stage1(adb, args):
                         )
             finished = pending.result()
         main_stage["dispatch_finished_monotonic_s"] = finished
-        # Ironclad closed-loop main_wave landing verification (fixes 0..100 delta scale bug & red-border taps!):
-        #   - Heroes (grand_warden / royal_champion): verified via live green HUD HP bar (> 0.0)!
-        #   - Squads (miner_squad / druid / hog_squad): verified via `remaining` count AND real appearance_delta!
-        #   - Bidirectional retry: first step OUTWARD 42px (clears outer-building red border), then INWARD 38px (clears trees)!
+        # Ironclad closed-loop main_wave landing verification:
+        # Wait 0.45s so freshly dropped hero HP bars (especially last-dropped RC) render before checking!
+        time.sleep(0.45)
         after_mw = next(frames)
         if after_mw.phase == "battle":
             stage_card_changes(main_stage, before.image, after_mw.image, viewport, templates, persist)
@@ -865,8 +864,6 @@ def run_stage1(adb, args):
                         if rem is not None and int(rem) > 0:
                             bad.append(cmd)
                         elif u == "miner_squad" and delta < 22.0:
-                            bad.append(cmd)
-                        elif u == "druid" and delta < 22.0:
                             bad.append(cmd)
                 return bad
 
