@@ -74,12 +74,25 @@ def _default_deployable_mask(norm_grid: GridProjection) -> np.ndarray:
     return mask
 
 
-def _compute_base_key(buildings) -> str:
-    """Group episodes by physical base layout (TH + Monolith + Firespitter quantized tiles) for leak-free CV."""
+def _compute_base_key(buildings, ep_dir: Path | None = None) -> str:
+    """Group episodes by physical base layout for leak-free CV and same-base pairwise ranking."""
+    # Prefer explicit (account, layout) identity on A/B training runs so YOLO jitter never splits the same base
+    if ep_dir is not None:
+        nm = ep_dir.name.lower()
+        if "layout-" in nm:
+            slot_part = nm.split("layout-")[1].split("-")[0]
+            if nm.startswith("acc") and "-layout-" in nm:
+                acc_part = nm.split("-layout-")[0]
+                return f"{acc_part}-l{slot_part}"
+            parent = ep_dir.parent.name.lower()
+            if "dev3" in parent:
+                return f"dev3-l{slot_part}"
+            if "dev2" in parent:
+                return f"dev2-l{slot_part}"
     anchors = []
     for b in buildings:
-        if b.name in ("town_hall", "monolith", "firespitter", "spiky_tower"):
-            anchors.append((b.name, int(round(b.tile[0] / 2.0)), int(round(b.tile[1] / 2.0))))
+        if b.name in ("town_hall", "monolith", "firespitter"):
+            anchors.append((b.name, int(round(b.tile[0] / 3.0)), int(round(b.tile[1] / 3.0))))
     anchors.sort()
     raw = json.dumps(anchors, sort_keys=True)
     return hashlib.md5(raw.encode("utf-8")).hexdigest()[:10]
@@ -201,7 +214,7 @@ def load_opening_episodes(
 
             samples.append(OpeningEpisodeSample(
                 ep_dir=str(ep_dir),
-                base_key=_compute_base_key(buildings),
+                base_key=_compute_base_key(buildings, ep_dir=ep_dir),
                 candidate_id=cid,
                 side=side,
                 wing_swap=ws,
@@ -418,6 +431,7 @@ def train_opening_planner(
         model.eval()
         with torch.no_grad():
             va_losses, va_dest_mae, va_3s_acc, va_ds_mae = [], [], [], []
+            va_pair_ok, va_pair_tot = 0, 0
             for batch in va_loader:
                 sp = batch["spatial"].to(device)
                 sc = batch["scalars"].to(device)
@@ -425,21 +439,37 @@ def train_opening_planner(
                 y_3s = batch["three_star"].to(device)
                 y_ds = batch["dragon_surv"].to(device)
                 m_ds = batch["has_dragon_surv"].to(device)
+                bkeys = list(batch["base_key"])
                 preds = model(sp, sc)
                 l_dest = F.smooth_l1_loss(preds["destruction"], y_dest, beta=0.08)
                 l_3s = F.binary_cross_entropy_with_logits(preds["three_star_logit"], y_3s)
                 l_ds = _masked_huber(preds["dragon_surv"], y_ds, m_ds)
-                va_losses.append(float((l_dest + 0.35 * l_3s + 0.60 * l_ds).item()))
+                comp_p = OpeningPlannerNet.composite_score(preds)
+                comp_t = y_dest + 0.25 * y_3s + 0.18 * (y_ds * m_ds + 0.5 * (1.0 - m_ds))
+                l_rank = _pairwise_ranking_loss(comp_p, comp_t, bkeys)
+                va_losses.append(float((l_dest + 0.35 * l_3s + 0.60 * l_ds + 0.40 * l_rank).item()))
                 va_dest_mae.append(float((preds["destruction"] - y_dest).abs().mean().item()))
                 p3 = (torch.sigmoid(preds["three_star_logit"]) >= 0.5).float()
                 va_3s_acc.append(float((p3 == y_3s).float().mean().item()))
                 if m_ds.sum() > 0:
                     va_ds_mae.append(float((((preds["dragon_surv"] - y_ds).abs() * m_ds).sum() / m_ds.sum()).item()))
+                for i in range(len(bkeys)):
+                    for j in range(i + 1, len(bkeys)):
+                        if bkeys[i] != bkeys[j]:
+                            continue
+                        diff_t = float((comp_t[i] - comp_t[j]).item())
+                        if abs(diff_t) < 0.04:
+                            continue
+                        va_pair_tot += 1
+                        if diff_t * float((comp_p[i] - comp_p[j]).item()) > 0:
+                            va_pair_ok += 1
 
         va_loss = float(np.mean(va_losses))
         va_mae = float(np.mean(va_dest_mae))
         va_acc = float(np.mean(va_3s_acc))
+        va_pair_acc = (va_pair_ok / va_pair_tot) if va_pair_tot > 0 else None
         ds_str = f"ds_mae={np.mean(va_ds_mae):.3f}" if va_ds_mae else "ds_mae=n/a"
+        pr_str = f"pair={va_pair_ok}/{va_pair_tot}({va_pair_acc*100:.0f}%)" if va_pair_tot > 0 else "pair=n/a"
         star = ""
         if va_loss < best_val_loss:
             best_val_loss = va_loss
@@ -450,6 +480,8 @@ def train_opening_planner(
                 "val_dest_mae": round(va_mae, 4),
                 "val_3star_acc": round(va_acc, 4),
                 "val_dragon_surv_mae": round(float(np.mean(va_ds_mae)), 4) if va_ds_mae else None,
+                "val_pair_acc": round(va_pair_acc, 4) if va_pair_acc is not None else None,
+                "val_pair_total": va_pair_tot,
                 "n_train": len(train_samples),
                 "n_val": len(val_samples),
             }
@@ -457,7 +489,7 @@ def train_opening_planner(
         if ep == 1 or ep % 5 == 0 or ep == epochs or star:
             print(
                 f"Ep {ep:02d}/{epochs} | tr={tr_loss_sum/max(1,tr_n):.4f} "
-                f"| val_loss={va_loss:.4f} dest_mae={va_mae*100:.1f}% 3*_acc={va_acc:.3f} {ds_str}{star}"
+                f"| val_loss={va_loss:.4f} dest_mae={va_mae*100:.1f}% 3*_acc={va_acc:.3f} {ds_str} {pr_str}{star}"
             )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
