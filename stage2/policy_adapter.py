@@ -55,9 +55,14 @@ class Stage2PolicyAgent:
     def _build_extra(self, state, army_groups, live_guardian_tile, enemy_hero_tiles, active_spells) -> np.ndarray:
         now = float(state["time"])
         extra = np.zeros((5, GRID_SIZE, GRID_SIZE), dtype=np.float32)
-        # Extra Ch 0 (Ch 8 of S_map): Normalized leaky incoming-DPS damage load [0, 1] at army_tile
+        # Extra Ch 0 (Ch 8 of S_map): Normalized leaky incoming-DPS damage load [0, 1] across active army packs
         # (matches TrajectoryRecorder.add bit-for-bit; replaces noisy single-frame HP bar hurt_ratio)
-        if state.get("army_tile") is not None:
+        pack_loads = state.get("damage_pack_loads")
+        if pack_loads:
+            for ptile, w_p in pack_loads:
+                extra[0] += float(w_p) * np.exp(-0.5 * ((self._gx - float(ptile[0])) ** 2 + (self._gy - float(ptile[1])) ** 2) / 4.0)
+            np.clip(extra[0], 0.0, 1.0, out=extra[0])
+        elif state.get("army_tile") is not None:
             dl = float(state.get("damage_load", 0.0))
             if dl > 0.0:
                 t = state["army_tile"]

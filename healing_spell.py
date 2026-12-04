@@ -353,11 +353,7 @@ class HealingWaveTracker:
             self.offset = seed - warden_seed
             self.prev_small = None
             self.motion_ema = None
-            # Stateful HP memory separating CONFIRMED HEALTHY from BURROWED/OCCLUDED UNKNOWN
-            self.last_valid_hurt = 0.0
-            self.last_valid_hp_pct: float | None = None
-            self.last_valid_hp_t: float | None = None
-            self.last_valid_bars = 0.0
+            self._sub_packs: list[dict] = []  # short-term (1.0s) cache for split secondary army packs
         else:
             # Legacy fallback when no pre-battle reference image is provided.
             self.tracks = DeployedWaveTracks(deployed_at, seed, speed, observation_gap=.62,
@@ -606,6 +602,7 @@ class HealingWaveTracker:
 
         source = None
         selected_bars = []
+        sub_clusters: list[tuple[np.ndarray, float, list]] = []
         if all_troops:
             pts = [p for p, _ in all_troops]
             clusters = self._cluster_bars(pts, max_dist=84.0)
@@ -676,6 +673,23 @@ class HealingWaveTracker:
                     if nrm > 155.0:
                         new_off *= 155.0 / nrm
                     self.offset = 0.72 * self.offset + 0.28 * new_off
+                # Also retain secondary split-army subgroups (>=2 bars inside Warden aura or <=210px of primary pack)
+                # so split Miner/Hog packs fighting the Guardian or flank core are NEVER ignored!
+                main_c = self.army_kf.state[:2]
+                for comp in clusters:
+                    if comp is best_comp or len(comp) < 2:
+                        continue
+                    s_pts = np.asarray([pts[i] for i in comp])
+                    s_center = s_pts.mean(axis=0)
+                    d_main = float(np.linalg.norm(s_center - main_c))
+                    d_w = float(np.linalg.norm(s_center - warden_pos)) if (warden_active and warden_pos is not None) else 999.0
+                    if d_main < 55.0:
+                        continue
+                    if d_main <= 215.0 or d_w <= 195.0:
+                        s_spread = float(np.linalg.norm(s_pts - s_center, axis=1).max()) if len(comp) > 1 else 25.0
+                        sub_clusters.append((s_center, float(np.clip(s_spread + 18.0, 28.0, 68.0)), [all_troops[i] for i in comp]))
+                sub_clusters.sort(key=lambda item: len(item[2]), reverse=True)
+                sub_clusters = sub_clusters[:2]
 
         if source is None:
             # Prefer reliable Warden aura anchor over noisy raw motion; tighten motion step (<=60px) and damping
@@ -750,7 +764,46 @@ class HealingWaveTracker:
             "warden": warden_pos.tolist() if warden_active else None,
             "warden_psr": round(self.warden_psr, 2),
         }
-        return [group]
+        # Merge freshly observed secondary packs with 1.0s short-term burrow persistence cache
+        out_groups = [group]
+        if sub_clusters:
+            self._sub_packs = [
+                {"center": sc.copy(), "radius": sr, "bars": sbars, "seen": float(now)}
+                for sc, sr, sbars in sub_clusters
+            ]
+        else:
+            self._sub_packs = [
+                sp for sp in self._sub_packs
+                if (now - sp["seen"]) <= 1.0 and float(np.linalg.norm(sp["center"] - self.army_kf.state[:2])) >= 55.0
+            ]
+        for idx_s, sp in enumerate(self._sub_packs, start=2):
+            sbars = sp["bars"] if (now - sp["seen"]) < 0.05 else []
+            out_groups.append({
+                "id": idx_s,
+                "center": sp["center"].tolist(),
+                "velocity": [0.0, 0.0],
+                "radius": float(sp["radius"]),
+                "source": "sub_bars" if sbars else "sub_hold",
+                "uncertainty_px": 25.0,
+                "age_seconds": round(max(0.0, float(now) - sp["seen"]), 3),
+                "indicators": len(sbars),
+                "bars": [
+                    {"point": p.tolist(), "yellow": cname in ("yellow", "red"), "color": cname}
+                    for p, cname in sbars
+                ],
+                "hp_mass": {
+                    "green_mass": float(len(sbars)) * 65.0,
+                    "yellow_mass": 0.0,
+                    "red_mass": 0.0,
+                    "hurt_mass": 0.0,
+                    "hurt_ratio": 0.0,
+                    "bar_counts": {"green": len(sbars), "yellow": 0, "red": 0},
+                    "loc_bars": len(sbars),
+                },
+                "warden": None,
+                "warden_psr": 0.0,
+            })
+        return out_groups
 
     def _observe_legacy(self, frame, now):
         self.previous_frames.append((now, frame))

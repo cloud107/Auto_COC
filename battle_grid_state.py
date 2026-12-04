@@ -350,9 +350,10 @@ TH19_GROUND_DPS: dict[str, tuple[float, bool]] = {
     "x_bow": (220.0, False),
     "hidden_tesla": (170.0, False),
     "builder_hut": (135.0, False),
-    "guardian_smasher": (280.0, True),
-    "guardian_longshot": (220.0, True),
-    "guardian_log_thrower": (200.0, True),
+    # TH19 Guardians are high-damage AoE/cleave threats to Miner/Hog packs!
+    "guardian_smasher": (380.0, True),
+    "guardian_longshot": (320.0, True),
+    "guardian_log_thrower": (320.0, True),
 }
 
 
@@ -360,23 +361,37 @@ def estimate_army_incoming_dps(
     buildings: list[GridBuilding],
     army_tile,
     *,
+    army_tiles: list | None = None,
     active_spells: list[dict] | None = None,
     now: float = 0.0,
     live_guardian_tile=None,
     guardian_name: str | None = None,
     guardian_alive: bool = False,
+    enemy_hero_tiles: list | None = None,
 ) -> dict:
-    """Compute live incoming ground DPS (total + AoE/splash subset) targeting `army_tile`.
+    """Compute live incoming ground DPS (total + AoE/splash subset) across ALL active army subgroups.
 
     Respects:
-      - clock-fixed `b.alive` building tracking,
+      - split main-army subgroups (`army_tiles`: primary + secondary packs inside Warden aura),
+      - clock-fixed `b.alive` building tracking (each defense counted at most once, assigned to closest hit pack),
       - exact min/max defense range + Firespitter directional 150-deg cone,
       - active Freeze (slot 12) & Overgrowth (slot 18) spell suppression (0 DPS while frozen/overgrown),
-      - live mobile Guardian range & splash threat.
+      - high-damage AoE mobile Guardians (Smasher/Longshot/Log Thrower, 320-380 Splash DPS),
+      - badge-verified defending Enemy Heroes (deduplicated against tracked Guardian; also acts as
+        a live fallback if an older capture's layout.json predates Guardian YOLO classes!).
     """
-    if army_tile is None:
-        return {"total_dps": 0.0, "splash_dps": 0.0, "n_attackers": 0, "n_frozen": 0, "attackers": []}
-    ax, ay = float(army_tile[0]), float(army_tile[1])
+    packs: list[tuple[float, float]] = []
+    if army_tiles:
+        for t in army_tiles:
+            if t is not None:
+                packs.append((float(t[0]), float(t[1])))
+    elif army_tile is not None:
+        packs.append((float(army_tile[0]), float(army_tile[1])))
+    if not packs:
+        return {
+            "total_dps": 0.0, "splash_dps": 0.0, "n_attackers": 0, "n_frozen": 0,
+            "attackers": [], "per_pack_eff_dps": [],
+        }
 
     def _is_suppressed(tx: float, ty: float) -> bool:
         for sp in (active_spells or []):
@@ -395,6 +410,7 @@ def estimate_army_incoming_dps(
     n_attackers = 0
     n_frozen = 0
     attackers: list[dict] = []
+    per_pack_eff = [0.0 for _ in packs]
 
     for b in buildings:
         if not b.alive or b.name in GUARDIAN_CLASSES:
@@ -403,17 +419,24 @@ def estimate_army_incoming_dps(
         if spec is None or b.outer_range <= 0.0:
             continue
         dps, is_splash = spec
-        dx, dy = ax - float(b.tile[0]), ay - float(b.tile[1])
-        dist = math.hypot(dx, dy)
         r_eff = b.outer_range
         if b.cone_half_angle_rad is not None and b.facing_rad is None:
             r_eff = min(r_eff, 10.5)
-        if dist < b.min_range or dist > r_eff + 0.8:
-            continue
-        if b.facing_rad is not None and b.cone_half_angle_rad is not None:
-            ang = abs((math.atan2(dy, dx) - b.facing_rad + math.pi) % (2.0 * math.pi) - math.pi)
-            if ang > b.cone_half_angle_rad + 0.08:
+        best_pi, best_dist = -1, 1e9
+        for pi, (ax, ay) in enumerate(packs):
+            dx, dy = ax - float(b.tile[0]), ay - float(b.tile[1])
+            dist = math.hypot(dx, dy)
+            if dist < b.min_range or dist > r_eff + 0.8:
                 continue
+            if b.facing_rad is not None and b.cone_half_angle_rad is not None:
+                ang = abs((math.atan2(dy, dx) - b.facing_rad + math.pi) % (2.0 * math.pi) - math.pi)
+                if ang > b.cone_half_angle_rad + 0.08:
+                    continue
+            if dist < best_dist:
+                best_dist = dist
+                best_pi = pi
+        if best_pi < 0:
+            continue
         frozen = _is_suppressed(float(b.tile[0]), float(b.tile[1]))
         if frozen:
             n_frozen += 1
@@ -421,6 +444,7 @@ def estimate_army_incoming_dps(
             total_dps += dps
             if is_splash:
                 splash_dps += dps
+            per_pack_eff[best_pi] += dps if is_splash else (0.35 * dps)
             n_attackers += 1
         attackers.append({
             "name": b.name,
@@ -429,14 +453,22 @@ def estimate_army_incoming_dps(
             "raw_dps": dps,
             "is_splash": is_splash,
             "frozen": frozen,
-            "dist": round(dist, 1),
+            "dist": round(best_dist, 1),
+            "target_idx": best_pi,
         })
 
+    # Tracked TH19 Guardian (high-damage AoE threat across ALL active army packs!)
+    tracked_g_pos: tuple[float, float] | None = None
     if guardian_alive and live_guardian_tile is not None and guardian_name in TH19_GROUND_DPS:
         gx, gy = float(live_guardian_tile[0]), float(live_guardian_tile[1])
-        g_rng = 11.0 if guardian_name == "guardian_longshot" else (7.0 if guardian_name == "guardian_log_thrower" else 3.5)
-        g_dist = math.hypot(ax - gx, ay - gy)
-        if g_dist <= g_rng + 1.0:
+        tracked_g_pos = (gx, gy)
+        g_rng = 11.0 if guardian_name == "guardian_longshot" else (8.5 if guardian_name == "guardian_log_thrower" else 4.5)
+        best_pi, best_dist = -1, 1e9
+        for pi, (ax, ay) in enumerate(packs):
+            gd = math.hypot(ax - gx, ay - gy)
+            if gd <= g_rng + 1.0 and gd < best_dist:
+                best_dist, best_pi = gd, pi
+        if best_pi >= 0:
             gdps, gsplash = TH19_GROUND_DPS[guardian_name]
             gfrozen = _is_suppressed(gx, gy)
             if gfrozen:
@@ -445,6 +477,7 @@ def estimate_army_incoming_dps(
                 total_dps += gdps
                 if gsplash:
                     splash_dps += gdps
+                per_pack_eff[best_pi] += gdps if gsplash else (0.35 * gdps)
                 n_attackers += 1
             attackers.append({
                 "name": guardian_name,
@@ -453,8 +486,50 @@ def estimate_army_incoming_dps(
                 "raw_dps": gdps,
                 "is_splash": gsplash,
                 "frozen": gfrozen,
-                "dist": round(g_dist, 1),
+                "dist": round(best_dist, 1),
+                "target_idx": best_pi,
             })
+
+    # Badge-verified defending Enemy Heroes (and unlabeled Guardian fallback on legacy captures)
+    used_eh: list[tuple[float, float]] = []
+    for et in (enemy_hero_tiles or []):
+        ex, ey = float(et[0]), float(et[1])
+        if tracked_g_pos is not None and math.hypot(ex - tracked_g_pos[0], ey - tracked_g_pos[1]) <= 3.8:
+            continue
+        if any(math.hypot(ex - ux, ey - uy) <= 2.5 for ux, uy in used_eh):
+            continue
+        best_pi, best_dist = -1, 1e9
+        for pi, (ax, ay) in enumerate(packs):
+            ed = math.hypot(ax - ex, ay - ey)
+            if ed <= 6.5 and ed < best_dist:
+                best_dist, best_pi = ed, pi
+        if best_pi < 0:
+            continue
+        used_eh.append((ex, ey))
+        # When no Guardian was labeled in layout.json (legacy captures), a nearby badge-verified purple bar
+        # at the core is often the AoE Guardian -> count as 260 AoE threat; otherwise 200 Hero threat!
+        is_fallback_guard = tracked_g_pos is None and guardian_name is None
+        edps = 260.0 if is_fallback_guard else 200.0
+        esplash = is_fallback_guard
+        efrozen = _is_suppressed(ex, ey)
+        if efrozen:
+            n_frozen += 1
+        else:
+            total_dps += edps
+            if esplash:
+                splash_dps += edps
+            per_pack_eff[best_pi] += edps if esplash else (0.35 * edps)
+            n_attackers += 1
+        attackers.append({
+            "name": "guardian_live" if is_fallback_guard else "enemy_hero",
+            "tile": [round(ex, 2), round(ey, 2)],
+            "dps": 0.0 if efrozen else edps,
+            "raw_dps": edps,
+            "is_splash": esplash,
+            "frozen": efrozen,
+            "dist": round(best_dist, 1),
+            "target_idx": best_pi,
+        })
 
     return {
         "total_dps": round(total_dps, 1),
@@ -462,6 +537,7 @@ def estimate_army_incoming_dps(
         "n_attackers": n_attackers,
         "n_frozen": n_frozen,
         "attackers": attackers,
+        "per_pack_eff_dps": [round(v, 1) for v in per_pack_eff],
     }
 
 
@@ -924,6 +1000,7 @@ class BattlefieldGridEncoder:
         hero_states: list[int] | None = None,
         destruction_pct: float | None = None,
         live_guardian_tile=None,
+        enemy_hero_tiles: list | None = None,
         warden_tome_active: bool = False,
     ) -> dict:
         """Build S_spatial (8, 44, 44) and S_global (D,) for the current 10Hz decision tick."""
@@ -972,8 +1049,9 @@ class BattlefieldGridEncoder:
             if nb.alive:
                 self._splat_gaussian(spatial[3], nb.tile, sigma=1.1, weight=1.0)
 
-        # Ch 4: Main army cluster & Ch 5: Heroes
+        # Ch 4: Main army cluster (primary + split secondary subgroups) & Ch 5: Heroes
         army_tile = None
+        army_tiles: list[np.ndarray] = []
         army_vel_tile = np.zeros(2, dtype=np.float32)
         warden_tile = None
         for g in (army_groups or []):
@@ -981,6 +1059,7 @@ class BattlefieldGridEncoder:
             if inv is not None:
                 center_px = inv @ np.r_[center_px, 1.0]
             c_tile = self.viewport_to_tile(center_px)
+            army_tiles.append(c_tile)
             if army_tile is None:
                 army_tile = c_tile
                 vel_px = np.asarray(g.get("velocity", [0.0, 0.0]), dtype=float)
@@ -1041,11 +1120,13 @@ class BattlefieldGridEncoder:
         incoming_dps = estimate_army_incoming_dps(
             self.buildings,
             army_tile,
+            army_tiles=army_tiles,
             active_spells=active_spells,
             now=now,
             live_guardian_tile=g_tile_eff,
             guardian_name=(self.guardian.name if self.guardian is not None else None),
             guardian_alive=bool(self.guardian is not None and self.guardian.alive),
+            enemy_hero_tiles=enemy_hero_tiles,
         )
         damage_state = self.damage_tracker.update(
             now,
@@ -1054,12 +1135,26 @@ class BattlefieldGridEncoder:
             active_spells=active_spells,
             warden_tome_active=warden_tome_active,
         )
+        # Distribute Ch 8 damage-load heat across ALL active army subgroups weighted by each subgroup's incoming DPS
+        pack_loads: list[tuple[np.ndarray, float]] = []
+        dl_total = float(damage_state["damage_load"])
+        if army_tiles and dl_total > 0.0:
+            peff = incoming_dps.get("per_pack_eff_dps") or []
+            max_eff = max(peff) if peff else 0.0
+            for pi, ptile in enumerate(army_tiles):
+                if max_eff > 1e-3 and pi < len(peff):
+                    w_p = dl_total * float(np.clip(peff[pi] / max_eff, 0.35 if pi == 0 else 0.0, 1.0))
+                else:
+                    w_p = dl_total if pi == 0 else (0.5 * dl_total)
+                if w_p > 0.01:
+                    pack_loads.append((ptile, w_p))
 
         return {
             "time": round(now, 3),
             "spatial": spatial,
             "global": global_vec,
             "army_tile": army_tile,
+            "army_tiles": army_tiles,
             "army_vel_tile": army_vel_tile,
             "warden_tile": warden_tile,
             "guardian": self.guardian,
@@ -1068,6 +1163,7 @@ class BattlefieldGridEncoder:
             "incoming_dps": incoming_dps,
             "damage_load": damage_state["damage_load"],
             "damage_state": damage_state,
+            "damage_pack_loads": pack_loads,
         }
 
 
@@ -1436,9 +1532,13 @@ class TrajectoryRecorder:
         self.spatials.append(state["spatial"].astype(np.float16))
         self.globals.append(state["global"].astype(np.float32))
         extra = np.zeros((5, GRID_SIZE, GRID_SIZE), dtype=np.float32)
-        # Extra Ch 0 (Ch 8 of S_map): Normalized leaky incoming-DPS damage load [0, 1] at army_tile
-        # (replaces noisy single-frame HP bar hurt_ratio; burrow-immune & pauses under Tome/Heal!)
-        if state.get("army_tile") is not None:
+        # Extra Ch 0 (Ch 8 of S_map): Normalized leaky incoming-DPS damage load [0, 1] across active army packs
+        pack_loads = state.get("damage_pack_loads")
+        if pack_loads:
+            for ptile, w_p in pack_loads:
+                self._splat(extra[0], ptile, sigma=2.0, weight=float(w_p))
+            np.clip(extra[0], 0.0, 1.0, out=extra[0])
+        elif state.get("army_tile") is not None:
             dl = float(state.get("damage_load", 0.0))
             if dl > 0.0:
                 self._splat(extra[0], state["army_tile"], sigma=2.0, weight=dl)

@@ -29,6 +29,7 @@ from battle_grid_state import (
     ArmyDamageLoadTracker,
     BattlefieldGridEncoder,
     GuardianTracker,
+    detect_enemy_hero_bars,
     estimate_army_incoming_dps,
 )
 from dragon_ice_block import BattleCamera, VIEWPORT
@@ -57,6 +58,8 @@ SHORT_DEF_NAMES = {
     "guardian_smasher": "G-SMASH",
     "guardian_longshot": "G-LONG",
     "guardian_log_thrower": "G-LOG",
+    "guardian_live": "GUARD",
+    "enemy_hero": "HERO",
 }
 
 
@@ -410,23 +413,43 @@ def render_audit_video(ep_dir: Path, out_mp4: Path, *, max_seconds: float = 65.0
         inv = cv2.invertAffineTransform(tr) if tr is not None else None
 
         army_tile = None
+        army_tiles = []
+        pack_centers_vp = []
         if groups:
-            g0 = groups[0]
-            cx, cy = float(g0["center"][0]), float(g0["center"][1])
-            rad = float(g0["radius"])
-            c_ref = (inv @ np.r_[cx, cy, 1.0]) if inv is not None else np.array([cx, cy])
-            army_tile = encoder.viewport_to_tile(c_ref)
+            for g_i in groups:
+                gcx, gcy = float(g_i["center"][0]), float(g_i["center"][1])
+                pack_centers_vp.append((gcx, gcy))
+                c_ref = (inv @ np.r_[gcx, gcy, 1.0]) if inv is not None else np.array([gcx, gcy])
+                army_tiles.append(encoder.viewport_to_tile(c_ref))
+            army_tile = army_tiles[0]
+            cx, cy = pack_centers_vp[0]
+            rad = float(groups[0]["radius"])
         else:
             cx, cy, rad = 600.0, 480.0, 50.0
+
+        # Detect badge-verified defending Enemy Heroes & unlabeled Guardians near any active army pack
+        enemy_tiles = []
+        if pack_centers_vp:
+            pts_scan = list(pack_centers_vp)
+            if encoder.guardian is not None:
+                pts_scan.append(tuple(encoder.tile_to_viewport(encoder.guardian.tile, transform=tr)))
+            lo = np.rint(np.min(pts_scan, axis=0) - 200).astype(int)
+            hi = np.rint(np.max(pts_scan, axis=0) + 200).astype(int)
+            roi_eh = (max(0, lo[0]), max(75, lo[1]), min(VIEWPORT[0], hi[0]), min(820, hi[1]))
+            for ex, ey in detect_enemy_hero_bars(fr, pre_bgr, roi_eh):
+                pt = inv @ np.r_[ex, ey, 1.0] if inv is not None else np.array([ex, ey])
+                enemy_tiles.append(encoder.viewport_to_tile(pt))
 
         dps_info = estimate_army_incoming_dps(
             encoder.buildings,
             army_tile,
+            army_tiles=army_tiles,
             active_spells=active_spells,
             now=t_rel,
             live_guardian_tile=g_tile,
             guardian_name=(encoder.guardian.name if encoder.guardian else None),
             guardian_alive=bool(encoder.guardian is not None and encoder.guardian.alive),
+            enemy_hero_tiles=enemy_tiles,
         )
         dstate = dmg_tracker.update(
             t_rel,
@@ -451,27 +474,31 @@ def render_audit_video(ep_dir: Path, out_mp4: Path, *, max_seconds: float = 65.0
                 cv2.circle(vis, sp_i, r_px, (80, 210, 90), 2, cv2.LINE_AA)
                 cv2.putText(vis, "OG", (sp_i[0] - 10, sp_i[1] - r_px - 4), font, 0.42, (80, 210, 90), 2)
 
-        # 2. Draw live incoming DPS targeting lines from defenses to army centroid
-        if groups:
-            ac_i = (int(round(cx)), int(round(cy)))
+        # 2. Draw live incoming DPS targeting lines from defenses/Guardian to the EXACT hit army subgroup!
+        if pack_centers_vp:
             for att in dps_info["attackers"]:
+                t_idx = int(att.get("target_idx", 0))
+                tx_c, ty_c = pack_centers_vp[t_idx] if 0 <= t_idx < len(pack_centers_vp) else pack_centers_vp[0]
+                ac_i = (int(round(tx_c)), int(round(ty_c)))
                 dp = encoder.tile_to_viewport(att["tile"], transform=tr)
                 dp_i = (int(round(dp[0])), int(round(dp[1])))
-                sname = SHORT_DEF_NAMES.get(att["name"], att["name"][:4].upper())
+                sname = SHORT_DEF_NAMES.get(att["name"], att["name"][:5].upper())
                 if att["frozen"]:
                     cv2.line(vis, dp_i, ac_i, (255, 225, 90), 1, cv2.LINE_AA)
                     cv2.circle(vis, dp_i, 7, (255, 225, 90), 2)
                     cv2.putText(vis, f"{sname} FRZ", (dp_i[0] + 8, dp_i[1] - 4), font, 0.38, (255, 225, 90), 1, cv2.LINE_AA)
                 elif att["is_splash"]:
-                    cv2.line(vis, dp_i, ac_i, (55, 65, 255), 2, cv2.LINE_AA)
-                    cv2.circle(vis, dp_i, 8, (55, 65, 255), 2)
-                    cv2.putText(vis, f"{sname} {int(att['dps'])}", (dp_i[0] + 8, dp_i[1] - 4), font, 0.40, (90, 125, 255), 2, cv2.LINE_AA)
+                    is_g = att["name"].startswith("guardian")
+                    col_sp = (255, 55, 235) if is_g else (55, 65, 255)
+                    cv2.line(vis, dp_i, ac_i, col_sp, 3 if is_g else 2, cv2.LINE_AA)
+                    cv2.circle(vis, dp_i, 10 if is_g else 8, col_sp, 2)
+                    cv2.putText(vis, f"{sname} {int(att['dps'])}", (dp_i[0] + 10, dp_i[1] - 4), font, 0.44 if is_g else 0.40, col_sp, 2, cv2.LINE_AA)
                 else:
                     cv2.line(vis, dp_i, ac_i, (40, 175, 255), 1, cv2.LINE_AA)
                     cv2.circle(vis, dp_i, 6, (40, 175, 255), 2)
                     cv2.putText(vis, f"{sname} {int(att['dps'])}", (dp_i[0] + 8, dp_i[1] - 4), font, 0.38, (60, 200, 255), 1, cv2.LINE_AA)
 
-        # 3. Draw army localization ring + velocity arrow + Warden halo + localization bar dots
+        # 3. Draw primary + secondary split army rings + velocity arrow + Warden halo + localization bar dots
         if groups:
             st_lbl = dstate["status"]
             ring_col = (
@@ -481,19 +508,25 @@ def render_audit_video(ep_dir: Path, out_mp4: Path, *, max_seconds: float = 65.0
                 else (40, 195, 255) if st_lbl == "MODERATE_FIRE"
                 else (80, 235, 110)
             )
-            cv2.circle(vis, (int(round(cx)), int(round(cy))), int(round(rad)), ring_col, 3 if st_lbl in ("HEAL_RECOMMENDED", "INVULN_TOME") else 2, cv2.LINE_AA)
-            cv2.drawMarker(vis, (int(round(cx)), int(round(cy))), ring_col, cv2.MARKER_CROSS, 14, 2)
-            vx, vy = float(groups[0]["velocity"][0]), float(groups[0]["velocity"][1])
-            if math.hypot(vx, vy) >= 8.0:
-                cv2.arrowedLine(
-                    vis,
-                    (int(round(cx)), int(round(cy))),
-                    (int(round(cx + vx * 0.6)), int(round(cy + vy * 0.6))),
-                    (255, 255, 255), 2, cv2.LINE_AA, tipLength=0.28,
-                )
-            for bpt in groups[0].get("bars", []):
-                bx, by = int(round(bpt["point"][0])), int(round(bpt["point"][1]))
-                cv2.circle(vis, (bx, by), 3, (90, 255, 110), -1)
+            for gi_idx, g_item in enumerate(groups):
+                gcx, gcy = int(round(g_item["center"][0])), int(round(g_item["center"][1]))
+                grad = int(round(g_item["radius"]))
+                if gi_idx == 0:
+                    cv2.circle(vis, (gcx, gcy), grad, ring_col, 3 if st_lbl in ("HEAL_RECOMMENDED", "INVULN_TOME") else 2, cv2.LINE_AA)
+                    cv2.drawMarker(vis, (gcx, gcy), ring_col, cv2.MARKER_CROSS, 14, 2)
+                    vx, vy = float(g_item["velocity"][0]), float(g_item["velocity"][1])
+                    if math.hypot(vx, vy) >= 8.0:
+                        cv2.arrowedLine(
+                            vis, (gcx, gcy), (int(round(gcx + vx * 0.6)), int(round(gcy + vy * 0.6))),
+                            (255, 255, 255), 2, cv2.LINE_AA, tipLength=0.28,
+                        )
+                else:
+                    sub_col = (240, 190, 60)
+                    cv2.circle(vis, (gcx, gcy), grad, sub_col, 2, cv2.LINE_AA)
+                    cv2.putText(vis, f"SUB#{gi_idx + 1}", (gcx - 20, gcy - grad - 5), font, 0.42, sub_col, 2)
+                for bpt in g_item.get("bars", []):
+                    bx, by = int(round(bpt["point"][0])), int(round(bpt["point"][1]))
+                    cv2.circle(vis, (bx, by), 3, (90, 255, 110), -1)
             if groups[0].get("warden") is not None:
                 wx, wy = groups[0]["warden"]
                 cv2.circle(vis, (int(round(wx)), int(round(wy))), 18, (255, 240, 120), 2, cv2.LINE_AA)

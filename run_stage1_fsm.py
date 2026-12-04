@@ -866,6 +866,7 @@ def run_stage1(adb, args):
                 card_counts=card_counts,
                 hero_states=hero_states,
                 live_guardian_tile=live_guardian_tile,
+                enemy_hero_tiles=enemy_tiles,
                 warden_tome_active=(elapsed_main <= warden_tome_until),
             )
             if guardian_tracker is not None and not guardian_tracker.alive and encoder.guardian is not None:
