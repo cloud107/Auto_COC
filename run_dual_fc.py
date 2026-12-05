@@ -349,6 +349,7 @@ def main() -> None:
     parser.add_argument("--save-clean-frames", action="store_true", help="Save clean unannotated frames")
     parser.add_argument("--stage2-policy", type=Path, default=None, help="Optional Stage 2 checkpoint .pt")
     parser.add_argument("--stage2-temp", type=float, default=0.0)
+    parser.add_argument("--micro-ucb", action="store_true", help="Enable training-only Rage/Tome timing-bucket UCB exploration (buckets 0..3)")
     parser.add_argument("--opening-planner", type=Path, default=None, help="Optional Stage 1 OpeningPlannerNet .pt checkpoint (24-choose-1)")
     parser.add_argument("--opening-temp", type=float, default=0.0, help="Opening planner sampling temperature (0.0=greedy)")
     parser.add_argument("--opening-explore", choices=("none", "diverse", "ucb"), default="none", help="Opening exploration mode for paired A/B collection")
@@ -423,6 +424,10 @@ def main() -> None:
                     continue
         print(f"[DUAL-FC] Loaded opening visit history for {len(opening_visits)} (account, layout) bases", flush=True)
     consecutive_failures = 0
+    # Training-only UCB1 tracker over Rage/Tome timing buckets 0..3
+    micro_ucb_counts = {b: 0 for b in range(4)}
+    micro_ucb_sums = {b: 0.0 for b in range(4)}
+    micro_ucb_total = 0
 
     for rnd in range(1, args.rounds + 1):
         for acc in accounts:
@@ -490,8 +495,21 @@ def main() -> None:
                     cmd.append("--save-clean-frames")
                 if not args.record_video:
                     cmd.append("--no-record-video")
+                chosen_micro_bucket = None
                 if args.stage2_policy:
                     cmd.extend(["--stage2-policy", str(args.stage2_policy), "--stage2-temp", str(args.stage2_temp)])
+                    if args.micro_ucb:
+                        import math
+                        unvisited = [b for b in range(4) if micro_ucb_counts[b] == 0]
+                        if unvisited:
+                            chosen_micro_bucket = unvisited[0]
+                        else:
+                            chosen_micro_bucket = max(
+                                range(4),
+                                key=lambda b: (micro_ucb_sums[b] / micro_ucb_counts[b])
+                                + 0.35 * math.sqrt(math.log(micro_ucb_total + 1.0) / micro_ucb_counts[b]),
+                            )
+                        cmd.extend(["--micro-explore-bucket", str(chosen_micro_bucket)])
                 if args.opening_planner:
                     cmd.extend(["--opening-planner", str(args.opening_planner), "--opening-temp", str(args.opening_temp)])
                 if args.opening_explore != "none":
@@ -544,6 +562,14 @@ def main() -> None:
                         bucket = opening_visits.setdefault((acc, slot), {})
                         cid_i = int(entry["candidate_id"])
                         bucket[cid_i] = bucket.get(cid_i, 0) + 1
+                    if chosen_micro_bucket is not None:
+                        entry["micro_explore_bucket"] = chosen_micro_bucket
+                        if entry.get("final_destruction") is not None and entry.get("audit_pass", True):
+                            st_val = int(entry.get("final_stars") or 0)
+                            rew = float(entry["final_destruction"]) / 100.0 + 0.30 * (st_val >= 2) + 0.30 * (st_val >= 3)
+                            micro_ucb_counts[chosen_micro_bucket] += 1
+                            micro_ucb_sums[chosen_micro_bucket] += rew
+                            micro_ucb_total += 1
                 ep_healthy = (
                     proc.returncode == 0
                     and entry.get("final_destruction") is not None

@@ -276,6 +276,7 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
     a_grid = ep.get("a_grid")
     freeze_empty_flags = np.zeros(t_len, dtype=bool)
     og_th_seal_flags = np.zeros(t_len, dtype=bool)
+    rage_empty_flags = np.zeros(t_len, dtype=bool)
 
     # 3. Action-specific local credit over the immediate 5-8s post-action window (exact real wall-clock seconds!)
     for t in range(t_len):
@@ -347,35 +348,56 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
                 incoming_dps=inc_dps,
             )
 
-        elif s == 17:  # CC Rage Spell: reward high-DPS core melt + incoming DPS plunge + Tome synergy
+        elif s == 17:  # CC Rage Spell: 5-tile live TH/core coverage + core_drop_6s + DPS plunge + Tome (±3s) sync (NO d_edge, NO dest_gain_6s!)
             rc_g = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
             rr_g = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
             if 0 <= rc_g < GRID_SIZE and 0 <= rr_g < GRID_SIZE:
-                r0, r1 = max(0, rr_g - 6), min(GRID_SIZE, rr_g + 7)
-                c0, c1 = max(0, rc_g - 6), min(GRID_SIZE, rc_g + 7)
-                rage_core = float(s_map[t, 1, r0:r1, c0:c1].sum())
+                r0, r1 = max(0, rr_g - 5), min(GRID_SIZE, rr_g + 6)
+                c0, c1 = max(0, rc_g - 5), min(GRID_SIZE, rc_g + 6)
+                sub_yy = _GRID_YY[r0:r1, c0:c1] - rr_g
+                sub_xx = _GRID_XX[r0:r1, c0:c1] - rc_g
+                circ5 = (sub_yy * sub_yy + sub_xx * sub_xx) <= 25.0
+                rage_th_max = float(s_map[t, 0, r0:r1, c0:c1][circ5].max()) if circ5.any() else 0.0
+                rage_core_sum = float(s_map[t, 1, r0:r1, c0:c1][circ5].sum()) if circ5.any() else 0.0
+                rage_core_max = float(s_map[t, 1, r0:r1, c0:c1][circ5].max()) if circ5.any() else 0.0
             else:
-                rage_core = 0.0
-            has_tome_syn = bool(len(tome_ticks) > 0 and np.min(np.abs(times[tome_ticks] - times[t])) <= 2.5)
+                rage_th_max, rage_core_sum, rage_core_max = 0.0, 0.0, 0.0
+
+            has_th5 = rage_th_max >= 0.25
+            has_tome_syn = bool(len(tome_ticks) > 0 and np.min(np.abs(times[tome_ticks] - times[t])) <= 3.0)
+            dps_t = 0.0
             dps_drop_bonus = 0.0
-            low_dps_rage = False
             if has_dps:
                 dps_t = float(inc_dps[_idx_at_dt(times, t, -0.5) : t + 1, 0].max())
                 dps_after = float(inc_dps[_idx_at_dt(times, t, 4.5) : min(t_len, t_end6 + 1), 0].mean())
-                if dps_t >= 450.0:
-                    dps_drop_frac = max(0.0, dps_t - dps_after) / max(300.0, dps_t)
+                if dps_t >= 550.0:
+                    dps_drop_frac = max(0.0, dps_t - dps_after) / max(350.0, dps_t)
                     dps_drop_bonus = float(np.clip(0.14 * dps_drop_frac, 0.0, 0.12))
-                elif dps_t < 240.0 and rage_core < 35.0 and dest_gain_6s < 0.04:
-                    low_dps_rage = True
-            burst = 1.4 * dest_gain_6s + 0.8 * core_drop_6s + dps_drop_bonus + (0.18 if th_fell_6s else 0.0)
-            if has_tome_syn and (burst >= 0.12 or th_fell_6s):
-                burst += 0.08
-            if low_dps_rage or dest_gain_6s < 0.02:
-                r_act[t] = -0.10
-            elif burst >= 0.12 or th_fell_6s:
-                r_act[t] = float(np.clip(burst, 0.08, 0.36))
+
+            # Unambiguous outer-trash / empty Rage (no live TH & sparse core defenses within 5-tile circle; zero d_edge bias!)
+            is_empty_rage = (not has_th5) and (
+                (rage_core_sum < 8.0)
+                or (rage_core_sum < 18.0 and rage_core_max < 0.65 and (not has_tome_syn) and (dps_t < 900.0 or core_drop_6s < 0.16))
+            )
+            is_weak_rage = (not has_th5) and (not th_fell_6s) and (
+                (rage_core_sum < 26.0 and (not has_tome_syn) and core_drop_6s < 0.18)
+                or (has_dps and dps_t < 420.0 and rage_core_sum < 32.0 and (not has_tome_syn))
+            )
+
+            if is_empty_rage:
+                rage_empty_flags[t] = True
+                r_act[t] = -0.18  # Triggers AWR_w=0.0 + Unlikelihood suppression for clear outer-trash / empty Rage
+            elif is_weak_rage:
+                r_act[t] = -0.09  # Mild negative credit (capped <= 0.70, no Unlikelihood)
             else:
-                r_act[t] = float(np.clip(burst - 0.04, -0.05, 0.16))
+                core_dens_bonus = float(np.clip((rage_core_sum - 20.0) / 140.0, 0.0, 0.08)) if rage_core_sum >= 24.0 else 0.0
+                th_bonus = 0.16 if th_fell_6s else (0.06 if has_th5 else 0.0)
+                tome_bonus = 0.09 if has_tome_syn else 0.0
+                burst = 0.95 * core_drop_6s + core_dens_bonus + dps_drop_bonus + th_bonus + tome_bonus
+                if burst >= 0.14 or th_fell_6s or (has_tome_syn and (has_th5 or rage_core_sum >= 30.0)):
+                    r_act[t] = float(np.clip(burst, 0.08, 0.36))
+                else:
+                    r_act[t] = float(np.clip(burst - 0.05, -0.06, 0.12))
 
         elif s == 12:  # Freeze Spell: check live core defense density within 4 tiles + exact real-second stagger vs RC!
             dt_rc = float(np.min(np.abs(times[rc_ticks] - times[t]))) if len(rc_ticks) > 0 else 99.0
@@ -473,6 +495,7 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
 
     ep["freeze_empty_flags"] = freeze_empty_flags
     ep["og_th_seal_flags"] = og_th_seal_flags
+    ep["rage_empty_flags"] = rage_empty_flags
     return r_env, r_act
 
 
@@ -681,6 +704,8 @@ def assign_step_credit_and_gae(
     n_freeze_empty = 0
     n_og_total = 0
     n_og_th_seal = 0
+    n_rage_total = 0
+    n_rage_empty = 0
 
     for ep in ds.episodes:
         if "r_tot" not in ep or "r_act" not in ep or "step_returns" not in ep:
@@ -752,6 +777,10 @@ def assign_step_credit_and_gae(
                 n_og_total += 1
                 if ep.get("og_th_seal_flags") is not None and bool(ep["og_th_seal_flags"][ti]):
                     n_og_th_seal += 1
+            elif int(ep["a_slot"][ti]) == 17:
+                n_rage_total += 1
+                if ep.get("rage_empty_flags") is not None and bool(ep["rage_empty_flags"][ti]):
+                    n_rage_empty += 1
 
     gae_mean = float(np.mean(all_act_gae)) if all_act_gae else 0.0
     gae_std = max(float(np.std(all_act_gae)), 1e-4) if all_act_gae else 1.0
@@ -788,10 +817,10 @@ def assign_step_credit_and_gae(
         # Hard constraints on bad actions:
         # 1) Any action with r_act < 0 is strictly capped at <= bad_act_max_weight (0.70);
         # 2) Active Unlikelihood suppression (w = 0.0 + -log(1 - p(a_bad|s))) is restricted STRICTLY to
-        #    unambiguous hard tactical blunders: empty Freeze (12), Freeze/RC overlap (10/12), or core-freezing
-        #    Overgrowth (18). NEVER apply Unlikelihood to Heal (11) or Warden Tome (9) so argmax never suppresses them!
+        #    unambiguous hard tactical blunders: empty Freeze (12), Freeze/RC overlap (10/12), empty outer-trash
+        #    Rage (17), or TH-sealing Overgrowth (18). NEVER apply Unlikelihood to Heal (11) or Warden Tome (9)!
         bad_mask = (a_slot != 0) & (r_act < 0.0)
-        unlikelihood_slots = np.isin(a_slot, [10, 12, 18])
+        unlikelihood_slots = np.isin(a_slot, [10, 12, 17, 18])
         severe_bad = unlikelihood_slots & (r_act <= -0.18)
         if bad_mask.any():
             n_bad_capped += int((w[bad_mask] > bad_act_max_weight).sum())
@@ -818,7 +847,8 @@ def assign_step_credit_and_gae(
             f"\n[CREDIT-ASSIGNMENT] Short-Horizon Greedy Credit (gamma={gamma}, lam={gae_lambda}, "
             f"r_act_rms={r_act_scale:.3f}, bad_cap<={bad_act_max_weight:.2f}, "
             f"max_w(r<0)={max_bad_w_seen:.2f}, capped={n_bad_capped}, "
-            f"freeze_empty={n_freeze_empty}/{n_freeze_total}, og_th_seal={n_og_th_seal}/{n_og_total}):"
+            f"freeze_empty={n_freeze_empty}/{n_freeze_total}, og_th_seal={n_og_th_seal}/{n_og_total}, "
+            f"rage_empty={n_rage_empty}/{n_rage_total}):"
         )
         print(f"  [GAE-BY-TIME] {b_str}")
         print(

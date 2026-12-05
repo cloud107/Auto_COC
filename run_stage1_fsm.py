@@ -798,15 +798,22 @@ def run_stage1(adb, args):
     fsm.entry_center = tuple(center_now)
     stage2_agent = None
     if getattr(args, "stage2_policy", None) is not None:
-        from stage2.policy_adapter import Stage2PolicyAgent
+        from stage2.policy_adapter import MICRO_EXPLORE_BUCKET_NAMES, Stage2PolicyAgent
+        mbkt = int(getattr(args, "micro_explore_bucket", -1))
+        mbkt_use = mbkt if mbkt >= 0 else None
         stage2_agent = Stage2PolicyAgent(
             args.stage2_policy,
             device=("cuda:0" if str(args.device) == "0" else str(args.device)),
             temperature=float(getattr(args, "stage2_temp", 0.0)),
+            micro_explore_bucket=mbkt_use,
         )
         report["mode"] = "stage2_neural_policy"
         report["stage2_policy"] = str(args.stage2_policy)
-        print(f"[STAGE2] Loaded neural policy: {args.stage2_policy} (temp={args.stage2_temp})", flush=True)
+        if mbkt_use is not None:
+            report["micro_explore_bucket"] = mbkt_use
+            report["micro_explore_bucket_name"] = MICRO_EXPLORE_BUCKET_NAMES.get(mbkt_use, f"bucket_{mbkt_use}")
+        bkt_str = f" micro_bucket={mbkt_use}({MICRO_EXPLORE_BUCKET_NAMES.get(mbkt_use, '')})" if mbkt_use is not None else ""
+        print(f"[STAGE2] Loaded neural policy: {args.stage2_policy} (temp={args.stage2_temp}{bkt_str})", flush=True)
     recorder = TrajectoryRecorder() if args.record_bc else None
     stream_report = {"samples": [], "casts": []}
     main_stage["fsm_micro"] = stream_report
@@ -1420,6 +1427,7 @@ def main():
     parser.add_argument("--hero-weights", type=Path, default=default_hero_weights, help="Optional 9-class Hero+Guardian YOLO weights")
     parser.add_argument("--stage2-policy", type=Path, default=None, help="Optional Stage 2 FactorizedBattlePolicy .pt checkpoint for live micro")
     parser.add_argument("--stage2-temp", type=float, default=0.0, help="Sampling temperature for Stage 2 policy (0.0=greedy, >0 for RL exploration)")
+    parser.add_argument("--micro-explore-bucket", type=int, default=-1, help="Training-only Rage/Tome timing bucket in 0..3 (-1=disabled for inference/val)")
     parser.add_argument("--opening-planner", type=Path, default=None, help="Optional Stage 1 OpeningPlannerNet .pt checkpoint (24-choose-1)")
     parser.add_argument("--opening-temp", type=float, default=0.0, help="Sampling temperature for Opening Planner (0.0=greedy)")
     parser.add_argument("--opening-candidate", type=int, default=-1, help="Fixed opening candidate ID in 0..23 (-1=disabled)")

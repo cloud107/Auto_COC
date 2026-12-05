@@ -13,6 +13,14 @@ from potential_fsm import FactorizedAction, HERO_SLOTS, SLOTS, SPELL_SLOTS, comp
 from .policy_net import FactorizedBattlePolicy
 
 
+MICRO_EXPLORE_BUCKET_NAMES = {
+    0: "free_policy",
+    1: "core_gate_mod",
+    2: "core_gate_sync",
+    3: "hold_tome_rage_combo",
+}
+
+
 class Stage2PolicyAgent:
     """Loads a trained Stage 2 checkpoint and emits legal FactorizedAction objects at 10Hz."""
 
@@ -24,6 +32,7 @@ class Stage2PolicyAgent:
         temperature: float = 0.0,
         min_action_prob: float = 0.40,
         action_cooldown_s: float = 0.60,
+        micro_explore_bucket: int | None = None,
     ):
         if device == "auto":
             self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -44,9 +53,11 @@ class Stage2PolicyAgent:
         self.temperature = temperature
         self.min_action_prob = min_action_prob
         self.action_cooldown_s = action_cooldown_s
+        self.micro_explore_bucket = micro_explore_bucket
         self.last_action_at = -99.0
         self.last_rc_ability_at = -99.0
         self.last_freeze_at = -99.0
+        self.last_tome_at = -99.0
 
         yy, xx = np.mgrid[:GRID_SIZE, :GRID_SIZE]
         self._gx = xx.astype(np.float32) + 0.5
@@ -119,8 +130,60 @@ class Stage2PolicyAgent:
         if (now - self.last_freeze_at) < 7.2 and rc_hp_now > 0.30:
             slot_mask[SLOTS["royal_champion"]] = False
 
+        # Training-collection-only Rage(17)/Tome(9) timing-bucket UCB exploration (strictly OFF when None!):
+        # Uses ONLY live core/TH 5-tile contact & incoming DPS (ZERO d_edge restriction!).
+        force_sync_rage = False
+        force_combo_tome = False
+        if self.micro_explore_bucket in (1, 2, 3):
+            bkt = int(self.micro_explore_bucket)
+            at = state.get("army_tile")
+            if at is not None:
+                ac, ar = float(at[0]), float(at[1])
+                circ5 = ((self._gx - ac) ** 2 + (self._gy - ar) ** 2) <= 25.0
+                army_th5 = bool(circ5.any() and float(spatial[0][circ5].max()) >= 0.25)
+                army_core5 = float(spatial[1][circ5].sum()) if circ5.any() else 0.0
+            else:
+                army_th5, army_core5 = False, 0.0
+            inc_d = state.get("incoming_dps") or {}
+            tot_dps = float(inc_d.get("total_dps", 0.0))
+            gw_hp_now = float((hero_hps or {}).get(SLOTS["grand_warden"], 1.0))
+            tome_just_fired = 0.0 <= (now - self.last_tome_at) <= 2.5
+
+            if bkt == 1:  # core_gate_mod: hold Rage until moderate core/TH contact or >=750 DPS
+                rage_ready = army_th5 or (army_core5 >= 22.0) or (tot_dps >= 750.0) or (now >= 18.0)
+                if not rage_ready:
+                    slot_mask[SLOTS["rage_spell"]] = False
+            elif bkt == 2:  # core_gate_sync: hold Rage for strong core/TH or Tome sync; sync immediately on Tome
+                rage_ready = tome_just_fired or army_th5 or (army_core5 >= 32.0) or (tot_dps >= 950.0) or (now >= 22.0)
+                if not rage_ready:
+                    slot_mask[SLOTS["rage_spell"]] = False
+                elif tome_just_fired and slot_mask[SLOTS["rage_spell"]] and (army_th5 or army_core5 >= 16.0 or tot_dps >= 550.0):
+                    force_sync_rage = True
+            elif bkt == 3:  # hold_tome_rage_combo: hold BOTH Tome & Rage for peak core/TH burst, then fire together
+                peak_ready = army_th5 or (army_core5 >= 36.0) or (tot_dps >= 1050.0) or (now >= 22.0)
+                if not peak_ready:
+                    slot_mask[SLOTS["rage_spell"]] = False
+                    if gw_hp_now > 0.35:
+                        slot_mask[SLOTS["grand_warden"]] = False
+                else:
+                    if slot_mask[SLOTS["grand_warden"]] and slot_mask[SLOTS["rage_spell"]] and (army_th5 or army_core5 >= 36.0 or tot_dps >= 1150.0):
+                        force_combo_tome = True
+                    elif tome_just_fired and slot_mask[SLOTS["rage_spell"]]:
+                        force_sync_rage = True
+
         if (now - self.last_action_at) < self.action_cooldown_s:
             return FactorizedAction(0, None, "noop", "stage2_cooldown", phase, slot_mask, None)
+
+        if force_combo_tome:
+            self.last_action_at = now
+            self.last_tome_at = now
+            return FactorizedAction(SLOTS["grand_warden"], None, "hero_ability", "stage2_ucb_b3_tome_combo", phase, slot_mask, None)
+        if force_sync_rage and state.get("army_tile") is not None:
+            at = state["army_tile"]
+            rg = (int(np.clip(round(float(at[0])), 0, GRID_SIZE - 1)), int(np.clip(round(float(at[1])), 0, GRID_SIZE - 1)))
+            _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], SLOTS["rage_spell"], th_channel=spatial[0])
+            self.last_action_at = now
+            return FactorizedAction(SLOTS["rage_spell"], rg, "spell", f"stage2_ucb_b{self.micro_explore_bucket}_rage_sync", phase, slot_mask, gmask)
 
         extra = self._build_extra(state, army_groups, live_guardian_tile, enemy_hero_tiles, active_spells)
         s_map_np = np.concatenate([spatial.astype(np.float32), extra], axis=0)[None, ...]
@@ -174,6 +237,8 @@ class Stage2PolicyAgent:
             self.last_rc_ability_at = now
         elif slot == SLOTS["freeze_spell"]:
             self.last_freeze_at = now
+        elif slot == SLOTS["grand_warden"]:
+            self.last_tome_at = now
         if slot == SLOTS["revive_spell"] and fallen_hero_slot is not None:
             return FactorizedAction(
                 slot, (int(fallen_hero_slot), -1), "revive_hud", f"stage2_revive_p={prob:.2f}", phase, slot_mask, None
