@@ -106,12 +106,18 @@ class OpeningPlannerPolicy:
             for item in ranked:
                 cid = item["candidate_id"]
                 n_i = visit_counts.get(cid, 0)
-                # Also diversify across (side, wing_swap) groups (cid // 9)
+                # Diversify across (side, wing_swap) groups AND across queen_shift / dragon_shift
+                # so UCB explores q=0/+1 and d=0/+1 instead of collapsing onto v2's q=-1 prior!
                 sw_n = sum(v for k, v in visit_counts.items() if (k // 9) == (cid // 9))
+                d_n = sum(v for k, v in visit_counts.items() if ((k % 9) // 3) == ((cid % 9) // 3))
+                q_n = sum(v for k, v in visit_counts.items() if (k % 3) == (cid % 3))
                 item["ucb_score"] = (
                     item["nn_score"]
                     + ucb_c * math.sqrt(math.log(total_n + 1.0) / (n_i + 1.0))
                     - 0.12 * sw_n
+                    - 0.06 * d_n
+                    - 0.09 * q_n
+                    + float(np.random.uniform(0.0, 0.045))
                 )
             chosen = max(ranked, key=lambda x: x["ucb_score"])
             return chosen, ranked
