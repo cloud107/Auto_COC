@@ -1227,7 +1227,7 @@ def run_stage1(adb, args):
             )
             g_name_s2 = encoder.guardian.name if encoder.guardian is not None else None
             g_alive_s2 = bool(encoder.guardian is not None and encoder.guardian.alive)
-            dest_frac_s2 = float(dest_live) / 100.0 if (dest_live is not None and dest_live >= 0) else 0.40
+            dest_frac_s2 = float(sum(1 for b in encoder.buildings if not b.alive)) / float(max(1, len(encoder.buildings)))
             d_air_dps_s2, d_lethal_s2 = estimate_unit_incoming_dps(
                 encoder.buildings,
                 dragon_last_tile,
