@@ -41,6 +41,7 @@ IDX_Q_READY = 18
 IDX_Q_HP = 19
 IDX_Q_DROP05 = 20
 IDX_Q_DROP15 = 21
+IDX_Q_DUR = 22
 IDX_Q_DIST_G = 23
 IDX_Q_DIST_EH = 24
 
@@ -75,6 +76,16 @@ def load_flank_episodes(data_dirs: list[Path], *, allow_val_dirs: bool = False) 
                 feats = z["feats"].astype(np.float32)
                 if len(feats) < 10 or feats.shape[1] != FLANK_FEAT_DIM:
                     continue
+                q_alive_arr = z["queen_alive"].astype(bool)
+                # Include ALL deployed+alive+ability-ready frames (>=1.5s post-deploy) in mask_queen,
+                # including full-HP frames (where CoC hides the HUD HP bar so q_hp==0), so Queen learns
+                # p_queen ~ 0.01 when healthy/holding and p_queen >> 0.5 ONLY on real damage bursts!
+                q_mask_full = (
+                    (feats[:, IDX_Q_DEP] > 0.5)
+                    & (feats[:, IDX_Q_READY] > 0.5)
+                    & q_alive_arr
+                    & ((feats[:, IDX_Q_DUR] * 60.0) >= 1.5)
+                ) | (z["act_queen"].astype(np.int64) > 0)
                 episodes.append({
                     "path": str(npz_p),
                     "times": z["times"].astype(np.float32),
@@ -82,9 +93,9 @@ def load_flank_episodes(data_dirs: list[Path], *, allow_val_dirs: bool = False) 
                     "act_ice": z["act_ice"].astype(np.int64),
                     "act_queen": z["act_queen"].astype(np.int64),
                     "mask_ice": z["mask_ice"].astype(bool),
-                    "mask_queen": z["mask_queen"].astype(bool),
+                    "mask_queen": q_mask_full,
                     "dragon_alive": z["dragon_alive"].astype(bool),
-                    "queen_alive": z["queen_alive"].astype(bool),
+                    "queen_alive": q_alive_arr,
                     "dest": float(int(z["final_destruction"])) if int(z["final_destruction"]) >= 0 else 0.0,
                     "stars": int(z["final_stars"]) if int(z["final_stars"]) >= 0 else 0,
                     "dragon_final_alive": bool(z["dragon_final_alive"]),
@@ -447,7 +458,7 @@ def main() -> None:
 
     tr_ds = FlankWindowDataset(tr_eps, augment=True)
     va_ds = FlankWindowDataset(val_eps, augment=False)
-    sampler = _build_balanced_sampler(tr_ds, action_frac=0.35, epoch_samples=4096)
+    sampler = _build_balanced_sampler(tr_ds, action_frac=0.16, epoch_samples=4096)
     tr_loader = DataLoader(tr_ds, batch_size=args.batch_size, sampler=sampler, num_workers=0)
     va_loader = DataLoader(va_ds, batch_size=128, shuffle=False, num_workers=0)
 
