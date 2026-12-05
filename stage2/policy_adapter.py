@@ -115,8 +115,10 @@ class Stage2PolicyAgent:
         now = float(state["time"])
         spatial = state["spatial"]
         slot_mask, _ = compute_action_masks(card_counts, hero_states, spatial[7])
-        # Never let Stage 2 micro re-cast Ice Block (slot 14, handled by DragonTracker) or Revive when no hero is fallen
+        # Never let Stage 2 micro re-cast Ice Block (slot 14) or Queen Ability (slot 8) — both are owned
+        # exclusively by FlankHeroMicroNet / flank controller across Stage 1 + Stage 2 to avoid dual-net conflicts!
         slot_mask[SLOTS["ice_block"]] = False
+        slot_mask[SLOTS["archer_queen"]] = False
         if fallen_hero_slot is None:
             slot_mask[SLOTS["revive_spell"]] = False
         # Stagger Freeze Spell (slot 12) & RC Frost Flake (slot 10) cleanly past the >7.0s positive chain window:

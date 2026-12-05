@@ -350,6 +350,8 @@ def main() -> None:
     parser.add_argument("--stage2-policy", type=Path, default=None, help="Optional Stage 2 checkpoint .pt")
     parser.add_argument("--stage2-temp", type=float, default=0.0)
     parser.add_argument("--micro-ucb", action="store_true", help="Enable training-only Rage/Tome timing-bucket UCB exploration (buckets 0..3)")
+    parser.add_argument("--flank-policy", type=Path, default=None, help="Optional FlankHeroMicroNet .pt checkpoint for Ice Block (14) & Queen Ability (8)")
+    parser.add_argument("--flank-explore", action="store_true", help="Enable training-only Ice Block / Queen Ability threshold-bucket exploration (0..2)")
     parser.add_argument("--opening-planner", type=Path, default=None, help="Optional Stage 1 OpeningPlannerNet .pt checkpoint (24-choose-1)")
     parser.add_argument("--opening-temp", type=float, default=0.0, help="Opening planner sampling temperature (0.0=greedy)")
     parser.add_argument("--opening-explore", choices=("none", "diverse", "ucb"), default="none", help="Opening exploration mode for paired A/B collection")
@@ -510,6 +512,13 @@ def main() -> None:
                                 + 0.35 * math.sqrt(math.log(micro_ucb_total + 1.0) / micro_ucb_counts[b]),
                             )
                         cmd.extend(["--micro-explore-bucket", str(chosen_micro_bucket)])
+                if args.flank_policy:
+                    cmd.extend(["--flank-policy", str(args.flank_policy)])
+                elif args.flank_explore:
+                    # Cycle (ice_bucket, queen_bucket) evenly across {0,1,2} x {0,1,2} for balanced contrast data
+                    fb_ice = (ep_num - 1) % 3
+                    fb_queen = ((ep_num - 1) // 3 + (ep_num - 1)) % 3
+                    cmd.extend(["--flank-explore-ice", str(fb_ice), "--flank-explore-queen", str(fb_queen)])
                 if args.opening_planner:
                     cmd.extend(["--opening-planner", str(args.opening_planner), "--opening-temp", str(args.opening_temp)])
                 if args.opening_explore != "none":
