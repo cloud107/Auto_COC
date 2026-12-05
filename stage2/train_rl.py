@@ -110,170 +110,237 @@ def _idx_at_dt(times: np.ndarray, t: int, dt_s: float) -> int:
     return max(0, min(len(times) - 1, idx))
 
 
-def _score_warden_tome(
+def _extract_core_footprint_peaks(
+    ch1: np.ndarray,
+    *,
+    lap2_thresh: float = 0.42,
+    drop1_thresh: float = 0.14,
+    min_drop2: float = 0.02,
+    min_val: float = 0.55,
+    min_dist: int = 2,
+) -> np.ndarray:
+    """Extract true live core-defense building footprint centers (col, row) from Ch 1.
+
+    Strips out the flat +0.25 attack-range disk bleed painted by `battle_grid_state.py`
+    (10-16 tile range disks) so deep-core long-range defenses NEVER disguise empty outer grass
+    or outer walls as dense core clusters. Returns float32 array of shape (K, 2) with (col+0.5, row+0.5).
+    """
+    ch = ch1.astype(np.float32, copy=False)
+    if float(ch.max()) < min_val:
+        return np.zeros((0, 2), dtype=np.float32)
+    p = np.pad(ch, 2, mode="edge")
+    c = p[2:-2, 2:-2]
+    n1_up, n1_dn, n1_lt, n1_rt = p[1:-3, 2:-2], p[3:-1, 2:-2], p[2:-2, 1:-3], p[2:-2, 3:-1]
+    n1_max = np.maximum(np.maximum(n1_up, n1_dn), np.maximum(n1_lt, n1_rt))
+    n1_diag = np.maximum(
+        np.maximum(p[1:-3, 1:-3], p[1:-3, 3:-1]),
+        np.maximum(p[3:-1, 1:-3], p[3:-1, 3:-1]),
+    )
+    ring2 = (
+        p[0:-4, 2:-2] + p[4:, 2:-2] + p[2:-2, 0:-4] + p[2:-2, 4:]
+        + p[0:-4, 0:-4] + p[0:-4, 4:] + p[4:, 0:-4] + p[4:, 4:]
+    ) * 0.125
+    lap2 = c - ring2
+    drop1 = c - 0.25 * (n1_up + n1_dn + n1_lt + n1_rt)
+    # Real sigma=1.2 Gaussian building footprints drop on ALL 4 cardinal sides at r=2;
+    # flat range-disk edges stay flat along at least one cardinal side (min_drop2 <= 0).
+    md2 = np.minimum(
+        np.minimum(c - p[0:-4, 2:-2], c - p[4:, 2:-2]),
+        np.minimum(c - p[2:-2, 0:-4], c - p[2:-2, 4:]),
+    )
+    mask = (c >= n1_max) & (c >= n1_diag) & (lap2 >= lap2_thresh) & (drop1 >= drop1_thresh) & (md2 >= min_drop2) & (c >= min_val)
+    ys, xs = np.nonzero(mask)
+    if len(ys) == 0:
+        return np.zeros((0, 2), dtype=np.float32)
+    order = np.argsort(-lap2[ys, xs])
+    kept: list[tuple[float, float]] = []
+    md_sq = float(min_dist * min_dist)
+    for idx in order:
+        y, x = int(ys[idx]), int(xs[idx])
+        if all((y - ky) ** 2 + (x - kx) ** 2 >= md_sq for kx, ky in kept):
+            kept.append((x + 0.5, y + 0.5))
+    return np.asarray(kept, dtype=np.float32)
+
+
+def _count_blob_peaks(ch: np.ndarray, cx: float, cy: float, radius: float, min_val: float = 0.25) -> int:
+    """Count distinct Gaussian peaks (e.g. defending enemy heroes in Ch 10) within `radius` of (cx, cy)."""
+    if float(ch.max()) < min_val:
+        return 0
+    p = np.pad(ch.astype(np.float32, copy=False), 1, mode="constant", constant_values=0.0)
+    c = p[1:-1, 1:-1]
+    lmax = (
+        (c >= p[:-2, 1:-1]) & (c >= p[2:, 1:-1]) & (c >= p[1:-1, :-2]) & (c >= p[1:-1, 2:])
+        & (c >= p[:-2, :-2]) & (c >= p[:-2, 2:]) & (c >= p[2:, :-2]) & (c >= p[2:, 2:])
+        & (c >= min_val)
+    )
+    ys, xs = np.nonzero(lmax)
+    if len(ys) == 0:
+        return 0
+    r2 = float(radius * radius)
+    order = np.argsort(-c[ys, xs])
+    kept: list[tuple[float, float]] = []
+    for idx in order:
+        y, x = float(ys[idx]) + 0.5, float(xs[idx]) + 0.5
+        if (x - cx) ** 2 + (y - cy) ** 2 > r2:
+            continue
+        if all((x - kx) ** 2 + (y - ky) ** 2 >= 4.0 for kx, ky in kept):
+            kept.append((x, y))
+    return len(kept)
+
+
+def _eval_rage_cast_state(
     t: int,
-    t_len: int,
     times: np.ndarray,
     s_map: np.ndarray,
-    a_slot: np.ndarray,
-    dest_mono: np.ndarray,
-    th_alive: np.ndarray,
-    core_mass_mono: np.ndarray,
-    core_init: float,
-    army_mass: np.ndarray,
-    hero_hps: np.ndarray,
-    *,
-    incoming_dps: np.ndarray | None = None,
-) -> float:
-    """Counterfactual burst-risk proxy for Grand Warden Eternal Tome (slot == 9).
+    a_grid: np.ndarray | None,
+    incoming_dps: np.ndarray | None,
+) -> dict:
+    """Pure cast-time state assessment for CC Rage (slot 17) inside its 5.5-tile circle (NO post-cast window, NO d_edge!)."""
+    rc_g = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
+    rr_g = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
+    if not (0 <= rc_g < GRID_SIZE and 0 <= rr_g < GRID_SIZE):
+        return {"valid": False, "n_core5": 0, "has_th5": False, "has_guard5": False, "n_ehero5": 0, "dps_t": 0.0}
 
-    Completely removes noisy single-frame HP-bar `hurt_ratio`; evaluates:
-      1. Pre-cast unfrozen incoming DPS peak (`total_dps` / `splash_dps`) + live core fire + TH proximity
-         (outer low-DPS early casts are penalized regardless of outer building destruction).
-      2. Post-cast 5-8s main-army survival & Warden survival + 6s core demolition burst.
-      3. Core "Warden Tome + CC Rage (slot 17)" (+-2.5 real seconds) synergy bonus.
-    """
+    cx, cy = rc_g + 0.5, rr_g + 0.5
+    r0, r1 = max(0, rr_g - 6), min(GRID_SIZE, rr_g + 7)
+    c0, c1 = max(0, rc_g - 6), min(GRID_SIZE, rc_g + 7)
+    sub_yy = _GRID_YY[r0:r1, c0:c1] - rr_g
+    sub_xx = _GRID_XX[r0:r1, c0:c1] - rc_g
+    circ5 = (sub_yy * sub_yy + sub_xx * sub_xx) <= 30.25  # 5.5t radius
+
+    peaks = _extract_core_footprint_peaks(s_map[t, 1])
+    if len(peaks) > 0:
+        d2 = (peaks[:, 0] - cx) ** 2 + (peaks[:, 1] - cy) ** 2
+        n_core5 = int((d2 <= 30.25).sum())
+    else:
+        n_core5 = 0
+
+    has_th5 = bool(circ5.any() and float(s_map[t, 0, r0:r1, c0:c1][circ5].max()) >= 0.25)
+    has_guard5 = bool(circ5.any() and s_map.shape[1] > 9 and float(s_map[t, 9, r0:r1, c0:c1][circ5].max()) >= 0.25)
+    n_ehero5 = _count_blob_peaks(s_map[t, 10], cx, cy, 5.5) if s_map.shape[1] > 10 else 0
+
+    has_dps = incoming_dps is not None and len(incoming_dps) == len(times)
+    dps_t = float(incoming_dps[_idx_at_dt(times, t, -0.5) : t + 1, 0].max()) if has_dps else 0.0
+    valid = has_th5 or has_guard5 or (n_core5 >= 2)
+    return {
+        "valid": valid,
+        "n_core5": n_core5,
+        "has_th5": has_th5,
+        "has_guard5": has_guard5,
+        "n_ehero5": n_ehero5,
+        "dps_t": dps_t,
+        "has_dps": has_dps,
+    }
+
+
+def _eval_tome_cast_state(
+    t: int,
+    times: np.ndarray,
+    s_map: np.ndarray,
+    incoming_dps: np.ndarray | None,
+) -> dict:
+    """Pure cast-time state assessment for Grand Warden Tome (slot 9) around main army (NO post-cast window, NO d_edge!)."""
     am = s_map[t, 4]
     asum = float(am.sum())
     if asum > 1e-4:
-        ac = float((am * _GRID_XX).sum() / asum)
-        ar = float((am * _GRID_YY).sum() / asum)
+        ac = float((am * _GRID_XX).sum() / asum) + 0.5
+        ar = float((am * _GRID_YY).sum() / asum) + 0.5
     else:
         ac, ar = GRID_SIZE * 0.5, GRID_SIZE * 0.5
 
-    r0, r1 = max(0, int(round(ar)) - 7), min(GRID_SIZE, int(round(ar)) + 8)
-    c0, c1 = max(0, int(round(ac)) - 7), min(GRID_SIZE, int(round(ac)) + 8)
-    local_core = float(s_map[t, 1, r0:r1, c0:c1].sum())
-    core_fire = float(np.clip((local_core - 30.0) / 110.0, 0.0, 1.0))
+    # Real surviving core defense footprints within 6.5 tiles of main army (ignores 12-16t range-disk bleed!)
+    peaks = _extract_core_footprint_peaks(s_map[t, 1])
+    if len(peaks) > 0:
+        d2 = (peaks[:, 0] - ac) ** 2 + (peaks[:, 1] - ar) ** 2
+        n_core7 = int((d2 <= 42.25).sum())  # 6.5t close-combat radius (matches Warden aura & real melee contact)
+    else:
+        n_core7 = 0
 
-    t_end5 = _idx_at_dt(times, t, 5.0)
-    t_end6 = _idx_at_dt(times, t, 6.0)
-    t_end8 = _idx_at_dt(times, t, 8.0)
-    dest_gain_6s = float(dest_mono[t_end6] - dest_mono[t])
-    core_drop_6s = float(max(0.0, core_mass_mono[t] - core_mass_mono[t_end6])) / core_init
-    th_fell_8s = bool(th_alive[t] and (not th_alive[t_end8]))
-
-    if th_alive[t]:
+    th_alive_t = float(s_map[t, 0].max()) >= 0.25
+    if th_alive_t:
         th_r, th_c = np.unravel_index(int(np.argmax(s_map[t, 0])), (GRID_SIZE, GRID_SIZE))
-        dist_th = float(np.hypot(ac - th_c, ar - th_r))
+        dist_th = float(np.hypot(ac - (th_c + 0.5), ar - (th_r + 0.5)))
     else:
         dist_th = 99.0
+    has_th7 = bool(th_alive_t and dist_th <= 8.0)
 
-    if (th_alive[t] and dist_th <= 9.5) or th_fell_8s:
-        th_threat = 1.0
-    elif th_alive[t] and dist_th <= 14.0:
-        th_threat = 0.5
-    else:
-        th_threat = 0.0
-
-    # Live Enemy Guardian (Ch 9) & Defending Enemy Heroes (Ch 10) threat around main army centroid
-    # Guardian (Smasher/Longshot/Log Thrower) is one of the deadliest burst threats to our army!
-    g_alive_t = float(s_map[t, 9].max()) >= 0.25 if s_map.shape[1] > 9 else False
-    guardian_fell_8s = bool(g_alive_t and (float(s_map[t_end8, 9].max()) < 0.25)) if s_map.shape[1] > 9 else False
-    dist_g = 99.0
+    g_alive_t = bool(s_map.shape[1] > 9 and float(s_map[t, 9].max()) >= 0.25)
     if g_alive_t:
         g_r, g_c = np.unravel_index(int(np.argmax(s_map[t, 9])), (GRID_SIZE, GRID_SIZE))
-        dist_g = float(np.hypot(ac - g_c, ar - g_r))
-    guardian_close = bool(g_alive_t and dist_g <= 6.5)
-    guardian_near = bool(g_alive_t and dist_g <= 9.5)
-    if guardian_close or guardian_fell_8s:
-        guardian_threat = 1.0
-    elif guardian_near:
-        guardian_threat = 0.70
+        dist_g = float(np.hypot(ac - (g_c + 0.5), ar - (g_r + 0.5)))
     else:
-        guardian_threat = 0.0
+        dist_g = 99.0
+    guard_close = bool(g_alive_t and dist_g <= 7.0)
+    guard_near = bool(g_alive_t and dist_g <= 9.0)
 
-    ehero_near_max = 0.0
-    ehero_near_sum = 0.0
-    if s_map.shape[1] > 10:
-        er0, er1 = max(0, int(round(ar)) - 8), min(GRID_SIZE, int(round(ar)) + 9)
-        ec0, ec1 = max(0, int(round(ac)) - 8), min(GRID_SIZE, int(round(ac)) + 9)
-        eyy = _GRID_YY[er0:er1, ec0:ec1] - ar
-        exx = _GRID_XX[er0:er1, ec0:ec1] - ac
-        ecirc = (eyy * eyy + exx * exx) <= 64.0  # 8-tile combat radius around main army
-        if ecirc.any():
-            eh_vals = s_map[t, 10, er0:er1, ec0:ec1][ecirc]
-            ehero_near_max = float(eh_vals.max())
-            ehero_near_sum = float(eh_vals.sum())
-    has_ehero_near = ehero_near_max >= 0.25
-    hero_threat = float(np.clip(ehero_near_sum / 14.0, 0.25, 0.75)) if has_ehero_near else 0.0
+    n_ehero7 = _count_blob_peaks(s_map[t, 10], ac, ar, 7.0) if s_map.shape[1] > 10 else 0
 
-    has_dps = incoming_dps is not None and len(incoming_dps) == t_len
+    has_dps = incoming_dps is not None and len(incoming_dps) == len(times)
     if has_dps:
         pk_lo = _idx_at_dt(times, t, -1.0)
         dps_peak_1s = float(incoming_dps[pk_lo : t + 1, 0].max())
         splash_peak_1s = float(incoming_dps[pk_lo : t + 1, 1].max())
-        dps_risk = (
-            0.55 * float(np.clip((dps_peak_1s - 280.0) / 720.0, 0.0, 1.0))
-            + 0.45 * float(np.clip((splash_peak_1s - 160.0) / 500.0, 0.0, 1.0))
-        )
-        risk = float(np.clip(
-            0.45 * dps_risk + 0.20 * core_fire + 0.25 * th_threat + 0.35 * guardian_threat + 0.15 * hero_threat,
-            0.0, 1.0,
-        ))
-        if (
-            dps_peak_1s < 340.0
-            and local_core < 45.0
-            and th_threat < 0.5
-            and guardian_threat < 0.5
-            and hero_threat < 0.30
-        ):
-            return float(np.clip(-0.18 + 0.15 * risk, -0.18, -0.06))
     else:
-        risk = float(np.clip(
-            0.55 * core_fire + 0.35 * th_threat + 0.38 * guardian_threat + 0.16 * hero_threat,
-            0.0, 1.0,
-        ))
-        if local_core < 45.0 and th_threat < 0.5 and guardian_threat < 0.5 and hero_threat < 0.30:
-            return float(np.clip(-0.18 + 0.15 * risk, -0.18, -0.06))
+        dps_peak_1s, splash_peak_1s = 0.0, 0.0
 
-    # 2. Main-army survival 5-8s after Tome (not just Warden himself!)
-    base_lo = _idx_at_dt(times, t, -0.4)
-    army_base = max(float(army_mass[base_lo : t + 1].mean()), 1e-3)
-    lo5, hi8 = t_end5, min(t_len, t_end8 + 1)
-    army_ratio_58 = float(army_mass[lo5:hi8].mean()) / army_base if hi8 > lo5 else 1.0
-    warden_alive_5s = float(hero_hps[t_end5, 2]) > 0.05
+    # Strict close-combat high-threat gate: prevents outer-wall casts triggered by 1 outer defense + 12t+ long-range splash!
+    valid = (
+        has_th7
+        or guard_close
+        or (n_core7 >= 2)
+        or (guard_near and (n_core7 >= 1 or n_ehero7 >= 1) and splash_peak_1s >= 350.0)
+        or (n_core7 >= 1 and n_ehero7 >= 1 and splash_peak_1s >= 650.0)
+    )
+    return {
+        "valid": valid,
+        "n_core7": n_core7,
+        "has_th7": has_th7,
+        "guard_close": guard_close,
+        "guard_near": guard_near,
+        "n_ehero7": n_ehero7,
+        "dps_peak_1s": dps_peak_1s,
+        "splash_peak_1s": splash_peak_1s,
+        "has_dps": has_dps,
+    }
 
-    if army_ratio_58 < 0.55:
-        attrition_pen = -0.20 + 0.22 * (army_ratio_58 / 0.55)
-        if not warden_alive_5s:
-            attrition_pen -= 0.06
-        return float(np.clip(attrition_pen, -0.24, -0.06))
 
-    surv_term = float(np.clip((army_ratio_58 - 0.55) / 0.55, 0.0, 1.0))
-    burst_term = float(np.clip(
-        0.9 * dest_gain_6s + 0.9 * core_drop_6s + (0.18 if th_fell_8s else 0.0) + (0.12 if guardian_fell_8s else 0.0),
-        0.0, 0.38,
-    ))
-    score = (0.28 * surv_term + 0.52 * burst_term) * (0.30 + 0.70 * risk) - 0.07 * (1.0 - risk)
-    # Explicit high-priority bonus for protecting army through Enemy Guardian & Defending Heroes
-    if army_ratio_58 >= 0.65:
-        if guardian_fell_8s:
-            score += 0.12
-        elif guardian_close:
-            score += 0.09
-        elif guardian_near:
-            score += 0.06
-        if has_ehero_near:
-            score += float(np.clip(0.045 * (ehero_near_sum / 12.0), 0.02, 0.055))
-    if not warden_alive_5s:
-        score -= 0.08
-    if dest_gain_6s < 0.02 and (not th_fell_8s) and (not guardian_fell_8s):
-        score -= 0.08
+def _score_warden_tome(
+    t: int,
+    times: np.ndarray,
+    tome_info: dict,
+    rage_ticks: np.ndarray,
+    rage_valid_map: dict[int, bool],
+) -> float:
+    """Pure instantaneous cast-time threat score for Grand Warden Eternal Tome (slot == 9).
 
-    # 3. Core "Warden Tome + CC Rage (slot 17)" synergy bonus (exact +-3.0 real seconds!)
-    # Strictly gated on real high-threat engagement (core/TH/Guardian/Enemy Heroes) so early outer casts cannot game it.
-    rage_ticks = np.flatnonzero(a_slot == 17)
-    has_rage_synergy = bool(len(rage_ticks) > 0 and np.min(np.abs(times[rage_ticks] - times[t])) <= 3.0)
-    if (
-        has_rage_synergy
-        and (risk >= 0.48 or local_core >= 50.0 or th_threat >= 0.5 or guardian_threat >= 0.65)
-        and army_ratio_58 >= 0.65
-        and (dest_gain_6s >= 0.06 or core_drop_6s >= 0.08 or th_fell_8s or guardian_threat >= 0.65)
-    ):
-        score += 0.14
+    Evaluates ONLY live threats on the main army at cast time (NO post-cast window, NO d_edge):
+      - Incoming total_dps & splash_dps
+      - Close-range (7.5t) surviving core defense footprints (Ch 1 range-disk bleed stripped!)
+      - Live Town Hall (Ch 0), live Enemy Guardian (Ch 9, highest weight), Defending Enemy Heroes (Ch 10)
+      - Tome + Rage (+-3.0s) sync bonus STRICTLY gated on BOTH Tome & Rage hitting real high-value targets.
+    """
+    if not tome_info["valid"]:
+        # Outer-wall / low close-threat cast (not engaging TH, Guardian, >=2 core buildings, or lethal splash+core)
+        return -0.14 if (tome_info["n_core7"] == 1 and tome_info["n_ehero7"] >= 1) else -0.17
 
-    return float(np.clip(score, -0.24, 0.46))
+    core_term = 0.055 * min(int(tome_info["n_core7"]), 4)
+    th_term = 0.13 if tome_info["has_th7"] else 0.0
+    guard_term = 0.16 if tome_info["guard_close"] else (0.10 if tome_info["guard_near"] else 0.0)
+    ehero_term = 0.04 * min(int(tome_info["n_ehero7"]), 2)
+    if tome_info["has_dps"]:
+        dps_term = (
+            0.08 * float(np.clip((tome_info["dps_peak_1s"] - 350.0) / 650.0, 0.0, 1.0))
+            + 0.10 * float(np.clip((tome_info["splash_peak_1s"] - 180.0) / 480.0, 0.0, 1.0))
+        )
+    else:
+        dps_term = 0.05
+
+    has_valid_rage_syn = any(
+        abs(float(times[rt] - times[t])) <= 3.0 and rage_valid_map.get(int(rt), False)
+        for rt in rage_ticks
+    )
+    sync_bonus = 0.10 if has_valid_rage_syn else 0.0
+    return float(np.clip(core_term + th_term + guard_term + ehero_term + dps_term + sync_bonus, 0.06, 0.46))
 
 
 def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
@@ -331,10 +398,18 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
     rc_ticks = np.flatnonzero(a_slot == 10)
     heal_ticks = np.flatnonzero(a_slot == 11)
     frz_ticks = np.flatnonzero(a_slot == 12)
+    rage_ticks = np.flatnonzero(a_slot == 17)
     a_grid = ep.get("a_grid")
     freeze_empty_flags = np.zeros(t_len, dtype=bool)
     og_th_seal_flags = np.zeros(t_len, dtype=bool)
     rage_empty_flags = np.zeros(t_len, dtype=bool)
+
+    # Pre-evaluate pure instantaneous cast-time states for Tome (9) & Rage (17)
+    # so their +-3.0s sync bonus is STRICTLY mutually gated (prevents edge double-casts from gaming sync!).
+    rage_infos = {int(rt): _eval_rage_cast_state(int(rt), times, s_map, a_grid, inc_dps) for rt in rage_ticks}
+    tome_infos = {int(wt): _eval_tome_cast_state(int(wt), times, s_map, inc_dps) for wt in tome_ticks}
+    rage_valid_map = {rt: bool(info["valid"]) for rt, info in rage_infos.items()}
+    tome_valid_map = {wt: bool(info["valid"]) for wt, info in tome_infos.items()}
 
     # 3. Action-specific local credit over the immediate 5-8s post-action window (exact real wall-clock seconds!)
     for t in range(t_len):
@@ -399,95 +474,30 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
                 else:
                     r_act[t] = float(np.clip(0.03 + 0.30 * dest_gain_6s, 0.02, 0.12))
 
-        elif s == 9:  # Grand Warden Eternal Tome: live DPS burst peak + TH/core contact + survival + Rage synergy
-            r_act[t] = _score_warden_tome(
-                t, t_len, times, s_map, a_slot, dest_mono, th_alive,
-                core_mass_mono, core_init, army_mass, hero_hps,
-                incoming_dps=inc_dps,
-            )
+        elif s == 9:  # Grand Warden Eternal Tome: PURE instantaneous cast-time threat (NO post-cast window, NO d_edge!)
+            r_act[t] = _score_warden_tome(t, times, tome_infos[t], rage_ticks, rage_valid_map)
 
-        elif s == 17:  # CC Rage Spell: 5.5-tile live TH/core/Guardian/EnemyHero coverage + core_drop_6s + DPS plunge + Tome (±3s) sync (NO d_edge, NO dest_gain_6s!)
-            rc_g = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
-            rr_g = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
-            if 0 <= rc_g < GRID_SIZE and 0 <= rr_g < GRID_SIZE:
-                r0, r1 = max(0, rr_g - 6), min(GRID_SIZE, rr_g + 7)
-                c0, c1 = max(0, rc_g - 6), min(GRID_SIZE, rc_g + 7)
-                sub_yy = _GRID_YY[r0:r1, c0:c1] - rr_g
-                sub_xx = _GRID_XX[r0:r1, c0:c1] - rc_g
-                circ5 = (sub_yy * sub_yy + sub_xx * sub_xx) <= 30.25  # 5.5t radius (5t Rage + 0.5t cell center tolerance)
-                rage_th_max = float(s_map[t, 0, r0:r1, c0:c1][circ5].max()) if circ5.any() else 0.0
-                rage_core_sum = float(s_map[t, 1, r0:r1, c0:c1][circ5].sum()) if circ5.any() else 0.0
-                rage_core_max = float(s_map[t, 1, r0:r1, c0:c1][circ5].max()) if circ5.any() else 0.0
-                rage_guard_max = (
-                    float(s_map[t, 9, r0:r1, c0:c1][circ5].max()) if (circ5.any() and s_map.shape[1] > 9) else 0.0
-                )
-                rage_ehero_max = (
-                    float(s_map[t, 10, r0:r1, c0:c1][circ5].max()) if (circ5.any() and s_map.shape[1] > 10) else 0.0
-                )
-                rage_ehero_sum = (
-                    float(s_map[t, 10, r0:r1, c0:c1][circ5].sum()) if (circ5.any() and s_map.shape[1] > 10) else 0.0
-                )
-            else:
-                rage_th_max, rage_core_sum, rage_core_max = 0.0, 0.0, 0.0
-                rage_guard_max, rage_ehero_max, rage_ehero_sum = 0.0, 0.0, 0.0
-
-            has_th5 = rage_th_max >= 0.25
-            has_guard5 = rage_guard_max >= 0.25
-            has_ehero5 = rage_ehero_max >= 0.25
-            guard_fell_6s = bool(
-                s_map.shape[1] > 9 and float(s_map[t, 9].max()) >= 0.25 and float(s_map[t_end6, 9].max()) < 0.25
-            )
-            has_tome_syn = bool(len(tome_ticks) > 0 and np.min(np.abs(times[tome_ticks] - times[t])) <= 3.0)
-            dps_t = 0.0
-            dps_drop_bonus = 0.0
-            if has_dps:
-                dps_t = float(inc_dps[_idx_at_dt(times, t, -0.5) : t + 1, 0].max())
-                dps_after = float(inc_dps[_idx_at_dt(times, t, 4.5) : min(t_len, t_end6 + 1), 0].mean())
-                if dps_t >= 550.0:
-                    dps_drop_frac = max(0.0, dps_t - dps_after) / max(350.0, dps_t)
-                    dps_drop_bonus = float(np.clip(0.14 * dps_drop_frac, 0.0, 0.12))
-
-            # Unambiguous outer-trash / empty Rage (no live TH, no live Guardian, & sparse core/hero threat; zero d_edge bias!)
-            is_empty_rage = (not has_th5) and (not has_guard5) and (
-                ((not has_ehero5) and rage_core_sum < 8.0)
-                or (
-                    (not has_ehero5)
-                    and rage_core_sum < 18.0
-                    and rage_core_max < 0.65
-                    and (not has_tome_syn)
-                    and (dps_t < 900.0 or core_drop_6s < 0.16)
-                )
-                or (has_ehero5 and rage_core_sum < 4.0 and dps_t < 450.0 and (not has_tome_syn))
-            )
-            is_weak_rage = (not has_th5) and (not th_fell_6s) and (not has_guard5) and (not guard_fell_6s) and (
-                ((not has_ehero5) and rage_core_sum < 26.0 and (not has_tome_syn) and core_drop_6s < 0.18)
-                or (has_dps and dps_t < 420.0 and rage_core_sum < 32.0 and (not has_ehero5) and (not has_tome_syn))
-            )
-
-            if is_empty_rage:
+        elif s == 17:  # CC Rage Spell: PURE instantaneous 5.5t real-footprint target + DPS + mutually-gated Tome sync (NO post-cast window, NO d_edge!)
+            rinfo = rage_infos[t]
+            if not rinfo["valid"]:
+                # Neither live TH, nor live Guardian, nor >=2 real surviving core defense footprints inside 5.5t!
                 rage_empty_flags[t] = True
-                r_act[t] = -0.18  # Triggers AWR_w=0.0 + Unlikelihood suppression for clear outer-trash / empty Rage
-            elif is_weak_rage:
-                r_act[t] = -0.09  # Mild negative credit (capped <= 0.70, no Unlikelihood)
+                r_act[t] = -0.18  # Triggers AWR_w=0.0 + Unlikelihood suppression (NO d_edge penalty!)
             else:
-                core_dens_bonus = float(np.clip((rage_core_sum - 24.0) / 150.0, 0.0, 0.08)) if rage_core_sum >= 26.0 else 0.0
-                th_bonus = 0.16 if th_fell_6s else (0.07 if has_th5 else 0.0)
-                guard_bonus = 0.16 if guard_fell_6s else (0.12 if has_guard5 else 0.0)
-                ehero_bonus = float(np.clip(0.06 * (rage_ehero_sum / 12.0), 0.025, 0.07)) if has_ehero5 else 0.0
-                # Gate map-wide core_drop_6s by actual local target coverage inside the 5.5t Rage circle
-                # so flank Dragon/Queen kills cannot inflate a marginal outer-edge Rage!
-                local_cov = (
-                    1.0 if (has_th5 or has_guard5 or rage_core_sum >= 38.0)
-                    else (0.65 if (has_ehero5 or rage_core_sum >= 22.0) else 0.30)
+                core_term = 0.065 * min(int(rinfo["n_core5"]), 4)
+                th_term = 0.14 if rinfo["has_th5"] else 0.0
+                guard_term = 0.15 if rinfo["has_guard5"] else 0.0
+                ehero_term = 0.04 * min(int(rinfo["n_ehero5"]), 2)
+                dps_term = (
+                    0.08 * float(np.clip((rinfo["dps_t"] - 350.0) / 650.0, 0.0, 1.0))
+                    if rinfo["has_dps"] else 0.03
                 )
-                # Gate Tome sync bonus on real high-value target (TH / Guardian / Enemy Heroes / dense core)
-                has_real_target = has_th5 or has_guard5 or has_ehero5 or (rage_core_sum >= 28.0)
-                tome_bonus = 0.10 if (has_tome_syn and has_real_target) else 0.0
-                burst = 0.75 * core_drop_6s * local_cov + core_dens_bonus + dps_drop_bonus + th_bonus + guard_bonus + ehero_bonus + tome_bonus
-                if burst >= 0.15 or th_fell_6s or has_guard5 or (has_tome_syn and has_real_target):
-                    r_act[t] = float(np.clip(burst, 0.06, 0.42))
-                else:
-                    r_act[t] = float(np.clip(burst - 0.08, -0.09, 0.10))
+                has_valid_tome_syn = any(
+                    abs(float(times[wt] - times[t])) <= 3.0 and tome_valid_map.get(int(wt), False)
+                    for wt in tome_ticks
+                )
+                tome_bonus = 0.10 if has_valid_tome_syn else 0.0
+                r_act[t] = float(np.clip(core_term + th_term + guard_term + ehero_term + dps_term + tome_bonus, 0.08, 0.44))
 
         elif s == 12:  # Freeze Spell: check live core defense density within 4 tiles + exact real-second stagger vs RC!
             dt_rc = float(np.min(np.abs(times[rc_ticks] - times[t]))) if len(rc_ticks) > 0 else 99.0
