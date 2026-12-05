@@ -90,6 +90,12 @@ class FlankHeroController:
         if self.model is None:
             return 0.0, 0.0
         win = tracker.get_window_tensor()  # (F, W)
+        # Seamlessly support both 25-dim v1 checkpoints and 31-dim threat-aware v2 checkpoints
+        if win.shape[0] > self.model.in_features:
+            win = win[: self.model.in_features]
+        elif win.shape[0] < self.model.in_features:
+            pad = np.zeros((self.model.in_features - win.shape[0], win.shape[1]), dtype=np.float32)
+            win = np.concatenate([win, pad], axis=0)
         x = torch.from_numpy(win[None, ...]).to(self.device)
         out = self.model(x)
         p_ice = float(torch.sigmoid(out["ice_logit"])[0].item())

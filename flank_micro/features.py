@@ -11,7 +11,9 @@ from pathlib import Path
 
 import numpy as np
 
-FLANK_FEAT_DIM = 25
+from th19_threat_model import guardian_one_hot
+
+FLANK_FEAT_DIM = 31
 FLANK_WINDOW_LEN = 20  # ~2.0 seconds at 10Hz
 
 FLANK_FEAT_NAMES = (
@@ -40,6 +42,13 @@ FLANK_FEAT_NAMES = (
     "queen_deployed_dur_norm",
     "queen_dist_guard_norm",
     "queen_dist_ehero_norm",
+    # Verified TH19 3-axis live threat + Guardian identity features (indices 25..30)
+    "dragon_air_dps_norm",
+    "dragon_lethal_cnt_norm",
+    "queen_ground_dps_norm",
+    "guardian_is_smasher",
+    "guardian_is_log_thrower",
+    "guardian_is_longshot",
 )
 assert len(FLANK_FEAT_NAMES) == FLANK_FEAT_DIM
 
@@ -90,6 +99,10 @@ class FlankFeatureTracker:
         queen_deployed_at: float | None,
         queen_dist_guard: float | None,
         queen_dist_ehero: float | None,
+        dragon_air_dps: float = 0.0,
+        dragon_lethal_cnt: int = 0,
+        queen_ground_dps: float = 0.0,
+        guardian_name: str | None = None,
     ) -> np.ndarray:
         tb = float(max(0.0, t_battle))
         dhp = float(np.clip(dragon_hud_hp, 0.0, 1.0)) if dragon_alive else 0.0
@@ -114,6 +127,7 @@ class FlankFeatureTracker:
 
         t_since_ice = (tb - self.last_ice_t) if self.last_ice_t is not None else 30.0
         q_dur = max(0.0, tb - float(queen_deployed_at)) if (queen_deployed and queen_deployed_at is not None) else 0.0
+        g_sm, g_lg, g_ls = guardian_one_hot(guardian_name)
 
         vec = np.array(
             [
@@ -142,6 +156,12 @@ class FlankFeatureTracker:
                 min(1.0, q_dur / 60.0),
                 min(1.0, float(queen_dist_guard) / 20.0) if (queen_dist_guard is not None) else 1.0,
                 min(1.0, float(queen_dist_ehero) / 20.0) if (queen_dist_ehero is not None) else 1.0,
+                min(1.0, max(0.0, float(dragon_air_dps)) / 1200.0),
+                min(1.0, max(0.0, float(dragon_lethal_cnt)) / 4.0),
+                min(1.0, max(0.0, float(queen_ground_dps)) / 1000.0),
+                g_sm,
+                g_lg,
+                g_ls,
             ],
             dtype=np.float32,
         )

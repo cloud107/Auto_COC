@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import random
 from pathlib import Path
@@ -9,6 +10,8 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import Dataset, WeightedRandomSampler
+
+from th19_threat_model import guardian_one_hot
 
 GRID_SIZE = 44
 NUM_SLOTS = 18
@@ -209,7 +212,43 @@ class BattleTrajectoryDataset(Dataset):
                         s_ex[t_i, 4] = s_ex[t_i - 1, 4] if t_i > 0 else 0.0
 
                 s_map = np.concatenate([s_sp, s_ex], axis=1)   # (T, 13, 44, 44)
-                s_vec = np.concatenate([s_gl, h_hp], axis=1)   # (T, 26)
+                # Build 6-dim live threat + Guardian identity vector for ALL episodes (new & legacy!):
+                # [total_dps/1200, splash_dps/1000, guardian_dps/500, is_smasher, is_log_thrower, is_longshot]
+                g_name = ""
+                if "guardian_name" in data:
+                    try:
+                        g_name = str(np.asarray(data["guardian_name"]).reshape(-1)[0])
+                    except Exception:
+                        g_name = ""
+                if not g_name:
+                    rj_p = path.parent / "run.json"
+                    if rj_p.exists():
+                        try:
+                            rj_d = json.loads(rj_p.read_text(encoding="utf-8"))
+                            g_obj = rj_d.get("guardian")
+                            if isinstance(g_obj, dict):
+                                g_name = str(g_obj.get("name") or "")
+                            elif isinstance(g_obj, str):
+                                g_name = g_obj
+                        except Exception:
+                            pass
+                g_sm, g_lg, g_ls = guardian_one_hot(g_name)
+                threat_vec = np.zeros((t_len, 6), dtype=np.float32)
+                if incoming_dps is not None:
+                    threat_vec[:, 0] = np.clip(incoming_dps[:, 0] / 1200.0, 0.0, 2.0)
+                    threat_vec[:, 1] = np.clip(incoming_dps[:, 1] / 1000.0, 0.0, 2.0)
+                if "guardian_dps" in data and len(data["guardian_dps"]) == t_len:
+                    threat_vec[:, 2] = np.clip(data["guardian_dps"].astype(np.float32) / 500.0, 0.0, 2.0)
+                else:
+                    # Infer active Guardian contact from Ch 9 & Ch 4 spatial overlap for existing 160 episodes!
+                    g_overlap = (s_map[:, 9].astype(np.float32) * s_map[:, 4].astype(np.float32)).sum(axis=(1, 2))
+                    g_base = 420.0 if g_sm > 0.5 else (360.0 if g_lg > 0.5 else (310.0 if g_ls > 0.5 else 0.0))
+                    threat_vec[:, 2] = np.where(g_overlap > 0.15, g_base / 500.0, 0.0).astype(np.float32)
+                threat_vec[:, 3] = g_sm
+                threat_vec[:, 4] = g_lg
+                threat_vec[:, 5] = g_ls
+
+                s_vec = np.concatenate([s_gl, h_hp, threat_vec], axis=1)   # (T, 34)
                 ep_idx = len(self.episodes)
                 self.episodes.append({
                     "path": str(path),

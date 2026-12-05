@@ -1203,15 +1203,29 @@ def main() -> None:
 
     ckpt = torch.load(args.init_ckpt, map_location=device, weights_only=False)
     cfg = ckpt.get("config", {})
+    data_vec_dim = int(train_ds.episodes[0]["s_vec"].shape[1])
+    ckpt_vec_dim = int(cfg.get("in_vec_dim", 28))
+    target_vec_dim = max(ckpt_vec_dim, data_vec_dim)
     model = FactorizedBattlePolicy(
         in_map_channels=cfg.get("in_map_channels", 13),
-        in_vec_dim=cfg.get("in_vec_dim", 28),
+        in_vec_dim=target_vec_dim,
         hidden_ch=cfg.get("hidden_ch", 64),
         global_dim=cfg.get("global_dim", 128),
         num_slots=cfg.get("num_slots", 18),
         dropout=args.dropout,
     ).to(device)
-    model.load_state_dict(ckpt["model_state"])
+    st = dict(ckpt["model_state"])
+    if target_vec_dim > ckpt_vec_dim and "global_mlp.0.weight" in st:
+        old_w = st["global_mlp.0.weight"]
+        new_w = torch.zeros((old_w.shape[0], target_vec_dim), dtype=old_w.dtype, device=old_w.device)
+        new_w[:, : old_w.shape[1]] = old_w
+        st["global_mlp.0.weight"] = new_w
+        print(
+            f"[STAGE2-RL-GAE] Expanded global_mlp.0.weight {ckpt_vec_dim} -> {target_vec_dim} "
+            f"(+6 live threat/Guardian dims, zero-initialized for exact warm-start)",
+            flush=True,
+        )
+    model.load_state_dict(st)
 
     # Frozen reference policy + Critic for KL regularization and GAE step-level advantage
     ref_model = copy.deepcopy(model).to(device)

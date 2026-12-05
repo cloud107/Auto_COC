@@ -12,6 +12,13 @@ from dragon_ice_block import VIEWPORT
 from export_yolo_layout import intersection_over_union
 from grid_projection import GRID_SIZE
 from outer_lawn_deployment import outer_lawn_cells
+from th19_threat_model import (
+    building_dragon_threat,
+    building_queen_threat,
+    building_swarm_threat,
+    classify_spell_tower_crop_rgb,
+    rage_aura_multiplier,
+)
 
 SPATIAL_CHANNELS = (
     "town_hall",        # Ch 0: Town Hall location heat
@@ -331,6 +338,135 @@ def detect_xbow_modes(
     return results
 
 
+def detect_inferno_modes(
+    pre_rgb: np.ndarray,
+    ring_rgb: np.ndarray,
+    layout: dict,
+    grid,
+    buildings: list[GridBuilding],
+) -> list[dict]:
+    """Infer Inferno Tower target modes ('single' 9-tile vs 'multi' 10-tile) from ONE pre-deployment tap.
+
+    Tapping any Inferno Tower reveals bright white circular range rings for ALL Inferno Towers simultaneously.
+    Single-target has a 9.0-tile ring; Multi-target has a 10.0-tile ring (1.0 tile wider!).
+    We compare radial white-ring diff energy in the single band (8.3..9.3t) vs multi band (9.6..10.6t).
+    """
+    if pre_rgb.shape != ring_rgb.shape:
+        return []
+    h, w = pre_rgb.shape[:2]
+    wdiff = np.maximum(0.0, np.min(ring_rgb.astype(np.float32) - pre_rgb.astype(np.float32), axis=2))
+
+    def sample_max3(tx: float, ty: float) -> float:
+        px, py = grid.grid_to_pixel(tx, ty)
+        ix, iy = int(round(px)), int(round(py))
+        if 1 <= ix < w - 1 and 1 <= iy < h - 1:
+            return float(wdiff[iy - 1:iy + 2, ix - 1:ix + 2].max())
+        return 0.0
+
+    angles = np.linspace(-math.pi, math.pi, 72, endpoint=False)
+    single_radii = (8.4, 8.7, 9.0, 9.25)
+    multi_radii = (9.65, 9.9, 10.15, 10.45)
+    results: list[dict] = []
+
+    inf_detections = [
+        d for d in layout.get("detections", [])
+        if d.get("class") == "inferno_tower" and d.get("confidence", 0.0) >= 0.45
+    ]
+
+    for b in buildings:
+        if b.name != "inferno_tower":
+            continue
+        tx, ty = float(b.tile[0]), float(b.tile[1])
+        s_vals = [
+            min(35.0, max(sample_max3(tx + r * math.cos(a), ty + r * math.sin(a)) for r in single_radii))
+            for a in angles
+        ]
+        m_vals = [
+            min(35.0, max(sample_max3(tx + r * math.cos(a), ty + r * math.sin(a)) for r in multi_radii))
+            for a in angles
+        ]
+        s_score = float(np.mean(s_vals))
+        m_score = float(np.mean(m_vals))
+        best_score = max(s_score, m_score)
+        detected = best_score >= 5.5 and abs(m_score - s_score) >= 1.8
+        mode = ("multi" if m_score > s_score else "single") if detected else None
+
+        if detected and mode is not None:
+            b.mode = mode
+            b.outer_range = 10.0 if mode == "multi" else 9.0
+            vw_src = layout["viewport"]["width"]
+            vh_src = layout["viewport"]["height"]
+            best_det = None
+            best_dist = 1e9
+            for d in inf_detections:
+                x1, y1, x2, y2 = d["bbox_xyxy"]
+                dx_px = (x1 + x2) * 0.5 * w / vw_src
+                dy_px = (y2 * h / vh_src) - 8.0 * h / 960.0
+                dtx, dty = grid.pixel_to_grid(dx_px, dy_px)
+                dist = math.hypot(dtx - tx, dty - ty)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_det = d
+            if best_det is not None and best_dist <= 3.0:
+                best_det["mode"] = mode
+
+        results.append({
+            "id": b.id,
+            "tile": [round(tx, 2), round(ty, 2)],
+            "detected": detected,
+            "mode": mode,
+            "single_score": round(s_score, 1),
+            "multi_score": round(m_score, 1),
+        })
+    return results
+
+
+def detect_spell_tower_types(
+    pre_rgb: np.ndarray,
+    layout: dict,
+    grid,
+    buildings: list[GridBuilding],
+) -> list[dict]:
+    """Zero-tap HSV visual classifier for Spell Towers (rage / poison / invisibility / earthquake)."""
+    h, w = pre_rgb.shape[:2]
+    vp = layout.get("viewport") or {"width": w, "height": h}
+    sx, sy = w / float(vp["width"]), h / float(vp["height"])
+    sp_dets = [
+        d for d in layout.get("detections", [])
+        if d.get("class") == "spell_tower" and d.get("confidence", 0.0) >= 0.45
+    ]
+    results: list[dict] = []
+    for d in sp_dets:
+        x1, y1, x2, y2 = d["bbox_xyxy"]
+        cx, cy = 0.5 * (x1 + x2) * sx, 0.5 * (y1 + y2) * sy
+        rad = max((x2 - x1) * sx, (y2 - y1) * sy) * 0.65
+        crop = pre_rgb[max(0, int(cy - rad)) : min(h, int(cy + rad)), max(0, int(cx - rad)) : min(w, int(cx + rad))]
+        kind, sc = classify_spell_tower_crop_rgb(crop)
+        if kind != "unknown":
+            d["mode"] = kind
+        # Match to GridBuilding
+        dx_px = 0.5 * (x1 + x2) * sx
+        dy_px = y2 * sy - 8.0 * h / 960.0
+        tx, ty = grid.pixel_to_grid(dx_px, dy_px)
+        best_b, best_dist = None, 1e9
+        for b in buildings:
+            if b.name != "spell_tower":
+                continue
+            dist = math.hypot(float(b.tile[0]) - tx, float(b.tile[1]) - ty)
+            if dist < best_dist:
+                best_dist = dist
+                best_b = b
+        if best_b is not None and best_dist <= 3.0 and kind != "unknown":
+            best_b.mode = kind
+        results.append({
+            "id": best_b.id if best_b is not None else None,
+            "tile": [round(tx, 2), round(ty, 2)],
+            "mode": kind,
+            "scores": sc,
+        })
+    return results
+
+
 # Approximate TH19 ground-targeting DPS & AoE/multi-target splash flags for live incoming DPS estimation
 TH19_GROUND_DPS: dict[str, tuple[float, bool]] = {
     "scattershot": (220.0, True),
@@ -368,17 +504,16 @@ def estimate_army_incoming_dps(
     guardian_name: str | None = None,
     guardian_alive: bool = False,
     enemy_hero_tiles: list | None = None,
+    dest_frac: float = 0.35,
 ) -> dict:
-    """Compute live incoming ground DPS (total + AoE/splash subset) across ALL active army subgroups.
+    """Compute verified TH19 live incoming swarm DPS (total + AoE subset + guardian subset) across ALL active army packs.
 
-    Respects:
-      - split main-army subgroups (`army_tiles`: primary + secondary packs inside Warden aura),
-      - clock-fixed `b.alive` building tracking (each defense counted at most once, assigned to closest hit pack),
-      - exact min/max defense range + Firespitter directional 150-deg cone,
-      - active Freeze (slot 12) & Overgrowth (slot 18) spell suppression (0 DPS while frozen/overgrown),
-      - high-damage AoE mobile Guardians (Smasher/Longshot/Log Thrower, 320-380 Splash DPS),
-      - badge-verified defending Enemy Heroes (deduplicated against tracked Guardian; also acts as
-        a live fallback if an older capture's layout.json predates Guardian YOLO classes!).
+    Uses `th19_threat_model.building_swarm_threat`:
+      - Separates lethal Swarm/AoE defenses (Super Wizard 15-target, Firespitter cone, Multi-Inferno, Firecracker,
+        dest%-scaled Revenge Tower, Poison/Rage Spell Towers, Smasher > Log Thrower > Longshot Guardians)
+        from single-target defenses negligible to Miner/Hog packs (Monolith, Single-Inferno, Spiky Tower, TH19=0).
+      - Applies 1.55x Rage Spell Tower aura to alive defenses within 5.5 tiles.
+      - Respects active Freeze (slot 12) & Overgrowth (slot 18) suppression (0 DPS while suppressed).
     """
     packs: list[tuple[float, float]] = []
     if army_tiles:
@@ -389,7 +524,8 @@ def estimate_army_incoming_dps(
         packs.append((float(army_tile[0]), float(army_tile[1])))
     if not packs:
         return {
-            "total_dps": 0.0, "splash_dps": 0.0, "n_attackers": 0, "n_frozen": 0,
+            "total_dps": 0.0, "splash_dps": 0.0, "guardian_dps": 0.0,
+            "n_attackers": 0, "n_frozen": 0,
             "attackers": [], "per_pack_eff_dps": [],
         }
 
@@ -407,6 +543,7 @@ def estimate_army_incoming_dps(
 
     total_dps = 0.0
     splash_dps = 0.0
+    guardian_dps = 0.0
     n_attackers = 0
     n_frozen = 0
     attackers: list[dict] = []
@@ -415,11 +552,15 @@ def estimate_army_incoming_dps(
     for b in buildings:
         if not b.alive or b.name in GUARDIAN_CLASSES:
             continue
-        spec = TH19_GROUND_DPS.get(b.name)
-        if spec is None or b.outer_range <= 0.0:
+        if b.outer_range <= 0.0 and b.name != "spell_tower":
             continue
-        dps, is_splash = spec
-        r_eff = b.outer_range
+        rmult = 1.0 if b.name == "spell_tower" else rage_aura_multiplier(b.tile, buildings)
+        dps, is_splash, _ = building_swarm_threat(
+            b.name, mode=b.mode, dest_frac=dest_frac, rage_mult=rmult
+        )
+        if dps <= 0.0:
+            continue
+        r_eff = b.outer_range if b.outer_range > 0.0 else 9.0
         if b.cone_half_angle_rad is not None and b.facing_rad is None:
             r_eff = min(r_eff, 10.5)
         best_pi, best_dist = -1, 1e9
@@ -448,18 +589,19 @@ def estimate_army_incoming_dps(
             n_attackers += 1
         attackers.append({
             "name": b.name,
+            "mode": b.mode,
             "tile": [round(float(b.tile[0]), 2), round(float(b.tile[1]), 2)],
-            "dps": 0.0 if frozen else dps,
-            "raw_dps": dps,
+            "dps": 0.0 if frozen else round(dps, 1),
+            "raw_dps": round(dps, 1),
             "is_splash": is_splash,
             "frozen": frozen,
             "dist": round(best_dist, 1),
             "target_idx": best_pi,
         })
 
-    # Tracked TH19 Guardian (high-damage AoE threat across ALL active army packs!)
+    # Tracked TH19 Guardian: ALL 3 deal AoE damage; Smasher (420) > Log Thrower (360) > Longshot (310)
     tracked_g_pos: tuple[float, float] | None = None
-    if guardian_alive and live_guardian_tile is not None and guardian_name in TH19_GROUND_DPS:
+    if guardian_alive and live_guardian_tile is not None and guardian_name in GUARDIAN_CLASSES:
         gx, gy = float(live_guardian_tile[0]), float(live_guardian_tile[1])
         tracked_g_pos = (gx, gy)
         g_rng = 11.0 if guardian_name == "guardian_longshot" else (8.5 if guardian_name == "guardian_log_thrower" else 4.5)
@@ -469,12 +611,14 @@ def estimate_army_incoming_dps(
             if gd <= g_rng + 1.0 and gd < best_dist:
                 best_dist, best_pi = gd, pi
         if best_pi >= 0:
-            gdps, gsplash = TH19_GROUND_DPS[guardian_name]
+            g_rmult = rage_aura_multiplier((gx, gy), buildings)
+            gdps, gsplash, _ = building_swarm_threat(guardian_name, dest_frac=dest_frac, rage_mult=g_rmult)
             gfrozen = _is_suppressed(gx, gy)
             if gfrozen:
                 n_frozen += 1
             else:
                 total_dps += gdps
+                guardian_dps += gdps
                 if gsplash:
                     splash_dps += gdps
                 per_pack_eff[best_pi] += gdps if gsplash else (0.35 * gdps)
@@ -482,8 +626,8 @@ def estimate_army_incoming_dps(
             attackers.append({
                 "name": guardian_name,
                 "tile": [round(gx, 2), round(gy, 2)],
-                "dps": 0.0 if gfrozen else gdps,
-                "raw_dps": gdps,
+                "dps": 0.0 if gfrozen else round(gdps, 1),
+                "raw_dps": round(gdps, 1),
                 "is_splash": gsplash,
                 "frozen": gfrozen,
                 "dist": round(best_dist, 1),
@@ -506,16 +650,16 @@ def estimate_army_incoming_dps(
         if best_pi < 0:
             continue
         used_eh.append((ex, ey))
-        # When no Guardian was labeled in layout.json (legacy captures), a nearby badge-verified purple bar
-        # at the core is often the AoE Guardian -> count as 260 AoE threat; otherwise 200 Hero threat!
         is_fallback_guard = tracked_g_pos is None and guardian_name is None
-        edps = 260.0 if is_fallback_guard else 200.0
+        edps = 310.0 if is_fallback_guard else 180.0
         esplash = is_fallback_guard
         efrozen = _is_suppressed(ex, ey)
         if efrozen:
             n_frozen += 1
         else:
             total_dps += edps
+            if is_fallback_guard:
+                guardian_dps += edps
             if esplash:
                 splash_dps += edps
             per_pack_eff[best_pi] += edps if esplash else (0.35 * edps)
@@ -534,11 +678,82 @@ def estimate_army_incoming_dps(
     return {
         "total_dps": round(total_dps, 1),
         "splash_dps": round(splash_dps, 1),
+        "guardian_dps": round(guardian_dps, 1),
         "n_attackers": n_attackers,
         "n_frozen": n_frozen,
         "attackers": attackers,
         "per_pack_eff_dps": [round(v, 1) for v in per_pack_eff],
     }
+
+
+def estimate_unit_incoming_dps(
+    buildings: list[GridBuilding],
+    unit_tile,
+    *,
+    target_unit: str = "dragon",
+    dest_frac: float = 0.20,
+    live_guardian_tile=None,
+    guardian_name: str | None = None,
+    guardian_alive: bool = False,
+) -> tuple[float, int]:
+    """Compute exact TH19 incoming threat DPS & lethal-killer count on Dragon Duke or Archer Queen.
+
+    Respects alive status, Firespitter 150-deg cone, X-Bow air/ground mode, Inferno single/multi mode,
+    dest%-scaled Revenge Tower, 1.55x Rage Spell Tower aura, and all 3 air-capable TH19 Guardians!
+    """
+    if unit_tile is None:
+        return 0.0, 0
+    ux, uy = float(unit_tile[0]), float(unit_tile[1])
+    total = 0.0
+    lethal_cnt = 0
+
+    for b in buildings:
+        if not b.alive or b.name in GUARDIAN_CLASSES:
+            continue
+        r_eff = b.outer_range if b.outer_range > 0.0 else (11.0 if b.name == "spiky_tower" else 0.0)
+        if r_eff <= 0.0:
+            continue
+        if b.cone_half_angle_rad is not None and b.facing_rad is None:
+            r_eff = min(r_eff, 10.5)
+        dx, dy = ux - float(b.tile[0]), uy - float(b.tile[1])
+        dist = math.hypot(dx, dy)
+        if dist < b.min_range or dist > r_eff + 0.8:
+            continue
+        if b.facing_rad is not None and b.cone_half_angle_rad is not None:
+            ang = abs((math.atan2(dy, dx) - b.facing_rad + math.pi) % (2.0 * math.pi) - math.pi)
+            if ang > b.cone_half_angle_rad + 0.08:
+                continue
+        rmult = 1.0 if b.name == "spell_tower" else rage_aura_multiplier(b.tile, buildings)
+        if target_unit == "dragon":
+            dps, is_lethal = building_dragon_threat(b.name, mode=b.mode, dest_frac=dest_frac, rage_mult=rmult)
+            if dps > 0.0:
+                total += dps
+                if is_lethal:
+                    lethal_cnt += 1
+        else:
+            dps = building_queen_threat(b.name, mode=b.mode, dest_frac=dest_frac, rage_mult=rmult)
+            if dps > 0.0:
+                total += dps
+                if dps >= 280.0:
+                    lethal_cnt += 1
+
+    if guardian_alive and live_guardian_tile is not None and guardian_name in GUARDIAN_CLASSES:
+        gx, gy = float(live_guardian_tile[0]), float(live_guardian_tile[1])
+        g_rng = 11.0 if guardian_name == "guardian_longshot" else (8.5 if guardian_name == "guardian_log_thrower" else 5.0)
+        if math.hypot(ux - gx, uy - gy) <= g_rng + 1.0:
+            rmult = rage_aura_multiplier((gx, gy), buildings)
+            if target_unit == "dragon":
+                gdps, is_l = building_dragon_threat(guardian_name, dest_frac=dest_frac, rage_mult=rmult)
+                total += gdps
+                if is_l:
+                    lethal_cnt += 1
+            else:
+                gdps = building_queen_threat(guardian_name, dest_frac=dest_frac, rage_mult=rmult)
+                total += gdps
+                if gdps >= 280.0:
+                    lethal_cnt += 1
+
+    return round(total, 1), lethal_cnt
 
 
 class ArmyDamageLoadTracker:
@@ -1017,6 +1232,15 @@ class BattlefieldGridEncoder:
         if frame_bgr is not None:
             self.update_building_hp(t_track, transform, frame_bgr, army_tile=army_hint_tile)
 
+        # Compute destruction_est FIRST so Revenge Tower threat scales dynamically with live battle progress!
+        if destruction_pct is None:
+            tracked_all = [b for b in self.buildings if b.name != "hidden_tesla"] + list(self.non_defense_buildings)
+            total_b = max(1, len(tracked_all))
+            alive_all = sum(1 for b in tracked_all if b.alive)
+            destruction_est = 1.0 - (alive_all / total_b)
+        else:
+            destruction_est = float(destruction_pct) / 100.0
+
         spatial = np.zeros((len(SPATIAL_CHANNELS), GRID_SIZE, GRID_SIZE), dtype=np.float32)
 
         alive_count = 0
@@ -1027,22 +1251,31 @@ class BattlefieldGridEncoder:
             hp_w = max(0.25, float(b.hp_frac))
             if b.is_town_hall:
                 self._splat_gaussian(spatial[0], b.tile, sigma=1.6, weight=hp_w)
-            elif b.is_core:
-                # Footprint peak + range threat field (directional cone if known), scaled by remaining HP
-                self._splat_gaussian(spatial[1], b.tile, sigma=1.2, weight=hp_w)
-                if b.outer_range > 0:
-                    dx = self._gx - b.tile[0]
-                    dy = self._gy - b.tile[1]
-                    dist = np.hypot(dx, dy)
-                    if b.facing_rad is not None and b.cone_half_angle_rad is not None:
-                        ang = np.abs((np.arctan2(dy, dx) - b.facing_rad + math.pi) % (2.0 * math.pi) - math.pi)
-                        in_rng = (dist >= b.min_range) & (dist <= b.outer_range) & (ang <= b.cone_half_angle_rad)
-                    else:
-                        r_eff = min(b.outer_range, 10.5) if b.cone_half_angle_rad is not None else b.outer_range
-                        in_rng = (dist >= b.min_range) & (dist <= r_eff)
-                    spatial[1][in_rng] += 0.25 * hp_w
             else:
-                self._splat_gaussian(spatial[2], b.tile, sigma=1.2, weight=hp_w)
+                rmult = 1.0 if b.name == "spell_tower" else rage_aura_multiplier(b.tile, self.buildings)
+                _, is_aoe, ch1_w = building_swarm_threat(
+                    b.name, mode=b.mode, dest_frac=destruction_est, rage_mult=rmult
+                )
+                if ch1_w >= 0.50:
+                    # Threat-weighted Swarm/AoE Core Defense (T0=1.05..1.35, T1=0.60..0.80)
+                    # Scaled by Rage Spell Tower aura (1.55x) & remaining HP!
+                    eff_w = hp_w * ch1_w * (1.20 if (rmult > 1.1 and b.name != "spell_tower") else 1.0)
+                    self._splat_gaussian(spatial[1], b.tile, sigma=1.2, weight=eff_w)
+                    if b.outer_range > 0:
+                        dx = self._gx - b.tile[0]
+                        dy = self._gy - b.tile[1]
+                        dist = np.hypot(dx, dy)
+                        if b.facing_rad is not None and b.cone_half_angle_rad is not None:
+                            ang = np.abs((np.arctan2(dy, dx) - b.facing_rad + math.pi) % (2.0 * math.pi) - math.pi)
+                            in_rng = (dist >= b.min_range) & (dist <= b.outer_range) & (ang <= b.cone_half_angle_rad)
+                        else:
+                            r_eff = min(b.outer_range, 10.5) if b.cone_half_angle_rad is not None else b.outer_range
+                            in_rng = (dist >= b.min_range) & (dist <= r_eff)
+                        spatial[1][in_rng] += 0.22 * eff_w
+                else:
+                    # Single-target / low-swarm-threat defenses (Monolith, Single-Inferno, Spiky, X-Bow, Mortar, etc.)
+                    # go into Ch 2 so Stage 2 never mistakes them for lethal AoE swarm threats!
+                    self._splat_gaussian(spatial[2], b.tile, sigma=1.2, weight=hp_w)
 
         # Ch 3: Alive zero-label non-defense buildings
         for nb in self.non_defense_buildings:
@@ -1100,14 +1333,7 @@ class BattlefieldGridEncoder:
         # Ch 7: Deployable mask
         spatial[7] = self.deployable_mask
 
-        # S_global: [t/180, destruction_est, 16x card_counts, 4x hero_states] -> 22 floats
-        if destruction_pct is None:
-            tracked_all = [b for b in self.buildings if b.name != "hidden_tesla"] + list(self.non_defense_buildings)
-            total_b = max(1, len(tracked_all))
-            alive_all = sum(1 for b in tracked_all if b.alive)
-            destruction_est = 1.0 - (alive_all / total_b)
-        else:
-            destruction_est = float(destruction_pct) / 100.0
+        # S_global: [t/180, destruction_est, 18x card_counts, 4x hero_states] -> 24 floats
         counts_vec = [float((card_counts or {}).get(slot, 0)) / 5.0 for slot in range(1, NUM_SLOTS + 1)]
         heroes_vec = [float(h) / 2.0 for h in (hero_states or [0, 0, 0, 0])[:4]]
         global_vec = np.array([min(1.0, now / 180.0), destruction_est, *counts_vec, *heroes_vec], dtype=np.float32)
@@ -1127,6 +1353,7 @@ class BattlefieldGridEncoder:
             guardian_name=(self.guardian.name if self.guardian is not None else None),
             guardian_alive=bool(self.guardian is not None and self.guardian.alive),
             enemy_hero_tiles=enemy_hero_tiles,
+            dest_frac=destruction_est,
         )
         damage_state = self.damage_tracker.update(
             now,
@@ -1505,6 +1732,8 @@ class TrajectoryRecorder:
         self.grids = []
         self.times = []
         self.incoming_dps = []  # (T, 3) float32: [total_dps, splash_dps, eff_dps] for DPS-grounded RL credit
+        self.guardian_dps = []  # (T,) float32: live incoming Guardian AoE DPS
+        self.guardian_name = ""
         yy, xx = np.mgrid[:GRID_SIZE, :GRID_SIZE]
         self._gx = xx.astype(np.float32) + 0.5
         self._gy = yy.astype(np.float32) + 0.5
@@ -1570,6 +1799,9 @@ class TrajectoryRecorder:
             float(dstate.get("splash_dps", inc.get("splash_dps", 0.0))),
             float(dstate.get("eff_dps", 0.0)),
         ], dtype=np.float32))
+        self.guardian_dps.append(float(inc.get("guardian_dps", 0.0)))
+        if (not self.guardian_name) and state.get("guardian") is not None:
+            self.guardian_name = str(getattr(state["guardian"], "name", "") or "")
         hps = hero_hps or {}
         self.hero_hps.append(np.array([float(hps.get(s, 0.0)) for s in (7, 8, 9, 10)], dtype=np.float32))
         self.slot_masks.append(
@@ -1593,6 +1825,8 @@ class TrajectoryRecorder:
             S_spatial=np.stack(self.spatials, axis=0),
             S_extra=np.stack(self.extras, axis=0),
             incoming_dps=np.stack(self.incoming_dps, axis=0),
+            guardian_dps=np.asarray(self.guardian_dps, dtype=np.float32),
+            guardian_name=np.array(self.guardian_name),
             S_global=np.stack(self.globals, axis=0),
             hero_hps=np.stack(self.hero_hps, axis=0),
             slot_mask=np.stack(self.slot_masks, axis=0),

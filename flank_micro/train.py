@@ -74,8 +74,13 @@ def load_flank_episodes(data_dirs: list[Path], *, allow_val_dirs: bool = False) 
             try:
                 z = np.load(npz_p, allow_pickle=True)
                 feats = z["feats"].astype(np.float32)
-                if len(feats) < 10 or feats.shape[1] != FLANK_FEAT_DIM:
+                if len(feats) < 10 or feats.shape[1] < 25:
                     continue
+                if feats.shape[1] < FLANK_FEAT_DIM:
+                    pad = np.zeros((len(feats), FLANK_FEAT_DIM - feats.shape[1]), dtype=np.float32)
+                    feats = np.concatenate([feats, pad], axis=1)
+                elif feats.shape[1] > FLANK_FEAT_DIM:
+                    feats = feats[:, :FLANK_FEAT_DIM]
                 q_alive_arr = z["queen_alive"].astype(bool)
                 # Include ALL deployed+alive+ability-ready frames (>=1.5s post-deploy) in mask_queen,
                 # including full-HP frames (where CoC hides the HUD HP bar so q_hp==0), so Queen learns
@@ -568,9 +573,9 @@ def main() -> None:
             )
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    # Clamp decision thresholds safely into [0.42, 0.65] for conservative, clean live firing
-    ice_th_save = float(np.clip(best_vm.get("ice_th", 0.52), 0.42, 0.65))
-    q_th_save = float(np.clip(best_vm.get("q_th", 0.52), 0.42, 0.65))
+    # Calibrate Ice Block threshold safely into [0.38, 0.56] to prevent 0/2 missed Ice Blocks on unseen bases
+    ice_th_save = float(np.clip(best_vm.get("ice_th", 0.50), 0.38, 0.56))
+    q_th_save = float(np.clip(best_vm.get("q_th", 0.48), 0.38, 0.62))
     torch.save(
         {
             "model_state": best_state or model.state_dict(),

@@ -9,6 +9,7 @@ import torch
 
 from battle_grid_state import GRID_SIZE
 from potential_fsm import FactorizedAction, HERO_SLOTS, SLOTS, SPELL_SLOTS, compute_action_masks
+from th19_threat_model import guardian_one_hot
 
 from .policy_net import FactorizedBattlePolicy
 
@@ -194,7 +195,25 @@ class Stage2PolicyAgent:
         g_vec = state["global"].astype(np.float32)
         if self.model.in_vec_dim == 26 and len(g_vec) == 24:
             g_vec = np.concatenate([g_vec[:18], g_vec[20:]], axis=0)
-        s_vec_np = np.concatenate([g_vec, hp_vec], axis=0)[None, ...]
+        parts = [g_vec, hp_vec]
+        if self.model.in_vec_dim >= 34:
+            inc_d = state.get("incoming_dps") or {}
+            g_obj = state.get("guardian")
+            g_nm = getattr(g_obj, "name", None) if g_obj is not None else None
+            g_sm, g_lg, g_ls = guardian_one_hot(g_nm)
+            t_vec = np.array(
+                [
+                    float(np.clip(float(inc_d.get("total_dps", 0.0)) / 1200.0, 0.0, 2.0)),
+                    float(np.clip(float(inc_d.get("splash_dps", 0.0)) / 1000.0, 0.0, 2.0)),
+                    float(np.clip(float(inc_d.get("guardian_dps", 0.0)) / 500.0, 0.0, 2.0)),
+                    g_sm,
+                    g_lg,
+                    g_ls,
+                ],
+                dtype=np.float32,
+            )
+            parts.append(t_vec)
+        s_vec_np = np.concatenate(parts, axis=0)[: self.model.in_vec_dim][None, ...]
         sm_use = slot_mask[: self.model.num_slots + 1]
 
         s_map_t = torch.from_numpy(s_map_np).to(self.device)

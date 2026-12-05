@@ -23,7 +23,10 @@ from battle_grid_state import (
     TrajectoryRecorder,
     detect_enemy_hero_bars,
     detect_firespitter_orientations,
+    detect_inferno_modes,
+    detect_spell_tower_types,
     detect_xbow_modes,
+    estimate_unit_incoming_dps,
 )
 from capture_realistic_layouts import read_frame, taps, wait_for_phase, zoom_out
 from dragon_ice_block import BattleCamera, DefenseFire, DragonTracker, IceBlockPolicy, VIEWPORT, battlefield_frame
@@ -208,7 +211,41 @@ def run_stage1(adb, args):
         except Exception as exc:
             print(f"[PRE] X-Bow mode probe skipped: {exc}", flush=True)
 
-    if firespitter_orientations or xbow_modes:
+    inferno_modes = []
+    inf_dets = sorted(
+        (d for d in layout.get("detections", []) if d["class"] == "inferno_tower" and d.get("confidence", 0.0) >= 0.45),
+        key=lambda d: d["confidence"],
+        reverse=True,
+    )
+    if inf_dets:
+        try:
+            x1, y1, x2, y2 = inf_dets[0]["bbox_xyxy"]
+            ix = round((x1 + x2) * 0.5 * viewport[0] / w_src)
+            iy = round((y1 + (y2 - y1) * 0.55) * viewport[1] / h_src)
+            taps(adb, f"input tap {ix} {iy}")
+            time.sleep(0.40)
+            inf_png, _, inf_phase = read_frame(adb, templates)
+            if inf_phase == "pre_deployment":
+                inf_path = args.output / "pre_inferno_modes.png"
+                inf_path.write_bytes(inf_png)
+                with Image.open(inf_path) as inf_src:
+                    inf_rgb = np.asarray(inf_src.convert("RGB"))
+                inferno_modes = detect_inferno_modes(
+                    pre_rgb_arr, inf_rgb, layout, full_grid, encoder.buildings
+                )
+                print(f"[PRE] Inferno modes: {inferno_modes}", flush=True)
+        except Exception as exc:
+            print(f"[PRE] Inferno mode probe skipped: {exc}", flush=True)
+
+    spell_tower_types = []
+    try:
+        spell_tower_types = detect_spell_tower_types(pre_rgb_arr, layout, full_grid, encoder.buildings)
+        if spell_tower_types:
+            print(f"[PRE] Spell towers: {[(s['mode'], s['tile']) for s in spell_tower_types]}", flush=True)
+    except Exception as exc:
+        print(f"[PRE] Spell tower classifier skipped: {exc}", flush=True)
+
+    if firespitter_orientations or xbow_modes or inferno_modes or spell_tower_types:
         (args.output / "layout.json").write_text(json.dumps(layout, indent=2) + "\n")
 
     # Build DefenseFire AFTER pre-deployment probes so ground-only X-Bows are excluded & Firespitter cones respected!
@@ -367,6 +404,8 @@ def run_stage1(adb, args):
         ),
         "firespitters": firespitter_orientations,
         "x_bows": xbow_modes,
+        "inferno_towers": inferno_modes,
+        "spell_towers": spell_tower_types,
         "plan": {k: (list(v) if isinstance(v, tuple) else v) for k, v in plan.items()},
         "opening_planner": opening_meta,
         "stages": [],
@@ -717,6 +756,30 @@ def run_stage1(adb, args):
                 queen_deployed and hero_states[1] == 1 and queen_deployed_at is not None
                 and (elapsed_b - queen_deployed_at) >= 1.5 and queen_hud_hp_s1 > 0.0
             )
+            g_name_live = encoder.guardian.name if encoder.guardian is not None else None
+            g_alive_live = bool(encoder.guardian is not None and encoder.guardian.alive)
+            d_air_dps_s1, d_lethal_s1 = estimate_unit_incoming_dps(
+                encoder.buildings,
+                dragon_last_tile,
+                target_unit="dragon",
+                dest_frac=0.15,
+                live_guardian_tile=live_g_tile_s1,
+                guardian_name=g_name_live,
+                guardian_alive=g_alive_live,
+            )
+            q_gnd_dps_s1, _ = (
+                estimate_unit_incoming_dps(
+                    encoder.buildings,
+                    q_tile_approx,
+                    target_unit="queen",
+                    dest_frac=0.15,
+                    live_guardian_tile=live_g_tile_s1,
+                    guardian_name=g_name_live,
+                    guardian_alive=g_alive_live,
+                )
+                if queen_deployed
+                else (0.0, 0)
+            )
             flank_feat_s1 = flank_tracker.build_step(
                 t_battle=elapsed_b,
                 is_stage2=False,
@@ -737,6 +800,10 @@ def run_stage1(adb, args):
                 queen_deployed_at=queen_deployed_at,
                 queen_dist_guard=q_dist_g_s1,
                 queen_dist_ehero=None,
+                dragon_air_dps=d_air_dps_s1,
+                dragon_lethal_cnt=d_lethal_s1,
+                queen_ground_dps=q_gnd_dps_s1,
+                guardian_name=g_name_live,
             )
             p_ice_s1, p_q_s1 = flank_ctrl.predict_probs(flank_tracker) if flank_ctrl.is_neural else (None, None)
 
@@ -1158,6 +1225,31 @@ def run_stage1(adb, args):
                 queen_deployed and hero_states[1] == 1 and queen_deployed_at is not None
                 and (t_b_s2 - queen_deployed_at) >= 1.5 and queen_hud_hp_main > 0.0
             )
+            g_name_s2 = encoder.guardian.name if encoder.guardian is not None else None
+            g_alive_s2 = bool(encoder.guardian is not None and encoder.guardian.alive)
+            dest_frac_s2 = float(dest_live) / 100.0 if (dest_live is not None and dest_live >= 0) else 0.40
+            d_air_dps_s2, d_lethal_s2 = estimate_unit_incoming_dps(
+                encoder.buildings,
+                dragon_last_tile,
+                target_unit="dragon",
+                dest_frac=dest_frac_s2,
+                live_guardian_tile=live_g_tile_s2,
+                guardian_name=g_name_s2,
+                guardian_alive=g_alive_s2,
+            )
+            q_gnd_dps_s2, _ = (
+                estimate_unit_incoming_dps(
+                    encoder.buildings,
+                    q_tile_s2,
+                    target_unit="queen",
+                    dest_frac=dest_frac_s2,
+                    live_guardian_tile=live_g_tile_s2,
+                    guardian_name=g_name_s2,
+                    guardian_alive=g_alive_s2,
+                )
+                if queen_deployed
+                else (0.0, 0)
+            )
             flank_feat_s2 = flank_tracker.build_step(
                 t_battle=t_b_s2,
                 is_stage2=True,
@@ -1178,6 +1270,10 @@ def run_stage1(adb, args):
                 queen_deployed_at=queen_deployed_at,
                 queen_dist_guard=q_dist_g_s2,
                 queen_dist_ehero=q_dist_eh_s2,
+                dragon_air_dps=d_air_dps_s2,
+                dragon_lethal_cnt=d_lethal_s2,
+                queen_ground_dps=q_gnd_dps_s2,
+                guardian_name=g_name_s2,
             )
             p_ice_s2, p_q_s2 = flank_ctrl.predict_probs(flank_tracker) if flank_ctrl.is_neural else (None, None)
 
