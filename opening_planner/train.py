@@ -21,7 +21,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from grid_projection import GRID_SIZE, GridProjection
 from result_audit import audit_result_screen
@@ -385,6 +385,9 @@ def train_opening_planner(
     val_frac: float = 0.20,
     seed: int = 42,
     base_ch: int = 24,
+    init_ckpt: Path | None = None,
+    freeze_backbone: bool = False,
+    reweight_qshift: bool = False,
 ) -> dict:
     random.seed(seed)
     np.random.seed(seed)
@@ -407,7 +410,18 @@ def train_opening_planner(
         f"| Val={len(val_samples)} eps ({len(val_bases)} unseen bases)"
     )
 
-    tr_loader = DataLoader(OpeningDataset(train_samples, augment=True), batch_size=min(batch_size, len(train_samples)), shuffle=True)
+    tr_ds = OpeningDataset(train_samples, augment=True)
+    if reweight_qshift:
+        q_counts: dict[int, int] = {}
+        for s in train_samples:
+            q_counts[s.queen_shift] = q_counts.get(s.queen_shift, 0) + 1
+        # Sqrt inverse-frequency reweighting balances q=-1/0/+1 without over-amplifying tiny buckets
+        sw = [1.0 / math.sqrt(max(1, q_counts[s.queen_shift])) for s in train_samples]
+        tr_sampler = WeightedRandomSampler(sw, num_samples=max(len(train_samples) * 2, batch_size), replacement=True)
+        print(f"[OPENING-TRAIN] q_shift reweight enabled: counts={q_counts}")
+        tr_loader = DataLoader(tr_ds, batch_size=min(batch_size, len(train_samples)), sampler=tr_sampler)
+    else:
+        tr_loader = DataLoader(tr_ds, batch_size=min(batch_size, len(train_samples)), shuffle=True)
     va_loader = DataLoader(OpeningDataset(val_samples, augment=False), batch_size=max(1, len(val_samples)), shuffle=False)
 
     model_cfg = {
@@ -416,11 +430,31 @@ def train_opening_planner(
         "base_ch": base_ch,
         "dropout": 0.30,
     }
-    model = OpeningPlannerNet(**model_cfg).to(device)
+    if init_ckpt is not None:
+        ck = torch.load(str(init_ckpt), map_location=device, weights_only=False)
+        if isinstance(ck, dict) and "model_cfg" in ck:
+            model_cfg.update(ck["model_cfg"])
+        model = OpeningPlannerNet(**model_cfg).to(device)
+        model.load_state_dict(ck["model_state"])
+        print(f"[OPENING-TRAIN] Warm-started from {init_ckpt} (freeze_backbone={freeze_backbone})")
+    else:
+        model = OpeningPlannerNet(**model_cfg).to(device)
+
+    if freeze_backbone:
+        for name, p in model.named_parameters():
+            if name.startswith(("stem.", "stage1.", "stage2.", "stage3.", "stage4.", "quad_proj.")):
+                p.requires_grad_(False)
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        print(
+            f"[OPENING-TRAIN] Frozen spatial backbone; trainable head params="
+            f"{sum(p.numel() for p in trainable):,}/{sum(p.numel() for p in model.parameters()):,}"
+        )
+    else:
+        trainable = list(model.parameters())
     n_params = sum(p.numel() for p in model.parameters())
     print(f"[OPENING-TRAIN] OpeningPlannerNet v2 params={n_params:,}")
 
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
 
     best_val_loss = float("inf")
@@ -585,6 +619,9 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=48)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--base-ch", type=int, default=24)
+    parser.add_argument("--init-ckpt", type=Path, default=None)
+    parser.add_argument("--freeze-backbone", action="store_true")
+    parser.add_argument("--reweight-qshift", action="store_true")
     parser.add_argument("--diag-only", action="store_true")
     parser.add_argument("--allow-val-dirs", action="store_true")
     args = parser.parse_args()
@@ -602,6 +639,9 @@ def main() -> None:
         batch_size=args.batch_size,
         lr=args.lr,
         base_ch=args.base_ch,
+        init_ckpt=args.init_ckpt,
+        freeze_backbone=args.freeze_backbone,
+        reweight_qshift=args.reweight_qshift,
     )
 
 

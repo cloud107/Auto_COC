@@ -166,6 +166,38 @@ def _score_warden_tome(
     else:
         th_threat = 0.0
 
+    # Live Enemy Guardian (Ch 9) & Defending Enemy Heroes (Ch 10) threat around main army centroid
+    # Guardian (Smasher/Longshot/Log Thrower) is one of the deadliest burst threats to our army!
+    g_alive_t = float(s_map[t, 9].max()) >= 0.25 if s_map.shape[1] > 9 else False
+    guardian_fell_8s = bool(g_alive_t and (float(s_map[t_end8, 9].max()) < 0.25)) if s_map.shape[1] > 9 else False
+    dist_g = 99.0
+    if g_alive_t:
+        g_r, g_c = np.unravel_index(int(np.argmax(s_map[t, 9])), (GRID_SIZE, GRID_SIZE))
+        dist_g = float(np.hypot(ac - g_c, ar - g_r))
+    guardian_close = bool(g_alive_t and dist_g <= 6.5)
+    guardian_near = bool(g_alive_t and dist_g <= 9.5)
+    if guardian_close or guardian_fell_8s:
+        guardian_threat = 1.0
+    elif guardian_near:
+        guardian_threat = 0.70
+    else:
+        guardian_threat = 0.0
+
+    ehero_near_max = 0.0
+    ehero_near_sum = 0.0
+    if s_map.shape[1] > 10:
+        er0, er1 = max(0, int(round(ar)) - 8), min(GRID_SIZE, int(round(ar)) + 9)
+        ec0, ec1 = max(0, int(round(ac)) - 8), min(GRID_SIZE, int(round(ac)) + 9)
+        eyy = _GRID_YY[er0:er1, ec0:ec1] - ar
+        exx = _GRID_XX[er0:er1, ec0:ec1] - ac
+        ecirc = (eyy * eyy + exx * exx) <= 64.0  # 8-tile combat radius around main army
+        if ecirc.any():
+            eh_vals = s_map[t, 10, er0:er1, ec0:ec1][ecirc]
+            ehero_near_max = float(eh_vals.max())
+            ehero_near_sum = float(eh_vals.sum())
+    has_ehero_near = ehero_near_max >= 0.25
+    hero_threat = float(np.clip(ehero_near_sum / 14.0, 0.25, 0.75)) if has_ehero_near else 0.0
+
     has_dps = incoming_dps is not None and len(incoming_dps) == t_len
     if has_dps:
         pk_lo = _idx_at_dt(times, t, -1.0)
@@ -175,12 +207,24 @@ def _score_warden_tome(
             0.55 * float(np.clip((dps_peak_1s - 280.0) / 720.0, 0.0, 1.0))
             + 0.45 * float(np.clip((splash_peak_1s - 160.0) / 500.0, 0.0, 1.0))
         )
-        risk = float(np.clip(0.55 * dps_risk + 0.25 * core_fire + 0.30 * th_threat, 0.0, 1.0))
-        if dps_peak_1s < 320.0 and local_core < 45.0 and th_threat < 0.5:
+        risk = float(np.clip(
+            0.45 * dps_risk + 0.20 * core_fire + 0.25 * th_threat + 0.35 * guardian_threat + 0.15 * hero_threat,
+            0.0, 1.0,
+        ))
+        if (
+            dps_peak_1s < 340.0
+            and local_core < 45.0
+            and th_threat < 0.5
+            and guardian_threat < 0.5
+            and hero_threat < 0.30
+        ):
             return float(np.clip(-0.18 + 0.15 * risk, -0.18, -0.06))
     else:
-        risk = float(np.clip(0.68 * core_fire + 0.42 * th_threat, 0.0, 1.0))
-        if local_core < 45.0 and th_threat < 0.5:
+        risk = float(np.clip(
+            0.55 * core_fire + 0.35 * th_threat + 0.38 * guardian_threat + 0.16 * hero_threat,
+            0.0, 1.0,
+        ))
+        if local_core < 45.0 and th_threat < 0.5 and guardian_threat < 0.5 and hero_threat < 0.30:
             return float(np.clip(-0.18 + 0.15 * risk, -0.18, -0.06))
 
     # 2. Main-army survival 5-8s after Tome (not just Warden himself!)
@@ -197,25 +241,39 @@ def _score_warden_tome(
         return float(np.clip(attrition_pen, -0.24, -0.06))
 
     surv_term = float(np.clip((army_ratio_58 - 0.55) / 0.55, 0.0, 1.0))
-    burst_term = float(np.clip(0.9 * dest_gain_6s + 0.9 * core_drop_6s + (0.18 if th_fell_8s else 0.0), 0.0, 0.35))
+    burst_term = float(np.clip(
+        0.9 * dest_gain_6s + 0.9 * core_drop_6s + (0.18 if th_fell_8s else 0.0) + (0.12 if guardian_fell_8s else 0.0),
+        0.0, 0.38,
+    ))
     score = (0.28 * surv_term + 0.52 * burst_term) * (0.30 + 0.70 * risk) - 0.07 * (1.0 - risk)
+    # Explicit high-priority bonus for protecting army through Enemy Guardian & Defending Heroes
+    if army_ratio_58 >= 0.65:
+        if guardian_fell_8s:
+            score += 0.12
+        elif guardian_close:
+            score += 0.09
+        elif guardian_near:
+            score += 0.06
+        if has_ehero_near:
+            score += float(np.clip(0.045 * (ehero_near_sum / 12.0), 0.02, 0.055))
     if not warden_alive_5s:
         score -= 0.08
-    if dest_gain_6s < 0.02 and not th_fell_8s:
+    if dest_gain_6s < 0.02 and (not th_fell_8s) and (not guardian_fell_8s):
         score -= 0.08
 
-    # 3. Core "Warden Tome + CC Rage (slot 17)" synergy bonus (exact +-2.5 real seconds!)
+    # 3. Core "Warden Tome + CC Rage (slot 17)" synergy bonus (exact +-3.0 real seconds!)
+    # Strictly gated on real high-threat engagement (core/TH/Guardian/Enemy Heroes) so early outer casts cannot game it.
     rage_ticks = np.flatnonzero(a_slot == 17)
-    has_rage_synergy = bool(len(rage_ticks) > 0 and np.min(np.abs(times[rage_ticks] - times[t])) <= 2.5)
+    has_rage_synergy = bool(len(rage_ticks) > 0 and np.min(np.abs(times[rage_ticks] - times[t])) <= 3.0)
     if (
         has_rage_synergy
-        and (risk >= 0.45 or local_core >= 50.0 or th_threat >= 0.5)
+        and (risk >= 0.48 or local_core >= 50.0 or th_threat >= 0.5 or guardian_threat >= 0.65)
         and army_ratio_58 >= 0.65
-        and (dest_gain_6s >= 0.08 or core_drop_6s >= 0.10 or th_fell_8s)
+        and (dest_gain_6s >= 0.06 or core_drop_6s >= 0.08 or th_fell_8s or guardian_threat >= 0.65)
     ):
         score += 0.14
 
-    return float(np.clip(score, -0.24, 0.42))
+    return float(np.clip(score, -0.24, 0.46))
 
 
 def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
@@ -348,22 +406,37 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
                 incoming_dps=inc_dps,
             )
 
-        elif s == 17:  # CC Rage Spell: 5-tile live TH/core coverage + core_drop_6s + DPS plunge + Tome (±3s) sync (NO d_edge, NO dest_gain_6s!)
+        elif s == 17:  # CC Rage Spell: 5.5-tile live TH/core/Guardian/EnemyHero coverage + core_drop_6s + DPS plunge + Tome (±3s) sync (NO d_edge, NO dest_gain_6s!)
             rc_g = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
             rr_g = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
             if 0 <= rc_g < GRID_SIZE and 0 <= rr_g < GRID_SIZE:
-                r0, r1 = max(0, rr_g - 5), min(GRID_SIZE, rr_g + 6)
-                c0, c1 = max(0, rc_g - 5), min(GRID_SIZE, rc_g + 6)
+                r0, r1 = max(0, rr_g - 6), min(GRID_SIZE, rr_g + 7)
+                c0, c1 = max(0, rc_g - 6), min(GRID_SIZE, rc_g + 7)
                 sub_yy = _GRID_YY[r0:r1, c0:c1] - rr_g
                 sub_xx = _GRID_XX[r0:r1, c0:c1] - rc_g
-                circ5 = (sub_yy * sub_yy + sub_xx * sub_xx) <= 25.0
+                circ5 = (sub_yy * sub_yy + sub_xx * sub_xx) <= 30.25  # 5.5t radius (5t Rage + 0.5t cell center tolerance)
                 rage_th_max = float(s_map[t, 0, r0:r1, c0:c1][circ5].max()) if circ5.any() else 0.0
                 rage_core_sum = float(s_map[t, 1, r0:r1, c0:c1][circ5].sum()) if circ5.any() else 0.0
                 rage_core_max = float(s_map[t, 1, r0:r1, c0:c1][circ5].max()) if circ5.any() else 0.0
+                rage_guard_max = (
+                    float(s_map[t, 9, r0:r1, c0:c1][circ5].max()) if (circ5.any() and s_map.shape[1] > 9) else 0.0
+                )
+                rage_ehero_max = (
+                    float(s_map[t, 10, r0:r1, c0:c1][circ5].max()) if (circ5.any() and s_map.shape[1] > 10) else 0.0
+                )
+                rage_ehero_sum = (
+                    float(s_map[t, 10, r0:r1, c0:c1][circ5].sum()) if (circ5.any() and s_map.shape[1] > 10) else 0.0
+                )
             else:
                 rage_th_max, rage_core_sum, rage_core_max = 0.0, 0.0, 0.0
+                rage_guard_max, rage_ehero_max, rage_ehero_sum = 0.0, 0.0, 0.0
 
             has_th5 = rage_th_max >= 0.25
+            has_guard5 = rage_guard_max >= 0.25
+            has_ehero5 = rage_ehero_max >= 0.25
+            guard_fell_6s = bool(
+                s_map.shape[1] > 9 and float(s_map[t, 9].max()) >= 0.25 and float(s_map[t_end6, 9].max()) < 0.25
+            )
             has_tome_syn = bool(len(tome_ticks) > 0 and np.min(np.abs(times[tome_ticks] - times[t])) <= 3.0)
             dps_t = 0.0
             dps_drop_bonus = 0.0
@@ -374,14 +447,21 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
                     dps_drop_frac = max(0.0, dps_t - dps_after) / max(350.0, dps_t)
                     dps_drop_bonus = float(np.clip(0.14 * dps_drop_frac, 0.0, 0.12))
 
-            # Unambiguous outer-trash / empty Rage (no live TH & sparse core defenses within 5-tile circle; zero d_edge bias!)
-            is_empty_rage = (not has_th5) and (
-                (rage_core_sum < 8.0)
-                or (rage_core_sum < 18.0 and rage_core_max < 0.65 and (not has_tome_syn) and (dps_t < 900.0 or core_drop_6s < 0.16))
+            # Unambiguous outer-trash / empty Rage (no live TH, no live Guardian, & sparse core/hero threat; zero d_edge bias!)
+            is_empty_rage = (not has_th5) and (not has_guard5) and (
+                ((not has_ehero5) and rage_core_sum < 8.0)
+                or (
+                    (not has_ehero5)
+                    and rage_core_sum < 18.0
+                    and rage_core_max < 0.65
+                    and (not has_tome_syn)
+                    and (dps_t < 900.0 or core_drop_6s < 0.16)
+                )
+                or (has_ehero5 and rage_core_sum < 4.0 and dps_t < 450.0 and (not has_tome_syn))
             )
-            is_weak_rage = (not has_th5) and (not th_fell_6s) and (
-                (rage_core_sum < 26.0 and (not has_tome_syn) and core_drop_6s < 0.18)
-                or (has_dps and dps_t < 420.0 and rage_core_sum < 32.0 and (not has_tome_syn))
+            is_weak_rage = (not has_th5) and (not th_fell_6s) and (not has_guard5) and (not guard_fell_6s) and (
+                ((not has_ehero5) and rage_core_sum < 26.0 and (not has_tome_syn) and core_drop_6s < 0.18)
+                or (has_dps and dps_t < 420.0 and rage_core_sum < 32.0 and (not has_ehero5) and (not has_tome_syn))
             )
 
             if is_empty_rage:
@@ -390,14 +470,24 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
             elif is_weak_rage:
                 r_act[t] = -0.09  # Mild negative credit (capped <= 0.70, no Unlikelihood)
             else:
-                core_dens_bonus = float(np.clip((rage_core_sum - 20.0) / 140.0, 0.0, 0.08)) if rage_core_sum >= 24.0 else 0.0
-                th_bonus = 0.16 if th_fell_6s else (0.06 if has_th5 else 0.0)
-                tome_bonus = 0.09 if has_tome_syn else 0.0
-                burst = 0.95 * core_drop_6s + core_dens_bonus + dps_drop_bonus + th_bonus + tome_bonus
-                if burst >= 0.14 or th_fell_6s or (has_tome_syn and (has_th5 or rage_core_sum >= 30.0)):
-                    r_act[t] = float(np.clip(burst, 0.08, 0.36))
+                core_dens_bonus = float(np.clip((rage_core_sum - 24.0) / 150.0, 0.0, 0.08)) if rage_core_sum >= 26.0 else 0.0
+                th_bonus = 0.16 if th_fell_6s else (0.07 if has_th5 else 0.0)
+                guard_bonus = 0.16 if guard_fell_6s else (0.12 if has_guard5 else 0.0)
+                ehero_bonus = float(np.clip(0.06 * (rage_ehero_sum / 12.0), 0.025, 0.07)) if has_ehero5 else 0.0
+                # Gate map-wide core_drop_6s by actual local target coverage inside the 5.5t Rage circle
+                # so flank Dragon/Queen kills cannot inflate a marginal outer-edge Rage!
+                local_cov = (
+                    1.0 if (has_th5 or has_guard5 or rage_core_sum >= 38.0)
+                    else (0.65 if (has_ehero5 or rage_core_sum >= 22.0) else 0.30)
+                )
+                # Gate Tome sync bonus on real high-value target (TH / Guardian / Enemy Heroes / dense core)
+                has_real_target = has_th5 or has_guard5 or has_ehero5 or (rage_core_sum >= 28.0)
+                tome_bonus = 0.10 if (has_tome_syn and has_real_target) else 0.0
+                burst = 0.75 * core_drop_6s * local_cov + core_dens_bonus + dps_drop_bonus + th_bonus + guard_bonus + ehero_bonus + tome_bonus
+                if burst >= 0.15 or th_fell_6s or has_guard5 or (has_tome_syn and has_real_target):
+                    r_act[t] = float(np.clip(burst, 0.06, 0.42))
                 else:
-                    r_act[t] = float(np.clip(burst - 0.05, -0.06, 0.12))
+                    r_act[t] = float(np.clip(burst - 0.08, -0.09, 0.10))
 
         elif s == 12:  # Freeze Spell: check live core defense density within 4 tiles + exact real-second stagger vs RC!
             dt_rc = float(np.min(np.abs(times[rc_ticks] - times[t]))) if len(rc_ticks) > 0 else 99.0
@@ -911,6 +1001,65 @@ def masked_unlikelihood_loss(
     return (-torch.log1p(-p_bad)).mean()
 
 
+@torch.no_grad()
+def evaluate_rl(
+    model: FactorizedBattlePolicy,
+    loader: DataLoader,
+    device: torch.device,
+    grid_sigma: float = 1.5,
+) -> dict[str, float]:
+    """Evaluate both overall imitation metrics AND credit-aware RL metrics (positive-credit acc + bad-action suppression)."""
+    base = evaluate(model, loader, device, grid_sigma=grid_sigma)
+    model.eval()
+    pos_act_hit, pos_act_tot = 0, 0
+    pos_grid_hit, pos_grid_tot = 0, 0
+    bad_p_sum, bad_tot = 0.0, 0
+    for batch in loader:
+        s_map = batch["s_map"].to(device, non_blocking=True)
+        s_vec = batch["s_vec"].to(device, non_blocking=True)
+        slot_mask = batch["slot_mask"].to(device, non_blocking=True)
+        grid_mask = batch["grid_mask"].to(device, non_blocking=True)
+        a_slot = batch["a_slot"].to(device, non_blocking=True)
+        a_grid_idx = batch["a_grid_idx"].to(device, non_blocking=True)
+        is_spatial = batch["is_spatial"].to(device, non_blocking=True)
+        awr_w = batch["awr_weight"].to(device, non_blocking=True)
+        bad_act = batch["bad_act"].to(device, non_blocking=True)
+
+        slot_logits, grid_logits, _ = model(s_map, s_vec, slot_mask, grid_mask, cond_slot=a_slot)
+        masked_sl = slot_logits.float().masked_fill(~slot_mask, -1e9)
+        pred_slot = masked_sl.argmax(dim=-1)
+
+        pos_m = (a_slot != 0) & (bad_act < 0.5) & (awr_w >= 0.85)
+        if pos_m.any():
+            pos_act_hit += int((pred_slot[pos_m] == a_slot[pos_m]).sum().item())
+            pos_act_tot += int(pos_m.sum().item())
+
+        pos_sp = pos_m & (is_spatial > 0.5)
+        if pos_sp.any():
+            gm_flat = grid_mask[pos_sp].view(int(pos_sp.sum().item()), -1)
+            gl_flat = grid_logits[pos_sp].float().view(int(pos_sp.sum().item()), -1).masked_fill(~gm_flat, -1e9)
+            pred_idx = gl_flat.argmax(dim=-1)
+            gt_idx = a_grid_idx[pos_sp]
+            pr, pc = pred_idx // GRID_SIZE, pred_idx % GRID_SIZE
+            gr, gc = gt_idx // GRID_SIZE, gt_idx % GRID_SIZE
+            dist2 = (pr - gr).float().square() + (pc - gc).float().square()
+            pos_grid_hit += int((dist2 <= 9.0).sum().item())
+            pos_grid_tot += int(pos_sp.sum().item())
+
+        bad_m = bad_act > 0.5
+        if bad_m.any():
+            probs = F.softmax(masked_sl[bad_m], dim=-1)
+            p_bad = probs.gather(-1, a_slot[bad_m].unsqueeze(-1)).squeeze(-1)
+            bad_p_sum += float(p_bad.sum().item())
+            bad_tot += int(bad_m.sum().item())
+
+    base["pos_act_acc"] = (pos_act_hit / pos_act_tot) if pos_act_tot > 0 else base["act_acc"]
+    base["pos_grid_near3"] = (pos_grid_hit / pos_grid_tot) if pos_grid_tot > 0 else base["grid_near3"]
+    base["bad_act_p"] = (bad_p_sum / bad_tot) if bad_tot > 0 else 0.0
+    base["bad_act_n"] = float(bad_tot)
+    return base
+
+
 def build_rl_sampler(
     ds: BattleTrajectoryDataset,
     is_rl_ep: list[bool],
@@ -987,6 +1136,7 @@ def main() -> None:
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--min-destruction", type=int, default=30)
     parser.add_argument("--no-d4", action="store_true")
+    parser.add_argument("--min-save-epoch", type=int, default=2, help="Minimum epoch before saving best checkpoint")
     parser.add_argument("--diag-only", action="store_true", help="Run Critic warm-up + credit diagnostic only, skip RL update")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="auto")
@@ -1130,10 +1280,11 @@ def main() -> None:
         flush=True,
     )
 
-    init_val = evaluate(model, val_loader, device, grid_sigma=args.grid_sigma)
+    init_val = evaluate_rl(model, val_loader, device, grid_sigma=args.grid_sigma)
     print(
         f"Init  (0/{args.epochs}) | val_loss={init_val['loss']:.4f} slot={init_val['slot_acc']:.3f} "
-        f"act={init_val['act_acc']:.3f} grid@3t={init_val['grid_near3']:.3f} val_mae={init_val['val_mae']:.3f}",
+        f"pos_act={init_val['pos_act_acc']:.3f} pos_g@3t={init_val['pos_grid_near3']:.3f} "
+        f"bad_p={init_val['bad_act_p']:.3f}(n={int(init_val['bad_act_n'])}) val_mae={init_val['val_mae']:.3f}",
         flush=True,
     )
 
@@ -1191,7 +1342,10 @@ def main() -> None:
                     masked_unlikelihood_loss(slot_logits, a_slot, slot_mask, bad_act)
                     if args.unlikelihood_coef > 0.0 else torch.tensor(0.0, device=device)
                 )
-                l_kl = masked_kl_ref_to_theta(ref_slot_logits, slot_logits, slot_mask).mean()
+                # Do NOT anchor KL to ref_model on confirmed bad_act frames (prevents KL from fighting Unlikelihood!)
+                kl_per = masked_kl_ref_to_theta(ref_slot_logits, slot_logits, slot_mask)
+                kl_keep = (1.0 - bad_act.float()).clamp(0.0, 1.0)
+                l_kl = (kl_per * kl_keep).sum() / kl_keep.sum().clamp_min(1.0)
                 l_val = F.mse_loss(value.float(), step_return)
                 loss = l_slot + 1.2 * l_grid + args.unlikelihood_coef * l_ul + args.kl_coef * l_kl + args.critic_coef * l_val
 
@@ -1208,18 +1362,27 @@ def main() -> None:
             tr_n += bs
 
         sched.step()
-        val_m = evaluate(model, val_loader, device, grid_sigma=args.grid_sigma)
+        val_m = evaluate_rl(model, val_loader, device, grid_sigma=args.grid_sigma)
         dt = time.monotonic() - t0
-        score = 0.45 * val_m["act_acc"] + 0.35 * val_m["grid_near3"] + 0.20 * val_m["slot_acc"] - 0.15 * val_m["loss"]
+        # Credit-aware RL validation score: reward accuracy on POSITIVE-credit actions & active suppression of bad actions!
+        score = (
+            0.45 * val_m["pos_act_acc"]
+            + 0.35 * val_m["pos_grid_near3"]
+            + 0.20 * val_m["slot_acc"]
+            - 0.35 * val_m["bad_act_p"]
+            - 0.10 * val_m["loss"]
+        )
         row = {
             "epoch": ep,
             "train_loss": round(tr_loss / max(1, tr_n), 4),
             "kl": round(tr_kl / max(1, tr_n), 4),
+            "rl_score": round(score, 4),
             **{k: round(v, 4) for k, v in val_m.items()},
         }
         history.append(row)
         marker = ""
-        if score > best_score:
+        can_save = (ep >= args.min_save_epoch) or (ep == args.epochs)
+        if can_save and score > best_score:
             best_score = score
             torch.save(
                 {
@@ -1252,8 +1415,8 @@ def main() -> None:
             marker = " *BEST*"
         print(
             f"Ep {ep:02d}/{args.epochs} ({dt:.1f}s) | tr={row['train_loss']:.4f} kl={row['kl']:.4f} | "
-            f"val_loss={val_m['loss']:.4f} slot={val_m['slot_acc']:.3f} act={val_m['act_acc']:.3f} "
-            f"grid@3t={val_m['grid_near3']:.3f} val_mae={val_m['val_mae']:.3f}{marker}",
+            f"slot={val_m['slot_acc']:.3f} pos_act={val_m['pos_act_acc']:.3f} pos_g@3t={val_m['pos_grid_near3']:.3f} "
+            f"bad_p={val_m['bad_act_p']:.3f} val_mae={val_m['val_mae']:.3f} sc={score:.3f}{marker}",
             flush=True,
         )
 
