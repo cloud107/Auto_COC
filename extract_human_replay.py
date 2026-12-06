@@ -734,8 +734,9 @@ def extract_replay_dir(
             10: 0.85 if hs[3] >= 1 else 0.0,
         }
         slot_mask, gmask = compute_action_masks(cc, hs, state["spatial"][7], None, th_channel=state["spatial"][0])
-        slot_mask[SLOTS["ice_block"]] = False
-        slot_mask[SLOTS["archer_queen"]] = False
+        # Mask out Stage-1-only troop/flank slots so forgotten Stage-1 troops (e.g. Druids) never leak into Stage 2 slot_mask!
+        for _s1_only in (1, 2, 3, 5, 6, 7, 8, 14):
+            slot_mask[_s1_only] = False
 
         if ev_now is not None:
             sl = int(ev_now["slot"])

@@ -1471,6 +1471,17 @@ def main() -> None:
     parser.add_argument("--expert-mix-ratio", type=float, default=0.30, help="Fraction of training samples drawn from --expert-dirs")
     parser.add_argument("--expert-act-weight", type=float, default=3.5, help="Minimum AWR weight on human expert action steps")
     parser.add_argument("--expert-noop-weight", type=float, default=1.5, help="Minimum AWR weight on human expert patience/no-op steps")
+    parser.add_argument(
+        "--expert-slot-anchor",
+        action="store_true",
+        help="Train slot_head positive timing strictly from --expert-dirs (human patience!) while using AI eps for grid_head + negative UL",
+    )
+    parser.add_argument(
+        "--expert-val-count",
+        type=int,
+        default=0,
+        help="Optional number of --expert-dirs episodes held out to measure human timing accuracy",
+    )
     parser.add_argument("--out", type=Path, default=Path("models/stage2-rl-policy.pt"))
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -1523,25 +1534,39 @@ def main() -> None:
     rng = random.Random(args.seed)
     shuffled = list(non_exp_paths)
     rng.shuffle(shuffled)
+    exp_shuffled = list(exp_paths)
+    rng.shuffle(exp_shuffled)
+    n_exp_val = min(max(0, int(args.expert_val_count)), max(0, len(exp_shuffled) - 2))
+    exp_val_paths = exp_shuffled[:n_exp_val]
+    exp_train_paths = exp_shuffled[n_exp_val:]
+
     if len(shuffled) >= 4 and args.val_ratio > 0:
         n_val = max(1, int(round(len(shuffled) * args.val_ratio)))
         val_paths = shuffled[:n_val]
-        train_paths = shuffled[n_val:] + exp_paths
+        train_paths = shuffled[n_val:] + exp_train_paths
     else:
-        train_paths = shuffled + exp_paths
-        val_paths = shuffled if shuffled else exp_paths
+        train_paths = shuffled + exp_train_paths
+        val_paths = shuffled if shuffled else exp_train_paths
 
     train_ds = BattleTrajectoryDataset(train_paths, awr_beta=0.0, d4_augment=False, min_destruction=args.min_destruction)
     val_ds = BattleTrajectoryDataset(val_paths, awr_beta=0.0, d4_augment=False, min_destruction=args.min_destruction)
+    exp_val_ds = (
+        BattleTrajectoryDataset(exp_val_paths, awr_beta=0.0, d4_augment=False, min_destruction=0)
+        if exp_val_paths else None
+    )
     for ep in train_ds.episodes:
         ep["is_expert"] = str(Path(ep["path"]).resolve()) in exp_set
     for ep in val_ds.episodes:
         ep["is_expert"] = str(Path(ep["path"]).resolve()) in exp_set
+    if exp_val_ds is not None:
+        for ep in exp_val_ds.episodes:
+            ep["is_expert"] = True
     n_exp_loaded = sum(1 for ep in train_ds.episodes if ep["is_expert"])
     if n_exp_loaded:
         print(
             f"[EXPERT-ANCHOR] Loaded {n_exp_loaded} verified human 3-star episodes into train "
-            f"(mix={args.expert_mix_ratio:.0%}, act_w>={args.expert_act_weight:.1f}, noop_w>={args.expert_noop_weight:.1f}, UL=OFF)",
+            f"(val_human={len(exp_val_paths)}, slot_anchor={args.expert_slot_anchor}, "
+            f"mix={args.expert_mix_ratio:.0%}, act_w>={args.expert_act_weight:.1f}, noop_w>={args.expert_noop_weight:.1f}, UL=OFF)",
             flush=True,
         )
 
@@ -1629,10 +1654,14 @@ def main() -> None:
     # Step 1: Precompute dense rewards & short-horizon discounted returns G_t under gamma=0.975
     precompute_short_horizon_returns(train_ds, gamma=args.gamma)
     precompute_short_horizon_returns(val_ds, gamma=args.gamma)
+    if exp_val_ds is not None:
+        precompute_short_horizon_returns(exp_val_ds, gamma=args.gamma)
 
     # Step 1b: Mask Ch 0..3 inside active 26s Overgrowth circles on historical trajectories so neural inputs match live encoder
     n_og_tr = apply_overgrowth_mask_to_dataset(train_ds)
     n_og_va = apply_overgrowth_mask_to_dataset(val_ds)
+    if exp_val_ds is not None:
+        apply_overgrowth_mask_to_dataset(exp_val_ds)
     print(f"[OG-MASK] Masked Ch 0..3 inside active 26s Overgrowth circles: train={n_og_tr} frames, val={n_og_va} frames", flush=True)
 
     # Step 2: Freeze policy heads & warm up Critic (value_head) to align with new short-horizon G_t scale
@@ -1675,6 +1704,20 @@ def main() -> None:
         expert_noop_weight=args.expert_noop_weight,
         verbose=False,
     )
+    if exp_val_ds is not None:
+        assign_step_credit_and_gae(
+            exp_val_ds,
+            ref_model,
+            device,
+            gamma=args.gamma,
+            gae_lambda=args.gae_lambda,
+            beta=args.beta,
+            max_weight=args.max_weight,
+            bad_act_max_weight=args.bad_act_max_weight,
+            expert_act_weight=args.expert_act_weight,
+            expert_noop_weight=args.expert_noop_weight,
+            verbose=False,
+        )
     if args.diag_only:
         print(f"[DIAG-ONLY] Critic warmup={warmup_stats} | Credit={credit_stats}", flush=True)
         return
@@ -1692,6 +1735,7 @@ def main() -> None:
     )
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler, num_workers=0, drop_last=False)
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=0)
+    exp_val_loader = DataLoader(exp_val_ds, batch_size=args.batch_size, shuffle=False, num_workers=0) if exp_val_ds is not None else None
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.lr * 0.1)
@@ -1739,6 +1783,7 @@ def main() -> None:
             awr_w = batch["awr_weight"].to(device, non_blocking=True)
             bad_act = batch["bad_act"].to(device, non_blocking=True)
             bad_grid = batch["bad_grid"].to(device, non_blocking=True)
+            is_exp = batch["is_expert"].to(device, non_blocking=True)
             # Normalize batch AWR weights over positive-weight frames so zeroed bad actions don't distort LR
             awr_w = awr_w / awr_w.mean().clamp_min(1e-6)
 
@@ -1754,7 +1799,18 @@ def main() -> None:
 
             with torch.amp.autocast("cuda", enabled=use_amp):
                 slot_logits, grid_logits, value = model(s_map_in, s_vec, slot_mask, grid_mask, cond_slot=a_slot)
-                l_slot = (masked_slot_loss(slot_logits, a_slot, slot_mask, smoothing=0.02) * awr_w).mean()
+                if args.expert_slot_anchor:
+                    # Slot timing (`l_slot`) learns strictly from verified Human Master trajectories (no AI early-dump pollution!),
+                    # while `l_grid` + `l_ul` + `l_grid_ul` leverage the full Human + AI pool for spatial generalization & blunder repulsion!
+                    exp_slot_m = is_exp > 0.5
+                    if exp_slot_m.any():
+                        w_sl = awr_w[exp_slot_m]
+                        w_sl = w_sl / w_sl.mean().clamp_min(1e-6)
+                        l_slot = (masked_slot_loss(slot_logits[exp_slot_m], a_slot[exp_slot_m], slot_mask[exp_slot_m], smoothing=0.02) * w_sl).mean()
+                    else:
+                        l_slot = torch.tensor(0.0, device=device)
+                else:
+                    l_slot = (masked_slot_loss(slot_logits, a_slot, slot_mask, smoothing=0.02) * awr_w).mean()
 
                 sp_mask = (is_spatial > 0.5) & (awr_w > 0.0)
                 if sp_mask.any():
@@ -1777,9 +1833,12 @@ def main() -> None:
                     )
                     if args.grid_ul_coef > 0.0 else torch.tensor(0.0, device=device)
                 )
-                # Do NOT anchor KL to ref_model on confirmed bad_act frames (prevents KL from fighting Unlikelihood!)
+                # Do NOT anchor KL to ref_model on confirmed bad_act frames (nor on human expert frames under --expert-slot-anchor!)
                 kl_per = masked_kl_ref_to_theta(ref_slot_logits, slot_logits, slot_mask)
-                kl_keep = (1.0 - bad_act.float()).clamp(0.0, 1.0)
+                if args.expert_slot_anchor:
+                    kl_keep = ((1.0 - bad_act.float()) * (1.0 - is_exp.float())).clamp(0.0, 1.0)
+                else:
+                    kl_keep = (1.0 - bad_act.float()).clamp(0.0, 1.0)
                 l_kl = (kl_per * kl_keep).sum() / kl_keep.sum().clamp_min(1.0)
                 l_val = F.mse_loss(value.float(), step_return)
                 loss = (
@@ -1805,16 +1864,32 @@ def main() -> None:
 
         sched.step()
         val_m = evaluate_rl(model, val_loader, device, grid_sigma=args.grid_sigma)
+        exp_val_m = evaluate_rl(model, exp_val_loader, device, grid_sigma=args.grid_sigma) if exp_val_loader is not None else None
         dt = time.monotonic() - t0
-        # Credit-aware RL validation score: reward accuracy on POSITIVE-credit actions & active suppression of bad actions!
-        score = (
-            0.45 * val_m["pos_act_acc"]
-            + 0.35 * val_m["pos_grid_near3"]
-            + 0.20 * val_m["slot_acc"]
-            - 0.30 * val_m["bad_act_p"]
-            - 0.25 * val_m["bad_grid_p"]
-            - 0.10 * val_m["loss"]
-        )
+        if args.expert_slot_anchor and exp_val_m is not None:
+            # Under --expert-slot-anchor, score slot timing on HELD-OUT HUMAN episodes and spatial/blunder metrics on AI val!
+            score = (
+                0.40 * exp_val_m["pos_act_acc"]
+                + 0.20 * exp_val_m["slot_acc"]
+                + 0.25 * val_m["pos_grid_near3"]
+                + 0.15 * exp_val_m["pos_grid_near3"]
+                - 0.25 * val_m["bad_act_p"]
+                - 0.20 * val_m["bad_grid_p"]
+                - 0.08 * exp_val_m["loss"]
+            )
+            val_m["h_slot_acc"] = exp_val_m["slot_acc"]
+            val_m["h_pos_act"] = exp_val_m["pos_act_acc"]
+            val_m["h_pos_g3"] = exp_val_m["pos_grid_near3"]
+        else:
+            # Credit-aware RL validation score: reward accuracy on POSITIVE-credit actions & active suppression of bad actions!
+            score = (
+                0.45 * val_m["pos_act_acc"]
+                + 0.35 * val_m["pos_grid_near3"]
+                + 0.20 * val_m["slot_acc"]
+                - 0.30 * val_m["bad_act_p"]
+                - 0.25 * val_m["bad_grid_p"]
+                - 0.10 * val_m["loss"]
+            )
         row = {
             "epoch": ep,
             "train_loss": round(tr_loss / max(1, tr_n), 4),
@@ -1856,10 +1931,14 @@ def main() -> None:
                 args.out,
             )
             marker = " *BEST*"
+        h_str = (
+            f" | H_val(slot={val_m['h_slot_acc']:.3f} act={val_m['h_pos_act']:.3f} g3={val_m['h_pos_g3']:.3f})"
+            if "h_slot_acc" in val_m else ""
+        )
         print(
             f"Ep {ep:02d}/{args.epochs} ({dt:.1f}s) | tr={row['train_loss']:.4f} kl={row['kl']:.4f} | "
             f"slot={val_m['slot_acc']:.3f} pos_act={val_m['pos_act_acc']:.3f} pos_g@3t={val_m['pos_grid_near3']:.3f} "
-            f"bad_p={val_m['bad_act_p']:.3f} bad_gp={val_m['bad_grid_p']:.3f} val_mae={val_m['val_mae']:.3f} sc={score:.3f}{marker}",
+            f"bad_p={val_m['bad_act_p']:.3f} bad_gp={val_m['bad_grid_p']:.3f} val_mae={val_m['val_mae']:.3f}{h_str} sc={score:.3f}{marker}",
             flush=True,
         )
 
