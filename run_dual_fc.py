@@ -542,7 +542,12 @@ def main() -> None:
                         vpath.write_text(json.dumps({str(k): v for k, v in visits_for_base.items()}), encoding="utf-8")
                         cmd.extend(["--opening-visits-json", str(vpath)])
 
-                proc = subprocess.run(cmd, cwd=str(ROOT))
+                try:
+                    proc = subprocess.run(cmd, cwd=str(ROOT), timeout=320)
+                    proc_rc = proc.returncode
+                except subprocess.TimeoutExpired:
+                    print(f"[TIMEOUT] Episode {ep_num} (layout #{slot}) exceeded 320s; recovering ADB and continuing...", flush=True)
+                    proc_rc = 124
                 dur = round(time.monotonic() - t0, 1)
 
                 # Return Attacker home cleanly so next Friendly Challenge can be accepted immediately
@@ -557,7 +562,7 @@ def main() -> None:
                     "layout": slot,
                     "round": rnd,
                     "dir": str(ep_dir),
-                    "returncode": proc.returncode,
+                    "returncode": proc_rc,
                     "duration_s": dur,
                 }
                 rj = ep_dir / "run.json"
@@ -592,7 +597,7 @@ def main() -> None:
                             micro_ucb_sums[chosen_micro_bucket] += rew
                             micro_ucb_total += 1
                 ep_healthy = (
-                    proc.returncode == 0
+                    proc_rc == 0
                     and entry.get("final_destruction") is not None
                     and entry.get("audit_pass", True)
                 )
@@ -638,7 +643,7 @@ def main() -> None:
                     else f"audit=FAIL(missing={entry.get('audit_missing')})"
                 )
                 print(
-                    f"[DUAL-FC {ep_num}/{total}] {'acc=' + acc + ' ' if acc else ''}layout=#{slot} rc={proc.returncode} dur={dur}s "
+                    f"[DUAL-FC {ep_num}/{total}] {'acc=' + acc + ' ' if acc else ''}layout=#{slot} rc={proc_rc} dur={dur}s "
                     f"stars={entry.get('final_stars')} dest={entry.get('final_destruction')}% {audit_tag} "
                     f"bc_steps={entry.get('bc_steps')} guardian={entry.get('guardian')} "
                     f"| overall_avg={summary['mean_destruction']}% 3-stars={three}/{len(valid_s)}",
