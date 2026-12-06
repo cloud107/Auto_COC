@@ -339,7 +339,15 @@ def _eval_rage_cast_state(
 
     has_dps = incoming_dps is not None and len(incoming_dps) == len(times)
     dps_t = float(incoming_dps[_idx_at_dt(times, t, -0.5) : t + 1, 0].max()) if has_dps else 0.0
-    valid = has_th5 or has_guard5 or (n_core5 >= 2)
+    # Valid when hitting TH/Guardian/>=2 core buildings OR engaging high incoming DPS / enemy heroes under fire
+    valid = (
+        has_th5
+        or has_guard5
+        or (n_core5 >= 2)
+        or (dps_t >= 750.0)
+        or (n_core5 >= 1 and dps_t >= 450.0)
+        or (n_ehero5 >= 1 and dps_t >= 450.0)
+    )
     return {
         "valid": valid,
         "n_core5": n_core5,
@@ -410,11 +418,12 @@ def _eval_tome_cast_state(
     else:
         dps_peak_1s, splash_peak_1s = 0.0, 0.0
 
-    # Strict close-combat high-threat gate: prevents outer-wall casts triggered by 1 outer defense + 12t+ long-range splash!
+    # High-threat gate: close core/TH/Guardian OR intense long-range TH19 splash crossfire (>=800 DPS & >=300 splash)
     valid = (
         has_th7
         or guard_close
         or (n_core7 >= 2)
+        or (dps_peak_1s >= 800.0 and splash_peak_1s >= 300.0)
         or (guard_near and (n_core7 >= 1 or n_ehero7 >= 1) and splash_peak_1s >= 350.0)
         or (n_core7 >= 1 and n_ehero7 >= 1 and splash_peak_1s >= 650.0)
     )
@@ -525,8 +534,13 @@ def _eval_overgrowth_cast_state(
         n_core7 = 0
         peak_val7 = 0.0
 
+    # Also measure Ch 2 normal-defense density inside 7t (TH19 Ricochet Cannon / Multi-Archer / X-Bow flanks!)
+    circ7_m = ((_GRID_XX + 0.5 - ox) ** 2 + (_GRID_YY + 0.5 - oy) ** 2) <= 49.0
+    ch2_mass7 = float(s_map[t, 2][circ7_m].sum())
+
     seals_th = bool(th_alive_t and d_th <= 8.5)
-    is_empty = (n_core7 <= 1) and (peak_val7 < 1.85)
+    has_dense_ch2_flank = (ch2_mass7 >= 16.0) or (n_core7 >= 1 and ch2_mass7 >= 9.0)
+    is_empty = (n_core7 <= 1) and (peak_val7 < 1.85) and (not has_dense_ch2_flank)
     if seals_th:
         cat = "th_seal"
     elif blocks_corridor:
@@ -539,6 +553,7 @@ def _eval_overgrowth_cast_state(
         "category": cat,
         "n_core7": n_core7,
         "peak_val7": peak_val7,
+        "ch2_mass7": ch2_mass7,
         "d_th": d_th,
         "d_army": d_army,
         "seals_th": seals_th,
@@ -668,7 +683,7 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
             else:
                 heal_local_core = 0.0
                 active_heal_here = False
-            overlaps_tome = any(0.0 <= float(times[t] - times[wt]) <= 7.5 for wt in tome_ticks)
+            overlaps_tome = any(0.0 <= float(times[t] - times[wt]) <= 6.0 for wt in tome_ticks)
             overlaps_prev_heal = active_heal_here or any(
                 0.0 < float(times[t] - times[ht]) <= 8.5 for ht in heal_ticks if ht < t
             )
@@ -733,16 +748,29 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
                 circ4 = (sub_yy * sub_yy + sub_xx * sub_xx) <= 16.0
                 ch1_f = s_map[t, 1, r0:r1, c0:c1]
                 ch0_f = s_map[t, 0, r0:r1, c0:c1]
+                ch2_f = s_map[t, 2, r0:r1, c0:c1]
                 if og_m_t is not None:
                     sub_og = og_m_t[r0:r1, c0:c1]
                     ch1_f = np.where(sub_og, 0.0, ch1_f)
                     ch0_f = np.where(sub_og, 0.0, ch0_f)
+                    ch2_f = np.where(sub_og, 0.0, ch2_f)
                 frz_core_sum = float(ch1_f[circ4].sum())
                 frz_core_max = float(ch1_f[circ4].max()) if circ4.any() else 0.0
                 frz_th_max = float(ch0_f[circ4].max()) if circ4.any() else 0.0
+                frz_ch2_max = float(ch2_f[circ4].max()) if circ4.any() else 0.0
+                frz_ehero_max = (
+                    float(s_map[t, 10, r0:r1, c0:c1][circ4].max())
+                    if (s_map.shape[1] > 10 and circ4.any()) else 0.0
+                )
             else:
-                frz_core_sum, frz_core_max, frz_th_max = 0.0, 0.0, 0.0
-            is_empty_freeze = (frz_core_sum < 1.5) and (frz_core_max < 0.25) and (frz_th_max < 0.25)
+                frz_core_sum, frz_core_max, frz_th_max, frz_ch2_max, frz_ehero_max = 0.0, 0.0, 0.0, 0.0, 0.0
+            is_empty_freeze = (
+                (frz_core_sum < 1.5)
+                and (frz_core_max < 0.25)
+                and (frz_th_max < 0.25)
+                and (frz_ch2_max < 0.45)
+                and (frz_ehero_max < 0.30)
+            )
             if is_empty_freeze:
                 freeze_empty_flags[t] = True
                 r_act[t] = -0.24 if dt_rc <= 6.5 else -0.22
@@ -999,6 +1027,8 @@ def assign_step_credit_and_gae(
     min_weight: float = 0.10,
     max_weight: float = 6.0,
     bad_act_max_weight: float = BAD_ACT_MAX_WEIGHT,
+    expert_act_weight: float = 3.5,
+    expert_noop_weight: float = 1.5,
     verbose: bool = True,
 ) -> dict[str, float]:
     """Compute short-horizon GAE advantages and slot-weighted greedy AWR weights with hard cap on r_act < 0."""
@@ -1147,17 +1177,27 @@ def assign_step_credit_and_gae(
         # 3) Spatial grid-level Unlikelihood (`bad_grid_mask`) repels bad placement tiles for Freeze (12),
         #    Rage (17), and ALL bad Overgrowth placements (th_seal, corridor_block, empty_flank) WITHOUT
         #    suppressing slot_head from casting Overgrowth altogether!
-        bad_mask = (a_slot != 0) & (r_act < 0.0)
-        slot_ul_slots = np.isin(a_slot, [10, 12, 17])
-        severe_slot_bad = (slot_ul_slots & (r_act <= -0.18)) | ((a_slot == 18) & (r_act <= -0.24))
-        spatial_ul_slots = np.isin(a_slot, [12, 17, 18])
-        severe_grid_bad = spatial_ul_slots & (r_act <= -0.18)
-        zero_awr = severe_slot_bad | severe_grid_bad
-        if bad_mask.any():
-            n_bad_capped += int((w[bad_mask] > bad_act_max_weight).sum())
-            w[bad_mask] = np.minimum(w[bad_mask], bad_act_max_weight)
-            w[zero_awr] = 0.0
-            max_bad_w_seen = max(max_bad_w_seen, float(w[bad_mask].max()))
+        if ep.get("is_expert", False):
+            # Verified human 3-star master trajectories: ZERO Unlikelihood suppression,
+            # strong positive anchor on BOTH human action decisions AND human patience/no-op holds!
+            severe_slot_bad = np.zeros(len(a_slot), dtype=bool)
+            severe_grid_bad = np.zeros(len(a_slot), dtype=bool)
+            act_m_exp = a_slot != 0
+            noop_m_exp = ~act_m_exp
+            w[act_m_exp] = np.clip(np.maximum(w[act_m_exp], float(expert_act_weight)), min_weight, max_weight)
+            w[noop_m_exp] = np.clip(np.maximum(w[noop_m_exp], float(expert_noop_weight)), min_weight, max_weight)
+        else:
+            bad_mask = (a_slot != 0) & (r_act < 0.0)
+            slot_ul_slots = np.isin(a_slot, [10, 12, 17])
+            severe_slot_bad = (slot_ul_slots & (r_act <= -0.18)) | ((a_slot == 18) & (r_act <= -0.24))
+            spatial_ul_slots = np.isin(a_slot, [12, 17, 18])
+            severe_grid_bad = spatial_ul_slots & (r_act <= -0.18)
+            zero_awr = severe_slot_bad | severe_grid_bad
+            if bad_mask.any():
+                n_bad_capped += int((w[bad_mask] > bad_act_max_weight).sum())
+                w[bad_mask] = np.minimum(w[bad_mask], bad_act_max_weight)
+                w[zero_awr] = 0.0
+                max_bad_w_seen = max(max_bad_w_seen, float(w[bad_mask].max()))
 
         ep["step_weights"] = w
         ep["bad_act_mask"] = severe_slot_bad
@@ -1363,27 +1403,43 @@ def build_rl_sampler(
     ds: BattleTrajectoryDataset,
     is_rl_ep: list[bool],
     *,
+    is_expert_ep: list[bool] | None = None,
     action_fraction: float = 0.45,
     rl_mix_ratio: float = 0.65,
+    expert_mix_ratio: float = 0.30,
     epoch_samples: int = 8000,
 ) -> WeightedRandomSampler:
-    """Balance (NoOp vs Action), equalized active slots, and RL-rollout vs BC-replay mix without 30x action overfitting."""
+    """Balance (NoOp vs Action), equalized active slots, and Expert / RL / BC group budgets."""
     n = len(ds)
     slots = np.empty(n, dtype=np.int64)
     from_rl = np.empty(n, dtype=bool)
+    from_exp = np.empty(n, dtype=bool)
+    exp_flags = is_expert_ep if is_expert_ep is not None else [False] * len(ds.episodes)
     for idx, (ep_i, st_i) in enumerate(ds.index):
         slots[idx] = int(ds.episodes[ep_i]["a_slot"][st_i])
-        from_rl[idx] = is_rl_ep[ep_i]
+        from_exp[idx] = bool(exp_flags[ep_i])
+        from_rl[idx] = bool(is_rl_ep[ep_i]) and (not from_exp[idx])
+    from_bc = (~from_rl) & (~from_exp)
 
+    has_exp = bool(from_exp.any())
     has_rl = bool(from_rl.any())
-    has_bc = bool((~from_rl).any())
+    has_bc = bool(from_bc.any())
     is_act = slots != 0
     weights = np.ones(n, dtype=np.float64)
 
-    for grp_mask, grp_budget in (
-        (from_rl, rl_mix_ratio if (has_rl and has_bc) else (1.0 if has_rl else 0.0)),
-        (~from_rl, (1.0 - rl_mix_ratio) if (has_rl and has_bc) else (1.0 if has_bc else 0.0)),
-    ):
+    exp_b = float(expert_mix_ratio) if has_exp else 0.0
+    rem = max(0.0, 1.0 - exp_b)
+    if has_rl and has_bc:
+        rl_b = rem * float(rl_mix_ratio)
+        bc_b = rem * (1.0 - float(rl_mix_ratio))
+    elif has_rl:
+        rl_b, bc_b = rem, 0.0
+    elif has_bc:
+        rl_b, bc_b = 0.0, rem
+    else:
+        rl_b, bc_b = 0.0, 0.0
+
+    for grp_mask, grp_budget in ((from_exp, exp_b), (from_rl, rl_b), (from_bc, bc_b)):
         if grp_budget <= 0.0 or not grp_mask.any():
             continue
         act_m = grp_mask & is_act
@@ -1411,6 +1467,10 @@ def main() -> None:
     parser.add_argument("--init-ckpt", type=Path, required=True, help="Warm-start BC/RL checkpoint (.pt)")
     parser.add_argument("--bc-dirs", type=Path, nargs="*", default=[], help="Anchor BC trajectory dirs")
     parser.add_argument("--rl-dirs", type=Path, nargs="*", default=[], help="Exploratory Stage 2 RL rollout dirs")
+    parser.add_argument("--expert-dirs", type=Path, nargs="*", default=[], help="Verified human 3-star master replay dirs (strictly train, protected from UL)")
+    parser.add_argument("--expert-mix-ratio", type=float, default=0.30, help="Fraction of training samples drawn from --expert-dirs")
+    parser.add_argument("--expert-act-weight", type=float, default=3.5, help="Minimum AWR weight on human expert action steps")
+    parser.add_argument("--expert-noop-weight", type=float, default=1.5, help="Minimum AWR weight on human expert patience/no-op steps")
     parser.add_argument("--out", type=Path, default=Path("models/stage2-rl-policy.pt"))
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -1443,8 +1503,8 @@ def main() -> None:
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
 
-    if not args.bc_dirs and not args.rl_dirs:
-        raise SystemExit("Provide at least one of --bc-dirs or --rl-dirs!")
+    if not args.bc_dirs and not args.rl_dirs and not args.expert_dirs:
+        raise SystemExit("Provide at least one of --bc-dirs, --rl-dirs, or --expert-dirs!")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -1453,24 +1513,37 @@ def main() -> None:
 
     bc_paths = discover_trajectories(args.bc_dirs) if args.bc_dirs else []
     rl_paths = discover_trajectories(args.rl_dirs) if args.rl_dirs else []
+    exp_paths = discover_trajectories(args.expert_dirs) if args.expert_dirs else []
     rl_set = {str(p.resolve()) for p in rl_paths}
-    all_paths = list(dict.fromkeys(bc_paths + rl_paths))
-    if not all_paths:
+    exp_set = {str(p.resolve()) for p in exp_paths}
+    non_exp_paths = [p for p in dict.fromkeys(bc_paths + rl_paths) if str(p.resolve()) not in exp_set]
+    if not non_exp_paths and not exp_paths:
         raise SystemExit("No bc-trajectory.npz files found!")
 
     rng = random.Random(args.seed)
-    shuffled = list(all_paths)
+    shuffled = list(non_exp_paths)
     rng.shuffle(shuffled)
     if len(shuffled) >= 4 and args.val_ratio > 0:
         n_val = max(1, int(round(len(shuffled) * args.val_ratio)))
         val_paths = shuffled[:n_val]
-        train_paths = shuffled[n_val:]
+        train_paths = shuffled[n_val:] + exp_paths
     else:
-        train_paths = shuffled
-        val_paths = shuffled
+        train_paths = shuffled + exp_paths
+        val_paths = shuffled if shuffled else exp_paths
 
     train_ds = BattleTrajectoryDataset(train_paths, awr_beta=0.0, d4_augment=False, min_destruction=args.min_destruction)
     val_ds = BattleTrajectoryDataset(val_paths, awr_beta=0.0, d4_augment=False, min_destruction=args.min_destruction)
+    for ep in train_ds.episodes:
+        ep["is_expert"] = str(Path(ep["path"]).resolve()) in exp_set
+    for ep in val_ds.episodes:
+        ep["is_expert"] = str(Path(ep["path"]).resolve()) in exp_set
+    n_exp_loaded = sum(1 for ep in train_ds.episodes if ep["is_expert"])
+    if n_exp_loaded:
+        print(
+            f"[EXPERT-ANCHOR] Loaded {n_exp_loaded} verified human 3-star episodes into train "
+            f"(mix={args.expert_mix_ratio:.0%}, act_w>={args.expert_act_weight:.1f}, noop_w>={args.expert_noop_weight:.1f}, UL=OFF)",
+            flush=True,
+        )
 
     def _drop_ghost_episodes(ds: BattleTrajectoryDataset, tag: str) -> None:
         """Drop Stage-1 broken ghost runs where main_wave never deployed (no Warden 9, no RC 10, no Heal 11, dest < 65%)."""
@@ -1585,6 +1658,8 @@ def main() -> None:
         beta=args.beta,
         max_weight=args.max_weight,
         bad_act_max_weight=args.bad_act_max_weight,
+        expert_act_weight=args.expert_act_weight,
+        expert_noop_weight=args.expert_noop_weight,
         verbose=True,
     )
     assign_step_credit_and_gae(
@@ -1596,6 +1671,8 @@ def main() -> None:
         beta=args.beta,
         max_weight=args.max_weight,
         bad_act_max_weight=args.bad_act_max_weight,
+        expert_act_weight=args.expert_act_weight,
+        expert_noop_weight=args.expert_noop_weight,
         verbose=False,
     )
     if args.diag_only:
@@ -1603,11 +1680,14 @@ def main() -> None:
         return
 
     is_rl_ep = [str(Path(ep["path"]).resolve()) in rl_set for ep in train_ds.episodes]
+    is_exp_ep = [bool(ep.get("is_expert", False)) for ep in train_ds.episodes]
     sampler = build_rl_sampler(
         train_ds,
         is_rl_ep,
+        is_expert_ep=is_exp_ep,
         action_fraction=args.action_fraction,
         rl_mix_ratio=args.rl_mix_ratio,
+        expert_mix_ratio=args.expert_mix_ratio,
         epoch_samples=args.epoch_samples,
     )
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler, num_workers=0, drop_last=False)
