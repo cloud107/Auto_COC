@@ -68,6 +68,7 @@ class FlankHeroController:
                 window_len=int(cfg.get("window_len", FLANK_WINDOW_LEN)),
                 hidden_ch=int(cfg.get("hidden_ch", 32)),
                 dropout=0.0,
+                decoupled_heads=bool(cfg.get("decoupled_heads", False)),
             ).to(self.device)
             self.model.load_state_dict(ck["model_state"])
             self.model.eval()

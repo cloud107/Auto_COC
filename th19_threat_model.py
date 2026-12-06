@@ -285,13 +285,49 @@ def building_queen_threat(
     return 0.0
 
 
-def rage_aura_multiplier(tile, buildings) -> float:
-    """Return 1.55 if an alive Rage Spell Tower is within 5.5 tiles of `tile`, else 1.0."""
+def is_tile_suppressed_by_spells(
+    tile,
+    active_spells: list[dict] | None,
+    now: float = 0.0,
+    *,
+    slots: tuple[int, ...] = (12, 18),
+    margin: float = 0.2,
+) -> bool:
+    """Return True if `tile` lies inside an active Freeze (12) and/or Overgrowth (18) spell."""
+    if not active_spells or tile is None:
+        return False
+    tx, ty = float(tile[0]), float(tile[1])
+    for sp in active_spells:
+        sl = sp.get("slot")
+        if sl not in slots:
+            continue
+        if float(sp.get("end", 0.0)) <= now:
+            continue
+        st = sp.get("tile")
+        if st is None:
+            continue
+        default_r = 3.5 if sl == 12 else 7.0
+        rad = float(sp.get("radius", default_r))
+        if math.hypot(tx - float(st[0]), ty - float(st[1])) <= rad + margin:
+            return True
+    return False
+
+
+def rage_aura_multiplier(
+    tile,
+    buildings,
+    *,
+    active_spells: list[dict] | None = None,
+    now: float = 0.0,
+) -> float:
+    """Return 1.55 if an alive, unsuppressed Rage Spell Tower is within 5.5 tiles of `tile`, else 1.0."""
     tx, ty = float(tile[0]), float(tile[1])
     for b in buildings:
         if not getattr(b, "alive", True):
             continue
         if getattr(b, "name", "").lower() == "spell_tower" and (getattr(b, "mode", None) or "").lower() == "rage":
+            if is_tile_suppressed_by_spells(b.tile, active_spells, now, slots=(12, 18), margin=0.25):
+                continue
             bx, by = float(b.tile[0]), float(b.tile[1])
             if math.hypot(tx - bx, ty - by) <= 5.5:
                 return 1.55

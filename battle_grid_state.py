@@ -17,6 +17,7 @@ from th19_threat_model import (
     building_queen_threat,
     building_swarm_threat,
     classify_spell_tower_crop_rgb,
+    is_tile_suppressed_by_spells,
     rage_aura_multiplier,
 )
 
@@ -536,8 +537,8 @@ def estimate_army_incoming_dps(
             if float(sp.get("end", 0.0)) <= now:
                 continue
             st = sp.get("tile")
-            rad = float(sp.get("radius", 3.8 if sp.get("slot") == 12 else 4.8))
-            if st is not None and math.hypot(tx - float(st[0]), ty - float(st[1])) <= rad + 0.6:
+            rad = float(sp.get("radius", 3.5 if sp.get("slot") == 12 else 7.0))
+            if st is not None and math.hypot(tx - float(st[0]), ty - float(st[1])) <= rad + 0.4:
                 return True
         return False
 
@@ -554,7 +555,7 @@ def estimate_army_incoming_dps(
             continue
         if b.outer_range <= 0.0 and b.name != "spell_tower":
             continue
-        rmult = 1.0 if b.name == "spell_tower" else rage_aura_multiplier(b.tile, buildings)
+        rmult = 1.0 if b.name == "spell_tower" else rage_aura_multiplier(b.tile, buildings, active_spells=active_spells, now=now)
         dps, is_splash, _ = building_swarm_threat(
             b.name, mode=b.mode, dest_frac=dest_frac, rage_mult=rmult
         )
@@ -611,7 +612,7 @@ def estimate_army_incoming_dps(
             if gd <= g_rng + 1.0 and gd < best_dist:
                 best_dist, best_pi = gd, pi
         if best_pi >= 0:
-            g_rmult = rage_aura_multiplier((gx, gy), buildings)
+            g_rmult = rage_aura_multiplier((gx, gy), buildings, active_spells=active_spells, now=now)
             gdps, gsplash, _ = building_swarm_threat(guardian_name, dest_frac=dest_frac, rage_mult=g_rmult)
             gfrozen = _is_suppressed(gx, gy)
             if gfrozen:
@@ -695,11 +696,14 @@ def estimate_unit_incoming_dps(
     live_guardian_tile=None,
     guardian_name: str | None = None,
     guardian_alive: bool = False,
+    active_spells: list[dict] | None = None,
+    now: float = 0.0,
 ) -> tuple[float, int]:
     """Compute exact TH19 incoming threat DPS & lethal-killer count on Dragon Duke or Archer Queen.
 
-    Respects alive status, Firespitter 150-deg cone, X-Bow air/ground mode, Inferno single/multi mode,
-    dest%-scaled Revenge Tower, 1.55x Rage Spell Tower aura, and all 3 air-capable TH19 Guardians!
+    Respects alive status, active Freeze (12) & Overgrowth (18) suppression, Firespitter 150-deg cone,
+    X-Bow air/ground mode, Inferno single/multi mode, dest%-scaled Revenge Tower, unsuppressed
+    1.55x Rage Spell Tower aura, and all 3 air-capable TH19 Guardians!
     """
     if unit_tile is None:
         return 0.0, 0
@@ -709,6 +713,8 @@ def estimate_unit_incoming_dps(
 
     for b in buildings:
         if not b.alive or b.name in GUARDIAN_CLASSES:
+            continue
+        if is_tile_suppressed_by_spells(b.tile, active_spells, now, slots=(12, 18), margin=0.35):
             continue
         r_eff = b.outer_range if b.outer_range > 0.0 else (11.0 if b.name == "spiky_tower" else 0.0)
         if r_eff <= 0.0:
@@ -723,7 +729,7 @@ def estimate_unit_incoming_dps(
             ang = abs((math.atan2(dy, dx) - b.facing_rad + math.pi) % (2.0 * math.pi) - math.pi)
             if ang > b.cone_half_angle_rad + 0.08:
                 continue
-        rmult = 1.0 if b.name == "spell_tower" else rage_aura_multiplier(b.tile, buildings)
+        rmult = 1.0 if b.name == "spell_tower" else rage_aura_multiplier(b.tile, buildings, active_spells=active_spells, now=now)
         if target_unit == "dragon":
             dps, is_lethal = building_dragon_threat(b.name, mode=b.mode, dest_frac=dest_frac, rage_mult=rmult)
             if dps > 0.0:
@@ -740,8 +746,11 @@ def estimate_unit_incoming_dps(
     if guardian_alive and live_guardian_tile is not None and guardian_name in GUARDIAN_CLASSES:
         gx, gy = float(live_guardian_tile[0]), float(live_guardian_tile[1])
         g_rng = 11.0 if guardian_name == "guardian_longshot" else (8.5 if guardian_name == "guardian_log_thrower" else 5.0)
-        if math.hypot(ux - gx, uy - gy) <= g_rng + 1.0:
-            rmult = rage_aura_multiplier((gx, gy), buildings)
+        if (
+            math.hypot(ux - gx, uy - gy) <= g_rng + 1.0
+            and not is_tile_suppressed_by_spells((gx, gy), active_spells, now, slots=(12, 18), margin=0.35)
+        ):
+            rmult = rage_aura_multiplier((gx, gy), buildings, active_spells=active_spells, now=now)
             if target_unit == "dragon":
                 gdps, is_l = building_dragon_threat(guardian_name, dest_frac=dest_frac, rage_mult=rmult)
                 total += gdps
@@ -1248,11 +1257,19 @@ class BattlefieldGridEncoder:
             if not b.alive:
                 continue
             alive_count += 1
+            # Overgrowth (slot 18, r=7.0t, 26s): temporarily erase overgrown buildings from Ch 0/1/2
+            # (untargetable & silent for 26s, automatically restored once Overgrowth expires!)
+            if is_tile_suppressed_by_spells(b.tile, active_spells, now, slots=(18,), margin=0.2):
+                continue
             hp_w = max(0.25, float(b.hp_frac))
             if b.is_town_hall:
                 self._splat_gaussian(spatial[0], b.tile, sigma=1.6, weight=hp_w)
             else:
-                rmult = 1.0 if b.name == "spell_tower" else rage_aura_multiplier(b.tile, self.buildings)
+                rmult = (
+                    1.0
+                    if b.name == "spell_tower"
+                    else rage_aura_multiplier(b.tile, self.buildings, active_spells=active_spells, now=now)
+                )
                 _, is_aoe, ch1_w = building_swarm_threat(
                     b.name, mode=b.mode, dest_frac=destruction_est, rage_mult=rmult
                 )
@@ -1277,9 +1294,9 @@ class BattlefieldGridEncoder:
                     # go into Ch 2 so Stage 2 never mistakes them for lethal AoE swarm threats!
                     self._splat_gaussian(spatial[2], b.tile, sigma=1.2, weight=hp_w)
 
-        # Ch 3: Alive zero-label non-defense buildings
+        # Ch 3: Alive, non-overgrown zero-label non-defense buildings
         for nb in self.non_defense_buildings:
-            if nb.alive:
+            if nb.alive and not is_tile_suppressed_by_spells(nb.tile, active_spells, now, slots=(18,), margin=0.2):
                 self._splat_gaussian(spatial[3], nb.tile, sigma=1.1, weight=1.0)
 
         # Ch 4: Main army cluster (primary + split secondary subgroups) & Ch 5: Heroes

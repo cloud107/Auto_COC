@@ -350,6 +350,7 @@ def main() -> None:
     parser.add_argument("--stage2-policy", type=Path, default=None, help="Optional Stage 2 checkpoint .pt")
     parser.add_argument("--stage2-temp", type=float, default=0.0)
     parser.add_argument("--micro-ucb", action="store_true", help="Enable training-only Rage/Tome timing-bucket UCB exploration (buckets 0..3)")
+    parser.add_argument("--og-explore", action="store_true", help="Enable training-only Overgrowth (slot 18) spatial flank-cluster exploration")
     parser.add_argument("--flank-policy", type=Path, default=None, help="Optional FlankHeroMicroNet .pt checkpoint for Ice Block (14) & Queen Ability (8)")
     parser.add_argument("--flank-explore", action="store_true", help="Enable training-only Ice Block / Queen Ability threshold-bucket exploration (0..2)")
     parser.add_argument("--opening-planner", type=Path, default=None, help="Optional Stage 1 OpeningPlannerNet .pt checkpoint (24-choose-1)")
@@ -500,6 +501,8 @@ def main() -> None:
                 chosen_micro_bucket = None
                 if args.stage2_policy:
                     cmd.extend(["--stage2-policy", str(args.stage2_policy), "--stage2-temp", str(args.stage2_temp)])
+                    if args.og_explore:
+                        cmd.append("--og-explore")
                     if args.micro_ucb:
                         import math
                         unvisited = [b for b in range(4) if micro_ucb_counts[b] == 0]

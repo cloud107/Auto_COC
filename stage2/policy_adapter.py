@@ -34,6 +34,7 @@ class Stage2PolicyAgent:
         min_action_prob: float = 0.40,
         action_cooldown_s: float = 0.60,
         micro_explore_bucket: int | None = None,
+        og_explore: bool = False,
     ):
         if device == "auto":
             self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -55,6 +56,7 @@ class Stage2PolicyAgent:
         self.min_action_prob = min_action_prob
         self.action_cooldown_s = action_cooldown_s
         self.micro_explore_bucket = micro_explore_bucket
+        self.og_explore = bool(og_explore)
         self.last_action_at = -99.0
         self.last_rc_ability_at = -99.0
         self.last_freeze_at = -99.0
@@ -268,4 +270,34 @@ class Stage2PolicyAgent:
             return FactorizedAction(slot, None, "hero_ability", f"stage2_hero_p={prob:.2f}_v={val_est:.2f}", phase, slot_mask, None)
         _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], slot, th_channel=spatial[0])
         kind = "spell" if slot in SPELL_SLOTS else "deploy"
-        return FactorizedAction(slot, grid, kind, f"stage2_{kind}_p={prob:.2f}_v={val_est:.2f}", phase, slot_mask, gmask)
+        reason = f"stage2_{kind}_p={prob:.2f}_v={val_est:.2f}"
+        # Training-collection-only Overgrowth (slot 18) spatial exploration across distinct legal flank clusters
+        # (strictly disabled during validation/eval when self.og_explore=False!)
+        if self.og_explore and slot == SLOTS["overgrowth_spell"]:
+            with torch.no_grad():
+                f_map_og, _, g_emb_og = self.model.encode(s_map_t, s_vec_t)
+                sl_t = torch.tensor([slot], dtype=torch.long, device=self.device)
+                g_feat = self.model.grid_cond(f_map_og, g_emb_og + self.model.slot_embed(sl_t))
+                gl_np = self.model.grid_head(g_feat).flatten().float().cpu().numpy().reshape(GRID_SIZE, GRID_SIZE)
+            # Blend policy spatial score with live Ch 1 core defense pockets (excluding <=9t around TH via gmask)
+            cand_score = np.where(gmask, gl_np + 1.2 * spatial[1], -1e9)
+            flat_ord = np.argsort(cand_score.ravel())[::-1]
+            cands: list[tuple[int, int, float]] = []
+            for fi in flat_ord:
+                val = float(cand_score.ravel()[fi])
+                if val < -1e8:
+                    break
+                r_c, c_c = int(fi // GRID_SIZE), int(fi % GRID_SIZE)
+                if all((r_c - pr) ** 2 + (c_c - pc) ** 2 >= 36 for pc, pr, _ in cands):
+                    cands.append((c_c, r_c, val))
+                    if len(cands) >= 4:
+                        break
+            if len(cands) >= 2:
+                scores = np.array([v for _, _, v in cands], dtype=np.float64)
+                scores = (scores - scores.max()) / 1.5
+                probs_og = np.exp(scores)
+                probs_og /= probs_og.sum()
+                pick_i = int(np.random.choice(len(cands), p=probs_og))
+                grid = (cands[pick_i][0], cands[pick_i][1])
+                reason = f"stage2_og_explore_k={pick_i}_p={prob:.2f}_v={val_est:.2f}"
+        return FactorizedAction(slot, grid, kind, reason, phase, slot_mask, gmask)

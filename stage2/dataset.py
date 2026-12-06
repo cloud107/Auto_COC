@@ -330,6 +330,9 @@ class BattleTrajectoryDataset(Dataset):
             "bad_act": torch.tensor(
                 float(ep["bad_act_mask"][step_i]) if "bad_act_mask" in ep else 0.0, dtype=torch.float32
             ),
+            "bad_grid": torch.tensor(
+                float(ep["bad_grid_mask"][step_i]) if "bad_grid_mask" in ep else 0.0, dtype=torch.float32
+            ),
         }
 
     def make_balanced_sampler(

@@ -982,6 +982,7 @@ def run_stage1(adb, args):
             device=("cuda:0" if str(args.device) == "0" else str(args.device)),
             temperature=float(getattr(args, "stage2_temp", 0.0)),
             micro_explore_bucket=mbkt_use,
+            og_explore=bool(getattr(args, "og_explore", False)),
         )
         report["mode"] = "stage2_neural_policy"
         report["stage2_policy"] = str(args.stage2_policy)
@@ -1236,6 +1237,8 @@ def run_stage1(adb, args):
                 live_guardian_tile=live_g_tile_s2,
                 guardian_name=g_name_s2,
                 guardian_alive=g_alive_s2,
+                active_spells=fsm.active_spells,
+                now=elapsed_main,
             )
             q_gnd_dps_s2, _ = (
                 estimate_unit_incoming_dps(
@@ -1246,6 +1249,8 @@ def run_stage1(adb, args):
                     live_guardian_tile=live_g_tile_s2,
                     guardian_name=g_name_s2,
                     guardian_alive=g_alive_s2,
+                    active_spells=fsm.active_spells,
+                    now=elapsed_main,
                 )
                 if queen_deployed
                 else (0.0, 0)
@@ -1720,6 +1725,7 @@ def main():
     parser.add_argument("--flank-policy", type=Path, default=None, help="Optional FlankHeroMicroNet .pt checkpoint for Ice Block (14) & Queen Ability (8)")
     parser.add_argument("--flank-explore-ice", type=int, default=-1, help="Training-only Ice Block exploration bucket in 0..2 (-1=disabled)")
     parser.add_argument("--flank-explore-queen", type=int, default=-1, help="Training-only Queen Ability exploration bucket in 0..2 (-1=disabled)")
+    parser.add_argument("--og-explore", action="store_true", help="Training-only Overgrowth (slot 18) top-K flank-cluster spatial exploration")
     parser.add_argument("--record-flank", action="store_true", help="Save 10Hz Stage 1+2 flank_micro.npz even without --record-bc")
     parser.add_argument("--opening-planner", type=Path, default=None, help="Optional Stage 1 OpeningPlannerNet .pt checkpoint (24-choose-1)")
     parser.add_argument("--opening-temp", type=float, default=0.0, help="Sampling temperature for Opening Planner (0.0=greedy)")

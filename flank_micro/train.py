@@ -44,6 +44,9 @@ IDX_Q_DROP15 = 21
 IDX_Q_DUR = 22
 IDX_Q_DIST_G = 23
 IDX_Q_DIST_EH = 24
+IDX_D_AIR_DPS = 25
+IDX_D_LETHAL_CNT = 26
+IDX_Q_GND_DPS = 27
 
 
 def _idx_at_dt(times: np.ndarray, t: int, dt: float) -> int:
@@ -120,6 +123,8 @@ def compute_flank_credits(episodes: list[dict], *, verbose: bool = True) -> dict
     queen_recs = []
     n_missed_dragon_ko = 0
     n_missed_queen_ko = 0
+    n_ice_prebuf_masked = 0
+    n_q_prebuf_masked = 0
 
     for ep in episodes:
         times = ep["times"]
@@ -127,13 +132,13 @@ def compute_flank_credits(episodes: list[dict], *, verbose: bool = True) -> dict
         t_len = len(times)
         act_ice = ep["act_ice"]
         act_queen = ep["act_queen"]
-        mask_ice = ep["mask_ice"]
-        mask_queen = ep["mask_queen"]
+        mask_ice = ep["mask_ice"].copy()
+        mask_queen = ep["mask_queen"].copy()
         d_alive = ep["dragon_alive"]
         q_alive = ep["queen_alive"]
         ep_ret = (ep["dest"] / 100.0) + (0.35 if ep["stars"] >= 3 else (0.15 if ep["stars"] == 2 else 0.0))
 
-        # --- 1. Ice Block (slot 14) credit ---
+        # --- 1. Ice Block (slot 14) credit with 3-axis TH19 Dragon threat + 0.8s pre-cast ignore buffer ---
         r_ice = np.zeros(t_len, dtype=np.float32)
         w_ice = np.ones(t_len, dtype=np.float32)
         bad_ice = np.zeros(t_len, dtype=bool)
@@ -141,54 +146,70 @@ def compute_flank_credits(episodes: list[dict], *, verbose: bool = True) -> dict
 
         ice_ticks = np.flatnonzero(act_ice > 0)
         for ci, t in enumerate(ice_ticks):
-            dhp = float(feats[t, IDX_D_HP])
-            d_drop15 = float(feats[t, IDX_D_DROP15])
-            air_sc = float(feats[t, IDX_AIR_SCORE]) * 6.0
-            t_since_prev = float(times[t] - times[ice_ticks[ci - 1]]) if ci > 0 else 99.0
-            is_s2 = float(feats[t, IDX_IS_STAGE2]) > 0.5
+            t_i = int(t)
+            # Pre-cast 0.8s ignore buffer: frames right before casting are ALREADY under lethal fire;
+            # do NOT label them y=0 and fight the positive cast gradient!
+            buf_lo = _idx_at_dt(times, t_i, -0.85)
+            for bi in range(buf_lo, t_i):
+                if act_ice[bi] == 0 and mask_ice[bi]:
+                    mask_ice[bi] = False
+                    n_ice_prebuf_masked += 1
 
-            t3 = _idx_at_dt(times, int(t), 3.0)
-            t6 = _idx_at_dt(times, int(t), 6.0)
-            t10 = _idx_at_dt(times, int(t), 10.0)
+            dhp = float(feats[t_i, IDX_D_HP])
+            d_drop15 = float(feats[t_i, IDX_D_DROP15])
+            air_sc = float(feats[t_i, IDX_AIR_SCORE]) * 6.0
+            d_air_dps = float(feats[t_i, IDX_D_AIR_DPS]) * 1200.0 if feats.shape[1] > IDX_D_AIR_DPS else 0.0
+            d_lethal = float(feats[t_i, IDX_D_LETHAL_CNT]) * 4.0 if feats.shape[1] > IDX_D_LETHAL_CNT else 0.0
+            t_since_prev = float(times[t_i] - times[ice_ticks[ci - 1]]) if ci > 0 else 99.0
+            is_s2 = float(feats[t_i, IDX_IS_STAGE2]) > 0.5
+
+            t3 = _idx_at_dt(times, t_i, 3.0)
+            t6 = _idx_at_dt(times, t_i, 6.0)
+            t10 = _idx_at_dt(times, t_i, 10.0)
             alive_3s = bool(d_alive[t3])
             alive_10s = bool(d_alive[t10])
             hp_after_6s = float(feats[t6, IDX_D_HP]) if d_alive[t6] else 0.0
 
             # Clear negative blunders:
-            # (a) Full HP & no drop & weak/zero air fire -> wasted Ice Block
-            if dhp >= 0.86 and d_drop15 < 0.08 and air_sc <= 1.0:
-                r_ice[t] = -0.22
-                bad_ice[t] = True
-                w_ice[t] = 0.0
-            # (b) 2nd Ice Block stacked too tightly (<7.5s) while Dragon is still healthy
-            elif ci >= 1 and t_since_prev < 7.5 and dhp >= 0.72 and d_drop15 < 0.16:
-                r_ice[t] = -0.18
-                bad_ice[t] = True
-                w_ice[t] = 0.0
+            # (a) Full HP & low drop & weak/no lethal Dragon threat -> wasted empty Ice Block
+            if dhp >= 0.85 and d_drop15 < 0.08 and d_air_dps < 260.0 and d_lethal < 1.0 and air_sc <= 1.0:
+                r_ice[t_i] = -0.22
+                bad_ice[t_i] = True
+                w_ice[t_i] = 0.0
+            # (b) 2nd Ice Block stacked too tightly (<7.5s) while Dragon is healthy & NOT under heavy lethal burst
+            elif ci >= 1 and t_since_prev < 7.5 and dhp >= 0.72 and d_drop15 < 0.16 and d_air_dps < 480.0 and d_lethal < 1.5:
+                r_ice[t_i] = -0.18
+                bad_ice[t_i] = True
+                w_ice[t_i] = 0.0
             # (c) Cast too late — Dragon died within <=3.0s despite Ice Block
             elif not alive_3s:
-                r_ice[t] = -0.16
-                bad_ice[t] = True
-                w_ice[t] = 0.0
+                r_ice[t_i] = -0.16
+                bad_ice[t_i] = True
+                w_ice[t_i] = 0.0
             else:
-                # Positive: absorbed real threat & kept Dragon alive/healthy!
+                # Positive: absorbed real HP drop / 3-axis lethal Dragon threat & kept Dragon alive!
                 threat_term = 0.0
-                if dhp <= 0.65:
-                    threat_term += 0.12 * float(np.clip((0.75 - dhp) / 0.45, 0.0, 1.0))
-                if d_drop15 >= 0.12:
-                    threat_term += 0.10 * float(np.clip(d_drop15 / 0.30, 0.0, 1.0))
+                if dhp <= 0.70:
+                    threat_term += 0.12 * float(np.clip((0.78 - dhp) / 0.48, 0.0, 1.0))
+                if d_drop15 >= 0.10:
+                    threat_term += 0.10 * float(np.clip(d_drop15 / 0.28, 0.0, 1.0))
+                if d_air_dps >= 200.0 or d_lethal >= 1.0:
+                    threat_term += (
+                        0.10 * float(np.clip((d_air_dps - 200.0) / 600.0, 0.0, 1.0))
+                        + 0.06 * float(np.clip(d_lethal / 2.0, 0.0, 1.0))
+                    )
                 if air_sc >= 2.0:
-                    threat_term += 0.08 * float(np.clip(air_sc / 5.0, 0.0, 1.0))
-                surv_term = (0.10 if alive_10s else 0.0) + (0.06 if hp_after_6s >= 0.40 else 0.0) + (0.08 if ep["dragon_final_alive"] else 0.0)
-                pacing_term = 0.06 if (ci >= 1 and (is_s2 or t_since_prev >= 9.0)) else 0.0
+                    threat_term += 0.04 * float(np.clip(air_sc / 5.0, 0.0, 1.0))
+                surv_term = (0.10 if alive_10s else 0.0) + (0.06 if hp_after_6s >= 0.38 else 0.0) + (0.08 if ep["dragon_final_alive"] else 0.0)
+                pacing_term = 0.05 if (ci >= 1 and (is_s2 or t_since_prev >= 9.0)) else 0.0
                 score = threat_term + surv_term + pacing_term
-                if threat_term < 0.05 and dhp >= 0.78:
-                    r_ice[t] = -0.10
-                    w_ice[t] = 0.45
+                if threat_term < 0.06 and dhp >= 0.80:
+                    r_ice[t_i] = -0.12
+                    w_ice[t_i] = 0.30
                 else:
-                    r_ice[t] = float(np.clip(score, 0.06, 0.42))
-                    w_ice[t] = float(np.clip(np.exp((r_ice[t] * 3.5 + 0.4 * (ep_ret - 1.1)) / 0.8), 0.7, 5.5))
-            ice_recs.append((float(r_ice[t]), float(w_ice[t]), bool(bad_ice[t]), dhp, d_drop15, ep["bkt_ice"], ep["dragon_final_alive"]))
+                    r_ice[t_i] = float(np.clip(score, 0.06, 0.45))
+                    w_ice[t_i] = float(np.clip(np.exp((r_ice[t_i] * 3.5 + 0.4 * (ep_ret - 1.1)) / 0.8), 0.7, 5.5))
+            ice_recs.append((float(r_ice[t_i]), float(w_ice[t_i]), bool(bad_ice[t_i]), dhp, d_drop15, d_air_dps, d_lethal, float(times[t_i])))
 
         # Check missed Dragon death while Ice Block was still available & safe!
         # Find first frame where Dragon transitions alive -> dead
@@ -213,7 +234,15 @@ def compute_flank_credits(episodes: list[dict], *, verbose: bool = True) -> dict
 
         q_ticks = np.flatnonzero(act_queen > 0)
         for t in q_ticks:
-            qhp = float(feats[t, IDX_Q_HP])
+            t_i = int(t)
+            # Pre-cast 0.6s ignore buffer for Queen Ability
+            q_buf_lo = _idx_at_dt(times, t_i, -0.65)
+            for bi in range(q_buf_lo, t_i):
+                if act_queen[bi] == 0 and mask_queen[bi]:
+                    mask_queen[bi] = False
+                    n_q_prebuf_masked += 1
+
+            qhp = float(feats[t_i, IDX_Q_HP])
             q_drop15 = float(feats[t, IDX_Q_DROP15])
             q_near_threat = (float(feats[t, IDX_Q_DIST_G]) <= 0.50) or (float(feats[t, IDX_Q_DIST_EH]) <= 0.45)
 
@@ -263,6 +292,8 @@ def compute_flank_credits(episodes: list[dict], *, verbose: bool = True) -> dict
                             w_queen[ti] = 0.25  # suppress reinforcing "hold until KO"
                     n_missed_queen_ko += 1
 
+        ep["mask_ice"] = mask_ice
+        ep["mask_queen"] = mask_queen
         ep["r_ice"] = r_ice
         ep["w_ice"] = w_ice
         ep["bad_ice"] = bad_ice
@@ -286,8 +317,21 @@ def compute_flank_credits(episodes: list[dict], *, verbose: bool = True) -> dict
                 f"  {name:<16} N={len(recs):3d} | r_act(min/avg/max)={min(rs):+.2f}/{np.mean(rs):+.2f}/{max(rs):+.2f} "
                 f"| AWR_w(min/avg/max)={min(ws):.2f}/{np.mean(ws):.2f}/{max(ws):.2f} | Pos/Neg={n_pos}/{n_neg} (UL={n_ul})"
             )
-        print(f"\n[FLANK-CREDIT] Summary (missed_dragon_ko={n_missed_dragon_ko}, missed_queen_ko={n_missed_queen_ko}):", flush=True)
+        print(
+            f"\n[FLANK-CREDIT] Summary (missed_dragon_ko={n_missed_dragon_ko}, missed_queen_ko={n_missed_queen_ko}, "
+            f"prebuf_masked: ice={n_ice_prebuf_masked}, queen={n_q_prebuf_masked}):",
+            flush=True,
+        )
         _pstat("IceBlock (14)", ice_recs)
+        if ice_recs:
+            for lo, hi, lbl in [(0.0, 260.0, "air_dps<260"), (260.0, 600.0, "260-600"), (600.0, 9999.0, ">=600")]:
+                sub = [x for x in ice_recs if lo <= x[5] < hi]
+                if sub:
+                    print(
+                        f"    Ice[{lbl:<11}] N={len(sub):3d} | r_avg={np.mean([x[0] for x in sub]):+.3f} "
+                        f"| w_avg={np.mean([x[1] for x in sub]):.2f} | Pos/Neg={sum(x[0]>0 for x in sub)}/{sum(x[0]<0 for x in sub)} "
+                        f"| avg_hp={np.mean([x[3] for x in sub]):.2f}"
+                    )
         _pstat("QueenAbil (8)", queen_recs)
         print("", flush=True)
 
@@ -401,20 +445,125 @@ def _eval_flank(model: FlankHeroMicroNet, loader: DataLoader, device: torch.devi
     def _f(arr, d=0.0):
         return float(np.mean(arr)) if arr else d
 
-    # Calibrate practical decision thresholds between mean(neg) and mean(pos)
-    ice_th = float(np.clip(0.5 * (_f(ice_pos_p, 0.7) + max(_f(ice_neg_p, 0.1), _f(ice_bad_p, 0.2))), 0.35, 0.72))
-    q_th = float(np.clip(0.5 * (_f(q_pos_p, 0.7) + max(_f(q_neg_p, 0.1), _f(q_bad_p, 0.2))), 0.35, 0.72))
+    def _calibrate_th(pos_arr: list[float], hold_arr: list[float], bad_arr: list[float], lo: float, hi: float) -> tuple[float, float, float]:
+        if not pos_arr:
+            return round(0.5 * (lo + hi), 3), 0.0, 0.0
+        pos_np = np.asarray(pos_arr, dtype=np.float32)
+        hold_np = np.asarray(hold_arr, dtype=np.float32) if hold_arr else np.zeros((1,), dtype=np.float32)
+        bad_np = np.asarray(bad_arr, dtype=np.float32) if bad_arr else np.zeros((0,), dtype=np.float32)
+        best_th, best_val, best_rec, best_fp = 0.5 * (lo + hi), -1e9, 0.0, 0.0
+        for th in np.linspace(lo, hi, 25):
+            rec = float((pos_np >= th).mean())
+            fp = float((hold_np >= th).mean())
+            bad_fp = float((bad_np >= th).mean()) if len(bad_np) >= 3 else 0.0
+            # Strongly favor high positive recall & low false-positive hold rate; keep bad_fp capped so small val bad set cannot blow up th!
+            val = 1.25 * rec - 2.6 * fp - 0.25 * bad_fp
+            if val > best_val:
+                best_val = val
+                best_th = float(th)
+                best_rec = rec
+                best_fp = fp
+        return round(best_th, 3), round(best_rec, 3), round(best_fp, 4)
+
+    ice_th, ice_rec, ice_fp = _calibrate_th(ice_pos_p, ice_neg_p, ice_bad_p, 0.36, 0.50)
+    q_th, q_rec, q_fp = _calibrate_th(q_pos_p, q_neg_p, q_bad_p, 0.38, 0.58)
     return {
         "ice_pos_p": round(_f(ice_pos_p), 4),
         "ice_bad_p": round(_f(ice_bad_p), 4),
         "ice_hold_p": round(_f(ice_neg_p), 4),
+        "ice_rec": ice_rec,
+        "ice_fp": ice_fp,
         "q_pos_p": round(_f(q_pos_p), 4),
         "q_bad_p": round(_f(q_bad_p), 4),
         "q_hold_p": round(_f(q_neg_p), 4),
-        "ice_th": round(ice_th, 3),
-        "q_th": round(q_th, 3),
+        "q_rec": q_rec,
+        "q_fp": q_fp,
+        "ice_th": ice_th,
+        "q_th": q_th,
         "n_ice_pos": len(ice_pos_p),
+        "n_ice_bad": len(ice_bad_p),
         "n_q_pos": len(q_pos_p),
+    }
+
+
+@torch.no_grad()
+def _simulate_val_ice_rollout(model: FlankHeroMicroNet, val_eps: list[dict], ice_th: float, device: torch.device) -> dict:
+    """Simulate live FlankHeroController Ice Block firing across held-out val episodes to verify NO alarm-clock & NO 0/2 misses."""
+    model.eval()
+    w = model.window_len
+    n_0, n_1, n_2 = 0, 0, 0
+    t1_list, t2_list, trig_hps, trig_dps, hold_hps, hold_dps = [], [], [], [], [], []
+    for ep in val_eps:
+        feats = ep["feats"]
+        times = ep["times"]
+        t_len = len(times)
+        # Build all windows for frames where Dragon is alive & safe
+        valid_idx = [ti for ti in range(t_len) if ep["dragon_alive"][ti] and feats[ti, IDX_D_SAFE_ICE] > 0.5]
+        if not valid_idx:
+            n_0 += 1
+            continue
+        wins = []
+        for ti in valid_idx:
+            start = ti - w + 1
+            if start >= 0:
+                win = feats[start : ti + 1]
+            else:
+                pad = np.repeat(feats[:1], -start, axis=0)
+                win = np.concatenate([pad, feats[: ti + 1]], axis=0)
+            wins.append(win.T)
+        xb = torch.from_numpy(np.stack(wins, axis=0).astype(np.float32)).to(device)
+        probs = torch.sigmoid(model(xb)["ice_logit"]).cpu().numpy()
+
+        rem = 2
+        last_t = -99.0
+        consec = 0
+        casts_t: list[float] = []
+        for ti, p in zip(valid_idx, probs):
+            tb = float(times[ti])
+            dhp = float(feats[ti, IDX_D_HP])
+            ddps = float(feats[ti, IDX_D_AIR_DPS]) * 1200.0 if feats.shape[1] > IDX_D_AIR_DPS else 0.0
+            if rem <= 0 or (tb - last_t) < 6.0:
+                consec = 0
+                continue
+            if p >= ice_th:
+                consec += 1
+            else:
+                consec = 0
+            if p >= (ice_th + 0.12) or consec >= 2:
+                casts_t.append(tb)
+                trig_hps.append(dhp)
+                trig_dps.append(ddps)
+                rem -= 1
+                last_t = tb
+                consec = 0
+            else:
+                if dhp > 0.0:
+                    hold_hps.append(dhp)
+                    hold_dps.append(ddps)
+        if len(casts_t) == 0:
+            n_0 += 1
+        elif len(casts_t) == 1:
+            n_1 += 1
+            t1_list.append(casts_t[0])
+        else:
+            n_2 += 1
+            t1_list.append(casts_t[0])
+            t2_list.append(casts_t[1])
+    return {
+        "n_val_eps": len(val_eps),
+        "casts_0_1_2": [n_0, n_1, n_2],
+        "t1_mean_std_range": (
+            [round(float(np.mean(t1_list)), 1), round(float(np.std(t1_list)), 1), round(float(min(t1_list)), 1), round(float(max(t1_list)), 1)]
+            if t1_list else []
+        ),
+        "t2_mean_std_range": (
+            [round(float(np.mean(t2_list)), 1), round(float(np.std(t2_list)), 1), round(float(min(t2_list)), 1), round(float(max(t2_list)), 1)]
+            if t2_list else []
+        ),
+        "trig_hp_avg": round(float(np.mean(trig_hps)), 3) if trig_hps else 0.0,
+        "hold_hp_avg": round(float(np.mean(hold_hps)), 3) if hold_hps else 0.0,
+        "trig_air_dps_avg": round(float(np.mean(trig_dps)), 1) if trig_dps else 0.0,
+        "hold_air_dps_avg": round(float(np.mean(hold_dps)), 1) if hold_dps else 0.0,
     }
 
 
@@ -435,7 +584,8 @@ def main() -> None:
     parser.add_argument("--lr-rl", type=float, default=2e-4)
     parser.add_argument("--ul-coef", type=float, default=0.35)
     parser.add_argument("--kl-coef", type=float, default=0.15)
-    parser.add_argument("--hidden-ch", type=int, default=32)
+    parser.add_argument("--hidden-ch", type=int, default=24)
+    parser.add_argument("--legacy-shared", action="store_true", help="Use legacy shared-trunk model instead of clock-free decoupled heads")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--diag-only", action="store_true")
     parser.add_argument("--allow-val-dirs", action="store_true")
@@ -467,7 +617,13 @@ def main() -> None:
     tr_loader = DataLoader(tr_ds, batch_size=args.batch_size, sampler=sampler, num_workers=0)
     va_loader = DataLoader(va_ds, batch_size=128, shuffle=False, num_workers=0)
 
-    model_cfg = {"in_features": FLANK_FEAT_DIM, "window_len": FLANK_WINDOW_LEN, "hidden_ch": args.hidden_ch, "dropout": 0.15}
+    model_cfg = {
+        "in_features": FLANK_FEAT_DIM,
+        "window_len": FLANK_WINDOW_LEN,
+        "hidden_ch": args.hidden_ch,
+        "dropout": 0.20,
+        "decoupled_heads": not args.legacy_shared,
+    }
     model = FlankHeroMicroNet(**model_cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(f"[FLANK-TRAIN] Device={device} | Params={n_params:,} | Train={len(tr_eps)} eps ({len(tr_ds)} frames) | Val={len(val_eps)} eps ({len(va_ds)} frames)", flush=True)
@@ -556,8 +712,12 @@ def main() -> None:
         sched_rl.step()
 
         vm = _eval_flank(model, va_loader, device)
-        # Separation score: high p on positive casts, low p on bad casts and low false-positive hold rate
-        sc = (vm["ice_pos_p"] - 0.6 * vm["ice_bad_p"] - 1.5 * vm["ice_hold_p"]) + (vm["q_pos_p"] - 0.6 * vm["q_bad_p"] - 1.5 * vm["q_hold_p"])
+        # Separation score: high positive recall & probability, low hold FP rate, mild bad_p penalty (capped by n_bad)
+        bad_i_pen = 0.45 * vm["ice_bad_p"] if vm["n_ice_bad"] >= 3 else 0.15 * vm["ice_bad_p"]
+        sc = (
+            (0.65 * vm["ice_pos_p"] + 0.55 * vm["ice_rec"] - bad_i_pen - 1.8 * vm["ice_hold_p"] - 1.2 * vm["ice_fp"])
+            + (0.65 * vm["q_pos_p"] + 0.55 * vm["q_rec"] - 0.35 * vm["q_bad_p"] - 1.8 * vm["q_hold_p"] - 1.2 * vm["q_fp"])
+        )
         star = ""
         if ep >= 2 and sc > best_sc:
             best_sc = sc
@@ -567,15 +727,19 @@ def main() -> None:
         if ep in (1, 4, 8, 12, args.rl_epochs) or star:
             print(
                 f"  [RL {ep:02d}/{args.rl_epochs}] loss={loss_sum/max(1,nb):.4f} | "
-                f"ice(pos={vm['ice_pos_p']:.3f}, bad={vm['ice_bad_p']:.3f}, hold={vm['ice_hold_p']:.3f}, th={vm['ice_th']:.2f}) | "
-                f"queen(pos={vm['q_pos_p']:.3f}, bad={vm['q_bad_p']:.3f}, hold={vm['q_hold_p']:.3f}, th={vm['q_th']:.2f}) sc={sc:.3f}{star}",
+                f"ice(pos={vm['ice_pos_p']:.3f}, rec={vm['ice_rec']:.2f}, bad={vm['ice_bad_p']:.3f}, hold={vm['ice_hold_p']:.3f}, fp={vm['ice_fp']:.3f}, th={vm['ice_th']:.2f}) | "
+                f"queen(pos={vm['q_pos_p']:.3f}, rec={vm['q_rec']:.2f}, hold={vm['q_hold_p']:.3f}, th={vm['q_th']:.2f}) sc={sc:.3f}{star}",
                 flush=True,
             )
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    # Calibrate Ice Block threshold safely into [0.38, 0.56] to prevent 0/2 missed Ice Blocks on unseen bases
-    ice_th_save = float(np.clip(best_vm.get("ice_th", 0.50), 0.38, 0.56))
-    q_th_save = float(np.clip(best_vm.get("q_th", 0.48), 0.38, 0.62))
+    # Calibrate Ice Block threshold safely into [0.38, 0.50] to prevent 0/2 missed Ice Blocks on unseen bases
+    ice_th_save = float(np.clip(best_vm.get("ice_th", 0.44), 0.38, 0.50))
+    q_th_save = float(np.clip(best_vm.get("q_th", 0.48), 0.38, 0.58))
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    val_sim = _simulate_val_ice_rollout(model, val_eps, ice_th_save, device)
+    print(f"[FLANK-VAL-SIM] Held-out Ice Block rollout sim: {val_sim}", flush=True)
     torch.save(
         {
             "model_state": best_state or model.state_dict(),
@@ -583,12 +747,26 @@ def main() -> None:
             "ice_threshold": ice_th_save,
             "queen_threshold": q_th_save,
             "metrics": best_vm,
+            "val_ice_sim": val_sim,
             "credit_stats": credit_stats,
         },
         str(args.out),
     )
     meta_p = args.out.with_suffix(".metrics.json")
-    meta_p.write_text(json.dumps({"metrics": best_vm, "credit_stats": credit_stats, "ice_threshold": ice_th_save, "queen_threshold": q_th_save}, indent=2) + "\n", encoding="utf-8")
+    meta_p.write_text(
+        json.dumps(
+            {
+                "metrics": best_vm,
+                "val_ice_sim": val_sim,
+                "credit_stats": credit_stats,
+                "ice_threshold": ice_th_save,
+                "queen_threshold": q_th_save,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     print(f"[FLANK-TRAIN] Saved {args.out} (ice_th={ice_th_save:.2f}, queen_th={q_th_save:.2f}, metrics={best_vm})", flush=True)
 
 

@@ -110,24 +110,103 @@ def _idx_at_dt(times: np.ndarray, t: int, dt_s: float) -> int:
     return max(0, min(len(times) - 1, idx))
 
 
-def _extract_core_footprint_peaks(
+def _extract_og_casts(times: np.ndarray, a_slot: np.ndarray, a_grid: np.ndarray | None) -> list[tuple[int, float, float, float]]:
+    """Extract all valid Overgrowth (slot 18) cast events as `(tick, t_sec, col+0.5, row+0.5)`."""
+    if a_grid is None:
+        return []
+    casts: list[tuple[int, float, float, float]] = []
+    for ti in np.flatnonzero(a_slot == 18):
+        ti_i = int(ti)
+        if ti_i >= len(a_grid):
+            continue
+        oc, or_ = int(a_grid[ti_i, 0]), int(a_grid[ti_i, 1])
+        if 0 <= oc < GRID_SIZE and 0 <= or_ < GRID_SIZE:
+            casts.append((ti_i, float(times[ti_i]), oc + 0.5, or_ + 0.5))
+    return casts
+
+
+def _active_og_centers(
+    t: int,
+    times: np.ndarray,
+    og_casts: list[tuple[int, float, float, float]],
+    *,
+    duration_s: float = 26.0,
+) -> list[tuple[float, float]]:
+    """Return active Overgrowth centers `(cx, cy)` suppressing buildings at tick `t` (strictly after cast, <=26s)."""
+    if not og_casts:
+        return []
+    t_now = float(times[t])
+    out: list[tuple[float, float]] = []
+    for og_ti, og_t, cx, cy in og_casts:
+        if t > og_ti and 0.0 < (t_now - og_t) <= duration_s:
+            out.append((cx, cy))
+    return out
+
+
+def _og_suppress_mask(og_centers: list[tuple[float, float]] | None, radius: float = 7.2) -> np.ndarray | None:
+    """Return (44, 44) boolean mask where True indicates pixels silenced/invisible inside active Overgrowth."""
+    if not og_centers:
+        return None
+    r2 = float(radius * radius)
+    mask = np.zeros((GRID_SIZE, GRID_SIZE), dtype=bool)
+    xx = _GRID_XX.astype(np.float32) + 0.5
+    yy = _GRID_YY.astype(np.float32) + 0.5
+    for cx, cy in og_centers:
+        mask |= ((xx - cx) ** 2 + (yy - cy) ** 2) <= r2
+    return mask
+
+
+def apply_overgrowth_mask_to_dataset(
+    ds: BattleTrajectoryDataset,
+    *,
+    radius: float = 7.0,
+    duration_s: float = 26.0,
+) -> int:
+    """Zero out Ch 0..3 inside active 26s Overgrowth circles on historical episodes to match live encoder."""
+    n_masked_frames = 0
+    for ep in ds.episodes:
+        a_slot = ep["a_slot"]
+        a_grid = ep.get("a_grid")
+        t_len = len(a_slot)
+        times = ep["times"] if ("times" in ep and len(ep["times"]) == t_len) else (ep["s_vec"][:, 0] * 180.0)
+        og_casts = _extract_og_casts(times, a_slot, a_grid)
+        if not og_casts:
+            continue
+        s_map = ep["s_map"]
+        # Ensure writable array
+        if not s_map.flags.writeable:
+            s_map = s_map.copy()
+            ep["s_map"] = s_map
+        for t in range(t_len):
+            og_c = _active_og_centers(t, times, og_casts, duration_s=duration_s)
+            if not og_c:
+                continue
+            m = _og_suppress_mask(og_c, radius=radius)
+            if m is not None and m.any():
+                s_map[t, 0:4, m] = 0.0
+                n_masked_frames += 1
+    return n_masked_frames
+
+
+def _extract_core_footprint_peaks_with_vals(
     ch1: np.ndarray,
     *,
+    og_centers: list[tuple[float, float]] | None = None,
+    og_radius: float = 7.2,
     lap2_thresh: float = 0.42,
     drop1_thresh: float = 0.14,
     min_drop2: float = 0.02,
     min_val: float = 0.55,
     min_dist: int = 2,
-) -> np.ndarray:
-    """Extract true live core-defense building footprint centers (col, row) from Ch 1.
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract true live core-defense building footprint centers `(col+0.5, row+0.5)` and peak intensities from Ch 1.
 
-    Strips out the flat +0.25 attack-range disk bleed painted by `battle_grid_state.py`
-    (10-16 tile range disks) so deep-core long-range defenses NEVER disguise empty outer grass
-    or outer walls as dense core clusters. Returns float32 array of shape (K, 2) with (col+0.5, row+0.5).
+    Strips out the flat +0.22..+0.25 attack-range disk bleed painted by `battle_grid_state.py`
+    and filters out any building footprints currently silenced inside active Overgrowth circles.
     """
     ch = ch1.astype(np.float32, copy=False)
     if float(ch.max()) < min_val:
-        return np.zeros((0, 2), dtype=np.float32)
+        return np.zeros((0, 2), dtype=np.float32), np.zeros((0,), dtype=np.float32)
     p = np.pad(ch, 2, mode="edge")
     c = p[2:-2, 2:-2]
     n1_up, n1_dn, n1_lt, n1_rt = p[1:-3, 2:-2], p[3:-1, 2:-2], p[2:-2, 1:-3], p[2:-2, 3:-1]
@@ -142,8 +221,6 @@ def _extract_core_footprint_peaks(
     ) * 0.125
     lap2 = c - ring2
     drop1 = c - 0.25 * (n1_up + n1_dn + n1_lt + n1_rt)
-    # Real sigma=1.2 Gaussian building footprints drop on ALL 4 cardinal sides at r=2;
-    # flat range-disk edges stay flat along at least one cardinal side (min_drop2 <= 0).
     md2 = np.minimum(
         np.minimum(c - p[0:-4, 2:-2], c - p[4:, 2:-2]),
         np.minimum(c - p[2:-2, 0:-4], c - p[2:-2, 4:]),
@@ -151,15 +228,47 @@ def _extract_core_footprint_peaks(
     mask = (c >= n1_max) & (c >= n1_diag) & (lap2 >= lap2_thresh) & (drop1 >= drop1_thresh) & (md2 >= min_drop2) & (c >= min_val)
     ys, xs = np.nonzero(mask)
     if len(ys) == 0:
-        return np.zeros((0, 2), dtype=np.float32)
+        return np.zeros((0, 2), dtype=np.float32), np.zeros((0,), dtype=np.float32)
     order = np.argsort(-lap2[ys, xs])
-    kept: list[tuple[float, float]] = []
+    kept_xy: list[tuple[float, float]] = []
+    kept_v: list[float] = []
     md_sq = float(min_dist * min_dist)
+    og_r2 = float(og_radius * og_radius)
     for idx in order:
         y, x = int(ys[idx]), int(xs[idx])
-        if all((y - ky) ** 2 + (x - kx) ** 2 >= md_sq for kx, ky in kept):
-            kept.append((x + 0.5, y + 0.5))
-    return np.asarray(kept, dtype=np.float32)
+        px, py = x + 0.5, y + 0.5
+        if og_centers and any((px - ox) ** 2 + (py - oy) ** 2 <= og_r2 for ox, oy in og_centers):
+            continue
+        if all((py - ky) ** 2 + (px - kx) ** 2 >= md_sq for kx, ky in kept_xy):
+            kept_xy.append((px, py))
+            kept_v.append(float(lap2[y, x]))
+    if not kept_xy:
+        return np.zeros((0, 2), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+    return np.asarray(kept_xy, dtype=np.float32), np.asarray(kept_v, dtype=np.float32)
+
+
+def _extract_core_footprint_peaks(
+    ch1: np.ndarray,
+    *,
+    og_centers: list[tuple[float, float]] | None = None,
+    og_radius: float = 7.2,
+    lap2_thresh: float = 0.42,
+    drop1_thresh: float = 0.14,
+    min_drop2: float = 0.02,
+    min_val: float = 0.55,
+    min_dist: int = 2,
+) -> np.ndarray:
+    coords, _ = _extract_core_footprint_peaks_with_vals(
+        ch1,
+        og_centers=og_centers,
+        og_radius=og_radius,
+        lap2_thresh=lap2_thresh,
+        drop1_thresh=drop1_thresh,
+        min_drop2=min_drop2,
+        min_val=min_val,
+        min_dist=min_dist,
+    )
+    return coords
 
 
 def _count_blob_peaks(ch: np.ndarray, cx: float, cy: float, radius: float, min_val: float = 0.25) -> int:
@@ -194,12 +303,17 @@ def _eval_rage_cast_state(
     s_map: np.ndarray,
     a_grid: np.ndarray | None,
     incoming_dps: np.ndarray | None,
+    *,
+    og_centers: list[tuple[float, float]] | None = None,
 ) -> dict:
-    """Pure cast-time state assessment for CC Rage (slot 17) inside its 5.5-tile circle (NO post-cast window, NO d_edge!)."""
+    """Pure cast-time state assessment for CC Rage (slot 17) inside its 5.5-tile circle (NO post-cast window, NO d_edge!).
+
+    Respects active 26s Overgrowth suppression: overgrown buildings in Ch 0 / Ch 1 are invisible/untargetable!
+    """
     rc_g = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
     rr_g = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
     if not (0 <= rc_g < GRID_SIZE and 0 <= rr_g < GRID_SIZE):
-        return {"valid": False, "n_core5": 0, "has_th5": False, "has_guard5": False, "n_ehero5": 0, "dps_t": 0.0}
+        return {"valid": False, "n_core5": 0, "has_th5": False, "has_guard5": False, "n_ehero5": 0, "dps_t": 0.0, "has_dps": False}
 
     cx, cy = rc_g + 0.5, rr_g + 0.5
     r0, r1 = max(0, rr_g - 6), min(GRID_SIZE, rr_g + 7)
@@ -208,14 +322,18 @@ def _eval_rage_cast_state(
     sub_xx = _GRID_XX[r0:r1, c0:c1] - rc_g
     circ5 = (sub_yy * sub_yy + sub_xx * sub_xx) <= 30.25  # 5.5t radius
 
-    peaks = _extract_core_footprint_peaks(s_map[t, 1])
+    peaks = _extract_core_footprint_peaks(s_map[t, 1], og_centers=og_centers)
     if len(peaks) > 0:
         d2 = (peaks[:, 0] - cx) ** 2 + (peaks[:, 1] - cy) ** 2
         n_core5 = int((d2 <= 30.25).sum())
     else:
         n_core5 = 0
 
-    has_th5 = bool(circ5.any() and float(s_map[t, 0, r0:r1, c0:c1][circ5].max()) >= 0.25)
+    ch0 = s_map[t, 0]
+    og_m = _og_suppress_mask(og_centers, radius=7.2)
+    if og_m is not None:
+        ch0 = np.where(og_m, 0.0, ch0)
+    has_th5 = bool(circ5.any() and float(ch0[r0:r1, c0:c1][circ5].max()) >= 0.25)
     has_guard5 = bool(circ5.any() and s_map.shape[1] > 9 and float(s_map[t, 9, r0:r1, c0:c1][circ5].max()) >= 0.25)
     n_ehero5 = _count_blob_peaks(s_map[t, 10], cx, cy, 5.5) if s_map.shape[1] > 10 else 0
 
@@ -238,8 +356,13 @@ def _eval_tome_cast_state(
     times: np.ndarray,
     s_map: np.ndarray,
     incoming_dps: np.ndarray | None,
+    *,
+    og_centers: list[tuple[float, float]] | None = None,
 ) -> dict:
-    """Pure cast-time state assessment for Grand Warden Tome (slot 9) around main army (NO post-cast window, NO d_edge!)."""
+    """Pure cast-time state assessment for Grand Warden Tome (slot 9) around main army (NO post-cast window, NO d_edge!).
+
+    Respects active 26s Overgrowth suppression: overgrown buildings in Ch 0 / Ch 1 deal 0 DPS and are untargetable!
+    """
     am = s_map[t, 4]
     asum = float(am.sum())
     if asum > 1e-4:
@@ -248,17 +371,21 @@ def _eval_tome_cast_state(
     else:
         ac, ar = GRID_SIZE * 0.5, GRID_SIZE * 0.5
 
-    # Real surviving core defense footprints within 6.5 tiles of main army (ignores 12-16t range-disk bleed!)
-    peaks = _extract_core_footprint_peaks(s_map[t, 1])
+    # Real surviving, non-overgrown core defense footprints within 6.5 tiles of main army
+    peaks = _extract_core_footprint_peaks(s_map[t, 1], og_centers=og_centers)
     if len(peaks) > 0:
         d2 = (peaks[:, 0] - ac) ** 2 + (peaks[:, 1] - ar) ** 2
         n_core7 = int((d2 <= 42.25).sum())  # 6.5t close-combat radius (matches Warden aura & real melee contact)
     else:
         n_core7 = 0
 
-    th_alive_t = float(s_map[t, 0].max()) >= 0.25
+    ch0 = s_map[t, 0]
+    og_m = _og_suppress_mask(og_centers, radius=7.2)
+    if og_m is not None:
+        ch0 = np.where(og_m, 0.0, ch0)
+    th_alive_t = float(ch0.max()) >= 0.25
     if th_alive_t:
-        th_r, th_c = np.unravel_index(int(np.argmax(s_map[t, 0])), (GRID_SIZE, GRID_SIZE))
+        th_r, th_c = np.unravel_index(int(np.argmax(ch0)), (GRID_SIZE, GRID_SIZE))
         dist_th = float(np.hypot(ac - (th_c + 0.5), ar - (th_r + 0.5)))
     else:
         dist_th = 99.0
@@ -343,13 +470,90 @@ def _score_warden_tome(
     return float(np.clip(core_term + th_term + guard_term + ehero_term + dps_term + sync_bonus, 0.06, 0.46))
 
 
-def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
+def _eval_overgrowth_cast_state(
+    t: int,
+    s_map: np.ndarray,
+    a_grid: np.ndarray | None,
+    ac_t: float,
+    ar_t: float,
+) -> dict:
+    """Evaluate Overgrowth (slot 18, r=7.0t, 26s) placement quality using real Ch 1 footprint peaks & push corridor."""
+    oc = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
+    or_ = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
+    if not (0 <= oc < GRID_SIZE and 0 <= or_ < GRID_SIZE):
+        return {
+            "category": "empty_flank",
+            "n_core7": 0,
+            "peak_val7": 0.0,
+            "d_th": 99.0,
+            "d_army": 99.0,
+            "seals_th": False,
+            "blocks_corridor": False,
+            "is_empty": True,
+        }
+    ox, oy = oc + 0.5, or_ + 0.5
+    d_army = float(np.hypot(ox - ac_t, oy - ar_t))
+
+    th_alive_t = float(s_map[t, 0].max()) >= 0.25
+    d_th = 99.0
+    blocks_corridor = False
+    if th_alive_t:
+        th_r, th_c = np.unravel_index(int(np.argmax(s_map[t, 0])), (GRID_SIZE, GRID_SIZE))
+        thx, thy = float(th_c) + 0.5, float(th_r) + 0.5
+        d_th = float(np.hypot(ox - thx, oy - thy))
+        # Check if Overgrowth drops directly onto the main army -> TH push corridor
+        vx, vy = thx - ac_t, thy - ar_t
+        seg_len = float(np.hypot(vx, vy))
+        if seg_len >= 6.0:
+            proj = ((ox - ac_t) * vx + (oy - ar_t) * vy) / (seg_len * seg_len)
+            if 0.05 <= proj <= 0.90:
+                px = ac_t + proj * vx
+                py = ar_t + proj * vy
+                d_perp = float(np.hypot(ox - px, oy - py))
+                if d_perp <= 5.5:
+                    blocks_corridor = True
+    if d_army <= 5.5:
+        blocks_corridor = True
+
+    peaks, vals = _extract_core_footprint_peaks_with_vals(s_map[t, 1])
+    if len(peaks) > 0:
+        d2 = (peaks[:, 0] - ox) ** 2 + (peaks[:, 1] - oy) ** 2
+        in7 = d2 <= 49.0  # 7.0t Overgrowth radius
+        n_core7 = int(in7.sum())
+        peak_val7 = float(vals[in7].sum()) if n_core7 > 0 else 0.0
+    else:
+        n_core7 = 0
+        peak_val7 = 0.0
+
+    seals_th = bool(th_alive_t and d_th <= 8.5)
+    is_empty = (n_core7 <= 1) and (peak_val7 < 1.85)
+    if seals_th:
+        cat = "th_seal"
+    elif blocks_corridor:
+        cat = "corridor_block"
+    elif is_empty:
+        cat = "empty_flank"
+    else:
+        cat = "good_flank"
+    return {
+        "category": cat,
+        "n_core7": n_core7,
+        "peak_val7": peak_val7,
+        "d_th": d_th,
+        "d_army": d_army,
+        "seals_th": seals_th,
+        "blocks_corridor": blocks_corridor,
+        "is_empty": is_empty,
+    }
+
+
+def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple[np.ndarray, np.ndarray]:
     """Extract per-step dense rewards r_env[t] and action-window local credit r_act[t] using exact wall-clock times.
 
     Returns (r_env, r_act), each shape (T,) float32.
     """
     s_map = ep["s_map"].astype(np.float32)  # (T, 13, 44, 44)
-    s_vec = ep["s_vec"].astype(np.float32)  # (T, 28)
+    s_vec = ep["s_vec"].astype(np.float32)  # (T, 28 or 34)
     a_slot = ep["a_slot"]                   # (T,)
     t_len = len(a_slot)
     if "times" in ep and len(ep["times"]) == t_len:
@@ -393,21 +597,36 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
     has_dps = inc_dps is not None and len(inc_dps) == t_len
     damage_load_curve = s_map[:, 8].max(axis=(1, 2))  # Ch 8 = gated damage-load integral [0, 1] on new trajectories
 
-    # Pre-index cast ticks for exact real-second overlap / synergy checks
+    # Pre-index cast ticks for exact real-second overlap / synergy checks & active 26s Overgrowth masking
     tome_ticks = np.flatnonzero(a_slot == 9)
     rc_ticks = np.flatnonzero(a_slot == 10)
     heal_ticks = np.flatnonzero(a_slot == 11)
     frz_ticks = np.flatnonzero(a_slot == 12)
     rage_ticks = np.flatnonzero(a_slot == 17)
     a_grid = ep.get("a_grid")
+    og_casts = _extract_og_casts(times, a_slot, a_grid) if apply_og_mask else []
     freeze_empty_flags = np.zeros(t_len, dtype=bool)
     og_th_seal_flags = np.zeros(t_len, dtype=bool)
+    og_corridor_flags = np.zeros(t_len, dtype=bool)
+    og_empty_flags = np.zeros(t_len, dtype=bool)
     rage_empty_flags = np.zeros(t_len, dtype=bool)
 
-    # Pre-evaluate pure instantaneous cast-time states for Tome (9) & Rage (17)
-    # so their +-3.0s sync bonus is STRICTLY mutually gated (prevents edge double-casts from gaming sync!).
-    rage_infos = {int(rt): _eval_rage_cast_state(int(rt), times, s_map, a_grid, inc_dps) for rt in rage_ticks}
-    tome_infos = {int(wt): _eval_tome_cast_state(int(wt), times, s_map, inc_dps) for wt in tome_ticks}
+    # Pre-evaluate pure instantaneous cast-time states for Tome (9) & Rage (17) WITH active 26s Overgrowth masking
+    # so their +-3.0s sync bonus is STRICTLY mutually gated (prevents edge/overgrown casts from gaming sync!).
+    rage_infos = {
+        int(rt): _eval_rage_cast_state(
+            int(rt), times, s_map, a_grid, inc_dps,
+            og_centers=_active_og_centers(int(rt), times, og_casts),
+        )
+        for rt in rage_ticks
+    }
+    tome_infos = {
+        int(wt): _eval_tome_cast_state(
+            int(wt), times, s_map, inc_dps,
+            og_centers=_active_og_centers(int(wt), times, og_casts),
+        )
+        for wt in tome_ticks
+    }
     rage_valid_map = {rt: bool(info["valid"]) for rt, info in rage_infos.items()}
     tome_valid_map = {wt: bool(info["valid"]) for wt, info in tome_infos.items()}
 
@@ -426,12 +645,14 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
         am_t = s_map[t, 4]
         am_sum = float(am_t.sum())
         if am_sum > 1e-4:
-            ac_t = float((am_t * _GRID_XX).sum() / am_sum)
-            ar_t = float((am_t * _GRID_YY).sum() / am_sum)
+            ac_t = float((am_t * _GRID_XX).sum() / am_sum) + 0.5
+            ar_t = float((am_t * _GRID_YY).sum() / am_sum) + 0.5
         else:
             ac_t, ar_t = GRID_SIZE * 0.5, GRID_SIZE * 0.5
+        og_c_t = _active_og_centers(t, times, og_casts)
+        og_m_t = _og_suppress_mask(og_c_t, radius=7.2)
 
-        if s == 11:  # Healing Spell: DPS + gated damage-load credit + anti-Tome/anti-Heal overlap (NO hurt_ratio!)
+        if s == 11:  # Healing Spell: DPS + gated damage-load credit + anti-Tome/anti-Heal overlap (masks overgrown Ch 1!)
             lo_a, hi_a = _idx_at_dt(times, t, 1.5), min(t_len, _idx_at_dt(times, t, 5.5) + 1)
             army_alive_after = float(army_mass[lo_a:hi_a].mean()) > 0.5 if hi_a > lo_a else True
             hc = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
@@ -439,7 +660,10 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
             if 0 <= hc < GRID_SIZE and 0 <= hr < GRID_SIZE:
                 r0, r1 = max(0, hr - 7), min(GRID_SIZE, hr + 8)
                 c0, c1 = max(0, hc - 7), min(GRID_SIZE, hc + 8)
-                heal_local_core = float(s_map[t, 1, r0:r1, c0:c1].sum())
+                ch1_h = s_map[t, 1, r0:r1, c0:c1]
+                if og_m_t is not None:
+                    ch1_h = np.where(og_m_t[r0:r1, c0:c1], 0.0, ch1_h)
+                heal_local_core = float(ch1_h.sum())
                 active_heal_here = float(s_map[t, 11, hr, hc]) > 0.15
             else:
                 heal_local_core = 0.0
@@ -463,7 +687,6 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
                 else:
                     r_act[t] = float(np.clip(0.03 + 0.35 * dest_gain_6s, 0.02, 0.14))
             else:
-                # Fallback for older trajectories without `incoming_dps`: use core-fire density + survival (never old hurt_ratio)
                 if heal_local_core < 32.0 and dest_gain_6s < 0.04:
                     r_act[t] = -0.12
                 elif (not army_alive_after) or army_ratio_5s < 0.30:
@@ -480,9 +703,8 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
         elif s == 17:  # CC Rage Spell: PURE instantaneous 5.5t real-footprint target + DPS + mutually-gated Tome sync (NO post-cast window, NO d_edge!)
             rinfo = rage_infos[t]
             if not rinfo["valid"]:
-                # Neither live TH, nor live Guardian, nor >=2 real surviving core defense footprints inside 5.5t!
                 rage_empty_flags[t] = True
-                r_act[t] = -0.18  # Triggers AWR_w=0.0 + Unlikelihood suppression (NO d_edge penalty!)
+                r_act[t] = -0.18  # Triggers AWR_w=0.0 + slot & grid Unlikelihood (NO d_edge penalty!)
             else:
                 core_term = 0.065 * min(int(rinfo["n_core5"]), 4)
                 th_term = 0.14 if rinfo["has_th5"] else 0.0
@@ -499,7 +721,7 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
                 tome_bonus = 0.10 if has_valid_tome_syn else 0.0
                 r_act[t] = float(np.clip(core_term + th_term + guard_term + ehero_term + dps_term + tome_bonus, 0.08, 0.44))
 
-        elif s == 12:  # Freeze Spell: check live core defense density within 4 tiles + exact real-second stagger vs RC!
+        elif s == 12:  # Freeze Spell: live non-overgrown core defense density within 4t + stagger vs RC!
             dt_rc = float(np.min(np.abs(times[rc_ticks] - times[t]))) if len(rc_ticks) > 0 else 99.0
             fc = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
             fr = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
@@ -509,18 +731,22 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
                 sub_yy = _GRID_YY[r0:r1, c0:c1] - fr
                 sub_xx = _GRID_XX[r0:r1, c0:c1] - fc
                 circ4 = (sub_yy * sub_yy + sub_xx * sub_xx) <= 16.0
-                frz_core_sum = float(s_map[t, 1, r0:r1, c0:c1][circ4].sum())
-                frz_core_max = float(s_map[t, 1, r0:r1, c0:c1][circ4].max()) if circ4.any() else 0.0
-                frz_th_max = float(s_map[t, 0, r0:r1, c0:c1][circ4].max()) if circ4.any() else 0.0
+                ch1_f = s_map[t, 1, r0:r1, c0:c1]
+                ch0_f = s_map[t, 0, r0:r1, c0:c1]
+                if og_m_t is not None:
+                    sub_og = og_m_t[r0:r1, c0:c1]
+                    ch1_f = np.where(sub_og, 0.0, ch1_f)
+                    ch0_f = np.where(sub_og, 0.0, ch0_f)
+                frz_core_sum = float(ch1_f[circ4].sum())
+                frz_core_max = float(ch1_f[circ4].max()) if circ4.any() else 0.0
+                frz_th_max = float(ch0_f[circ4].max()) if circ4.any() else 0.0
             else:
                 frz_core_sum, frz_core_max, frz_th_max = 0.0, 0.0, 0.0
             is_empty_freeze = (frz_core_sum < 1.5) and (frz_core_max < 0.25) and (frz_th_max < 0.25)
             if is_empty_freeze:
                 freeze_empty_flags[t] = True
-                # Empty Freeze (no surviving core defense or live TH within 4 tiles of cast grid) -> negative credit
                 r_act[t] = -0.24 if dt_rc <= 6.5 else -0.22
             elif dt_rc <= 6.5:
-                # Overlapping Freeze on top of RC Frost Flake wastes Freeze duration!
                 r_act[t] = -0.20
             elif dest_gain_6s < 0.02 or army_ratio_5s < 0.30:
                 r_act[t] = -0.12
@@ -532,36 +758,25 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
                 stagger_bonus = 0.14 if (dt_rc > 7.0 and (dest_gain_6s >= 0.05 or core_drop_6s >= 0.06)) else 0.0
                 r_act[t] = float(np.clip(base_frz + stagger_bonus, -0.24, 0.36))
 
-        elif s == 18:  # CC Overgrowth: hard-penalize sealing live TH (d_th<=8.5t), reward clean flank defense seal!
-            oc = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
-            or_ = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
-            d_th = 99.0
-            d_army = 99.0
-            og_core_sum = 0.0
-            if 0 <= oc < GRID_SIZE and 0 <= or_ < GRID_SIZE:
-                d_army = float(np.hypot(oc + 0.5 - ac_t, or_ + 0.5 - ar_t))
-                if th_alive[t]:
-                    th_r, th_c = np.unravel_index(int(np.argmax(s_map[t, 0])), (GRID_SIZE, GRID_SIZE))
-                    d_th = float(np.hypot(oc - th_c, or_ - th_r))
-                r0, r1 = max(0, or_ - 7), min(GRID_SIZE, or_ + 8)
-                c0, c1 = max(0, oc - 7), min(GRID_SIZE, oc + 8)
-                sub_yy = _GRID_YY[r0:r1, c0:c1] - or_
-                sub_xx = _GRID_XX[r0:r1, c0:c1] - oc
-                circ7 = (sub_yy * sub_yy + sub_xx * sub_xx) <= 49.0
-                og_core_sum = float(s_map[t, 1, r0:r1, c0:c1][circ7].sum())
-            if th_alive[t] and d_th <= 8.5:
-                # Severe blunder: sealed off live Town Hall for 26s -> causes 1-star bypass -> AWR_w=0 + Unlikelihood!
+        elif s == 18:  # CC Overgrowth: real Ch 1 flank core peaks + hard anti-TH-seal + anti-corridor-block + anti-empty!
+            og_info = _eval_overgrowth_cast_state(t, s_map, a_grid, ac_t, ar_t)
+            if og_info["seals_th"]:
                 og_th_seal_flags[t] = True
-                r_act[t] = -0.25
-            elif dest_gain_6s < 0.02:
-                r_act[t] = -0.18
-            elif army_ratio_5s < 0.30:
-                r_act[t] = -0.14
+                r_act[t] = -0.25  # Triggers AWR_w=0 + slot UL + grid UL
+            elif og_info["blocks_corridor"]:
+                og_corridor_flags[t] = True
+                r_act[t] = -0.22  # Triggers AWR_w=0 + grid UL (pushes heatmap off main push corridor!)
+            elif og_info["is_empty"]:
+                og_empty_flags[t] = True
+                r_act[t] = -0.19  # Triggers AWR_w=0 + grid UL (pushes heatmap off empty outer grass!)
             else:
-                flank_bonus = (
-                    0.08 if ((not th_alive[t] or d_th > 9.0) and d_army >= 7.5 and og_core_sum >= 8.0) else 0.0
+                flank_val = (
+                    0.075 * min(int(og_info["n_core7"]), 4)
+                    + 0.04 * float(np.clip((og_info["peak_val7"] - 1.5) / 3.0, 0.0, 1.0))
                 )
-                r_act[t] = float(np.clip(0.8 * dest_gain_6s + 0.10 * min(1.0, army_ratio_5s) + flank_bonus, 0.04, 0.30))
+                compact_bonus = 0.06 if (army_ratio_5s >= 0.55 and dest_gain_6s >= 0.03) else 0.0
+                dense_bonus = 0.04 if (int(og_info["n_core7"]) >= 3 or og_info["peak_val7"] >= 2.8) else 0.0
+                r_act[t] = float(np.clip(flank_val + compact_bonus + dense_bonus, 0.08, 0.38))
 
         elif s == 10:  # Royal Champion Ability (Frost Flake): reward survival + exact real-second staggered (>7s) freeze chain
             dt_frz = float(np.min(np.abs(times[frz_ticks] - times[t]))) if len(frz_ticks) > 0 else 99.0
@@ -595,6 +810,8 @@ def compute_dense_step_rewards(ep: dict) -> tuple[np.ndarray, np.ndarray]:
 
     ep["freeze_empty_flags"] = freeze_empty_flags
     ep["og_th_seal_flags"] = og_th_seal_flags
+    ep["og_corridor_flags"] = og_corridor_flags
+    ep["og_empty_flags"] = og_empty_flags
     ep["rage_empty_flags"] = rage_empty_flags
     return r_env, r_act
 
@@ -804,6 +1021,8 @@ def assign_step_credit_and_gae(
     n_freeze_empty = 0
     n_og_total = 0
     n_og_th_seal = 0
+    n_og_corridor = 0
+    n_og_empty = 0
     n_rage_total = 0
     n_rage_empty = 0
 
@@ -877,6 +1096,10 @@ def assign_step_credit_and_gae(
                 n_og_total += 1
                 if ep.get("og_th_seal_flags") is not None and bool(ep["og_th_seal_flags"][ti]):
                     n_og_th_seal += 1
+                if ep.get("og_corridor_flags") is not None and bool(ep["og_corridor_flags"][ti]):
+                    n_og_corridor += 1
+                if ep.get("og_empty_flags") is not None and bool(ep["og_empty_flags"][ti]):
+                    n_og_empty += 1
             elif int(ep["a_slot"][ti]) == 17:
                 n_rage_total += 1
                 if ep.get("rage_empty_flags") is not None and bool(ep["rage_empty_flags"][ti]):
@@ -916,20 +1139,26 @@ def assign_step_credit_and_gae(
 
         # Hard constraints on bad actions:
         # 1) Any action with r_act < 0 is strictly capped at <= bad_act_max_weight (0.70);
-        # 2) Active Unlikelihood suppression (w = 0.0 + -log(1 - p(a_bad|s))) is restricted STRICTLY to
-        #    unambiguous hard tactical blunders: empty Freeze (12), Freeze/RC overlap (10/12), empty outer-trash
-        #    Rage (17), or TH-sealing Overgrowth (18). NEVER apply Unlikelihood to Heal (11) or Warden Tome (9)!
+        # 2) Slot-level Unlikelihood (`bad_act_mask`) suppresses unambiguous slot-timing blunders:
+        #    empty Freeze (12), Freeze/RC overlap (10/12), empty/outer Rage (17), and TH-sealing Overgrowth (18).
+        # 3) Spatial grid-level Unlikelihood (`bad_grid_mask`) repels bad placement tiles for Freeze (12),
+        #    Rage (17), and ALL bad Overgrowth placements (th_seal, corridor_block, empty_flank) WITHOUT
+        #    suppressing slot_head from casting Overgrowth altogether!
         bad_mask = (a_slot != 0) & (r_act < 0.0)
-        unlikelihood_slots = np.isin(a_slot, [10, 12, 17, 18])
-        severe_bad = unlikelihood_slots & (r_act <= -0.18)
+        slot_ul_slots = np.isin(a_slot, [10, 12, 17])
+        severe_slot_bad = (slot_ul_slots & (r_act <= -0.18)) | ((a_slot == 18) & (r_act <= -0.24))
+        spatial_ul_slots = np.isin(a_slot, [12, 17, 18])
+        severe_grid_bad = spatial_ul_slots & (r_act <= -0.18)
+        zero_awr = severe_slot_bad | severe_grid_bad
         if bad_mask.any():
             n_bad_capped += int((w[bad_mask] > bad_act_max_weight).sum())
             w[bad_mask] = np.minimum(w[bad_mask], bad_act_max_weight)
-            w[severe_bad] = 0.0
+            w[zero_awr] = 0.0
             max_bad_w_seen = max(max_bad_w_seen, float(w[bad_mask].max()))
 
         ep["step_weights"] = w
-        ep["bad_act_mask"] = severe_bad
+        ep["bad_act_mask"] = severe_slot_bad
+        ep["bad_grid_mask"] = severe_grid_bad
 
         short_name = "/".join(Path(ep["path"]).parts[-3:-1])
         for ti in np.flatnonzero(a_slot != 0):
@@ -947,7 +1176,8 @@ def assign_step_credit_and_gae(
             f"\n[CREDIT-ASSIGNMENT] Short-Horizon Greedy Credit (gamma={gamma}, lam={gae_lambda}, "
             f"r_act_rms={r_act_scale:.3f}, bad_cap<={bad_act_max_weight:.2f}, "
             f"max_w(r<0)={max_bad_w_seen:.2f}, capped={n_bad_capped}, "
-            f"freeze_empty={n_freeze_empty}/{n_freeze_total}, og_th_seal={n_og_th_seal}/{n_og_total}, "
+            f"freeze_empty={n_freeze_empty}/{n_freeze_total}, "
+            f"og(th={n_og_th_seal},corr={n_og_corridor},empty={n_og_empty})/{n_og_total}, "
             f"rage_empty={n_rage_empty}/{n_rage_total}):"
         )
         print(f"  [GAE-BY-TIME] {b_str}")
@@ -979,6 +1209,12 @@ def assign_step_credit_and_gae(
         "max_bad_w": round(max_bad_w_seen, 4),
         "freeze_empty": n_freeze_empty,
         "freeze_total": n_freeze_total,
+        "og_th_seal": n_og_th_seal,
+        "og_corridor": n_og_corridor,
+        "og_empty": n_og_empty,
+        "og_total": n_og_total,
+        "rage_empty": n_rage_empty,
+        "rage_total": n_rage_total,
         "n_action_frames": len(all_act_gae),
     }
 
@@ -1011,6 +1247,38 @@ def masked_unlikelihood_loss(
     return (-torch.log1p(-p_bad)).mean()
 
 
+def masked_grid_unlikelihood_loss(
+    grid_logits: torch.Tensor,
+    a_grid_idx: torch.Tensor,
+    grid_mask: torch.Tensor,
+    bad_grid: torch.Tensor,
+    *,
+    sigma: float = 2.5,
+) -> torch.Tensor:
+    """Spatial Unlikelihood -log(1 - sum_{g in N(g_bad)} p(g | s, slot)) pushing grid_head mass off bad tiles."""
+    bad_m = (bad_grid > 0.5) & (a_grid_idx >= 0)
+    if not bad_m.any():
+        return torch.tensor(0.0, device=grid_logits.device)
+    gl = grid_logits[bad_m].float()
+    gm = grid_mask[bad_m].view(gl.shape[0], -1)
+    idx = a_grid_idx[bad_m]
+    probs = F.softmax(gl.masked_fill(~gm, -1e4), dim=-1)
+
+    dev = grid_logits.device
+    coords = torch.arange(GRID_SIZE, device=dev, dtype=torch.float32)
+    yy, xx = torch.meshgrid(coords, coords, indexing="ij")
+    yy_f = yy.reshape(1, -1)
+    xx_f = xx.reshape(1, -1)
+    gr = (idx // GRID_SIZE).float().unsqueeze(1)
+    gc = (idx % GRID_SIZE).float().unsqueeze(1)
+    d2 = (yy_f - gr).square() + (xx_f - gc).square()
+    # Local spatial Gaussian penalty weight (peak 1.0 at bad tile, truncated smoothly at 2*sigma)
+    r_cut2 = float((2.0 * sigma) ** 2)
+    g_bad = torch.exp(-0.5 * d2 / (sigma * sigma)) * (d2 <= r_cut2).float() * gm.float()
+    p_bad_region = (probs * g_bad).sum(dim=-1).clamp(max=0.98)
+    return (-torch.log1p(-p_bad_region)).mean()
+
+
 @torch.no_grad()
 def evaluate_rl(
     model: FactorizedBattlePolicy,
@@ -1018,12 +1286,16 @@ def evaluate_rl(
     device: torch.device,
     grid_sigma: float = 1.5,
 ) -> dict[str, float]:
-    """Evaluate both overall imitation metrics AND credit-aware RL metrics (positive-credit acc + bad-action suppression)."""
+    """Evaluate both overall imitation metrics AND credit-aware RL metrics (positive-credit acc + bad-action/grid suppression)."""
     base = evaluate(model, loader, device, grid_sigma=grid_sigma)
     model.eval()
     pos_act_hit, pos_act_tot = 0, 0
     pos_grid_hit, pos_grid_tot = 0, 0
     bad_p_sum, bad_tot = 0.0, 0
+    bad_gp_sum, bad_gtot = 0.0, 0
+    coords = torch.arange(GRID_SIZE, device=device, dtype=torch.float32)
+    yy_g, xx_g = torch.meshgrid(coords, coords, indexing="ij")
+    yy_gf, xx_gf = yy_g.reshape(1, -1), xx_g.reshape(1, -1)
     for batch in loader:
         s_map = batch["s_map"].to(device, non_blocking=True)
         s_vec = batch["s_vec"].to(device, non_blocking=True)
@@ -1034,12 +1306,13 @@ def evaluate_rl(
         is_spatial = batch["is_spatial"].to(device, non_blocking=True)
         awr_w = batch["awr_weight"].to(device, non_blocking=True)
         bad_act = batch["bad_act"].to(device, non_blocking=True)
+        bad_grid = batch["bad_grid"].to(device, non_blocking=True)
 
         slot_logits, grid_logits, _ = model(s_map, s_vec, slot_mask, grid_mask, cond_slot=a_slot)
         masked_sl = slot_logits.float().masked_fill(~slot_mask, -1e9)
         pred_slot = masked_sl.argmax(dim=-1)
 
-        pos_m = (a_slot != 0) & (bad_act < 0.5) & (awr_w >= 0.85)
+        pos_m = (a_slot != 0) & (bad_act < 0.5) & (bad_grid < 0.5) & (awr_w >= 0.85)
         if pos_m.any():
             pos_act_hit += int((pred_slot[pos_m] == a_slot[pos_m]).sum().item())
             pos_act_tot += int(pos_m.sum().item())
@@ -1063,10 +1336,23 @@ def evaluate_rl(
             bad_p_sum += float(p_bad.sum().item())
             bad_tot += int(bad_m.sum().item())
 
+        bad_gm = (bad_grid > 0.5) & (a_grid_idx >= 0)
+        if bad_gm.any():
+            gm_b = grid_mask[bad_gm].view(int(bad_gm.sum().item()), -1)
+            gl_b = grid_logits[bad_gm].float().view(int(bad_gm.sum().item()), -1).masked_fill(~gm_b, -1e9)
+            gp = F.softmax(gl_b, dim=-1)
+            idx_b = a_grid_idx[bad_gm]
+            d2 = (yy_gf - (idx_b // GRID_SIZE).float().unsqueeze(1)).square() + (xx_gf - (idx_b % GRID_SIZE).float().unsqueeze(1)).square()
+            g_bad = torch.exp(-0.5 * d2 / 6.25) * (d2 <= 25.0).float() * gm_b.float()
+            bad_gp_sum += float((gp * g_bad).sum(dim=-1).sum().item())
+            bad_gtot += int(bad_gm.sum().item())
+
     base["pos_act_acc"] = (pos_act_hit / pos_act_tot) if pos_act_tot > 0 else base["act_acc"]
     base["pos_grid_near3"] = (pos_grid_hit / pos_grid_tot) if pos_grid_tot > 0 else base["grid_near3"]
     base["bad_act_p"] = (bad_p_sum / bad_tot) if bad_tot > 0 else 0.0
     base["bad_act_n"] = float(bad_tot)
+    base["bad_grid_p"] = (bad_gp_sum / bad_gtot) if bad_gtot > 0 else 0.0
+    base["bad_grid_n"] = float(bad_gtot)
     return base
 
 
@@ -1135,7 +1421,9 @@ def main() -> None:
     parser.add_argument("--beta", type=float, default=0.80, help="AWR temperature on normalized advantage")
     parser.add_argument("--max-weight", type=float, default=6.0, help="Upper clip on exp(A/beta) advantage weight")
     parser.add_argument("--bad-act-max-weight", type=float, default=BAD_ACT_MAX_WEIGHT, help="Hard AWR_w cap when r_act < 0")
-    parser.add_argument("--unlikelihood-coef", type=float, default=0.08, help="Unlikelihood suppression weight on r_act <= -0.15")
+    parser.add_argument("--unlikelihood-coef", type=float, default=0.08, help="Slot-head Unlikelihood suppression weight")
+    parser.add_argument("--grid-ul-coef", type=float, default=0.15, help="Spatial grid-head Unlikelihood repulsion weight on bad placements")
+    parser.add_argument("--grid-ul-sigma", type=float, default=2.5, help="Spatial Gaussian radius (tiles) for grid-head Unlikelihood")
     parser.add_argument("--kl-coef", type=float, default=0.18, help="Frozen BC reference KL regularization weight")
     parser.add_argument("--critic-coef", type=float, default=0.50, help="Value head MSE loss weight")
     parser.add_argument("--grid-sigma", type=float, default=1.5)
@@ -1235,9 +1523,41 @@ def main() -> None:
 
     use_d4 = not args.no_d4
 
+    # Optional before/after 26s Overgrowth masking diagnostic when --diag-only is requested
+    if args.diag_only:
+        all_eps = list(train_ds.episodes) + list(val_ds.episodes)
+        by_slot_diff: dict[int, list[tuple[float, float]]] = {}
+        for ep in all_eps:
+            _, r_unmasked = compute_dense_step_rewards(ep, apply_og_mask=False)
+            _, r_masked = compute_dense_step_rewards(ep, apply_og_mask=True)
+            for ti in np.flatnonzero(ep["a_slot"] != 0):
+                s = int(ep["a_slot"][ti])
+                if s in (9, 11, 12, 17, 18):
+                    by_slot_diff.setdefault(s, []).append((float(r_unmasked[ti]), float(r_masked[ti])))
+        print("\n[DIAG-OG-MASK] Before vs After 26s Overgrowth Suppression (All Episodes):", flush=True)
+        for s in (9, 11, 12, 17, 18):
+            recs = by_slot_diff.get(s) or []
+            if not recs:
+                continue
+            n_chg = sum(1 for a, b in recs if abs(a - b) > 1e-4)
+            n_neg_old = sum(1 for a, _ in recs if a < 0.0)
+            n_neg_new = sum(1 for _, b in recs if b < 0.0)
+            print(
+                f"  Slot {s:<2d} ({SLOT_NAMES.get(s, '?'):<16}): N={len(recs):3d} | "
+                f"changed={n_chg:3d} | r_act avg: {np.mean([a for a, _ in recs]):+.3f} -> {np.mean([b for _, b in recs]):+.3f} "
+                f"| neg: {n_neg_old} -> {n_neg_new}",
+                flush=True,
+            )
+        print("", flush=True)
+
     # Step 1: Precompute dense rewards & short-horizon discounted returns G_t under gamma=0.975
     precompute_short_horizon_returns(train_ds, gamma=args.gamma)
     precompute_short_horizon_returns(val_ds, gamma=args.gamma)
+
+    # Step 1b: Mask Ch 0..3 inside active 26s Overgrowth circles on historical trajectories so neural inputs match live encoder
+    n_og_tr = apply_overgrowth_mask_to_dataset(train_ds)
+    n_og_va = apply_overgrowth_mask_to_dataset(val_ds)
+    print(f"[OG-MASK] Masked Ch 0..3 inside active 26s Overgrowth circles: train={n_og_tr} frames, val={n_og_va} frames", flush=True)
 
     # Step 2: Freeze policy heads & warm up Critic (value_head) to align with new short-horizon G_t scale
     warmup_stats = warmup_critic(
@@ -1308,7 +1628,8 @@ def main() -> None:
     print(
         f"Init  (0/{args.epochs}) | val_loss={init_val['loss']:.4f} slot={init_val['slot_acc']:.3f} "
         f"pos_act={init_val['pos_act_acc']:.3f} pos_g@3t={init_val['pos_grid_near3']:.3f} "
-        f"bad_p={init_val['bad_act_p']:.3f}(n={int(init_val['bad_act_n'])}) val_mae={init_val['val_mae']:.3f}",
+        f"bad_p={init_val['bad_act_p']:.3f}(n={int(init_val['bad_act_n'])}) "
+        f"bad_gp={init_val['bad_grid_p']:.3f}(n={int(init_val['bad_grid_n'])}) val_mae={init_val['val_mae']:.3f}",
         flush=True,
     )
 
@@ -1334,6 +1655,7 @@ def main() -> None:
             step_return = batch["ep_return"].to(device, non_blocking=True)
             awr_w = batch["awr_weight"].to(device, non_blocking=True)
             bad_act = batch["bad_act"].to(device, non_blocking=True)
+            bad_grid = batch["bad_grid"].to(device, non_blocking=True)
             # Normalize batch AWR weights over positive-weight frames so zeroed bad actions don't distort LR
             awr_w = awr_w / awr_w.mean().clamp_min(1e-6)
 
@@ -1366,12 +1688,25 @@ def main() -> None:
                     masked_unlikelihood_loss(slot_logits, a_slot, slot_mask, bad_act)
                     if args.unlikelihood_coef > 0.0 else torch.tensor(0.0, device=device)
                 )
+                l_grid_ul = (
+                    masked_grid_unlikelihood_loss(
+                        grid_logits, a_grid_idx, grid_mask, bad_grid, sigma=args.grid_ul_sigma
+                    )
+                    if args.grid_ul_coef > 0.0 else torch.tensor(0.0, device=device)
+                )
                 # Do NOT anchor KL to ref_model on confirmed bad_act frames (prevents KL from fighting Unlikelihood!)
                 kl_per = masked_kl_ref_to_theta(ref_slot_logits, slot_logits, slot_mask)
                 kl_keep = (1.0 - bad_act.float()).clamp(0.0, 1.0)
                 l_kl = (kl_per * kl_keep).sum() / kl_keep.sum().clamp_min(1.0)
                 l_val = F.mse_loss(value.float(), step_return)
-                loss = l_slot + 1.2 * l_grid + args.unlikelihood_coef * l_ul + args.kl_coef * l_kl + args.critic_coef * l_val
+                loss = (
+                    l_slot
+                    + 1.2 * l_grid
+                    + args.unlikelihood_coef * l_ul
+                    + args.grid_ul_coef * l_grid_ul
+                    + args.kl_coef * l_kl
+                    + args.critic_coef * l_val
+                )
 
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
@@ -1393,7 +1728,8 @@ def main() -> None:
             0.45 * val_m["pos_act_acc"]
             + 0.35 * val_m["pos_grid_near3"]
             + 0.20 * val_m["slot_acc"]
-            - 0.35 * val_m["bad_act_p"]
+            - 0.30 * val_m["bad_act_p"]
+            - 0.25 * val_m["bad_grid_p"]
             - 0.10 * val_m["loss"]
         )
         row = {
@@ -1440,7 +1776,7 @@ def main() -> None:
         print(
             f"Ep {ep:02d}/{args.epochs} ({dt:.1f}s) | tr={row['train_loss']:.4f} kl={row['kl']:.4f} | "
             f"slot={val_m['slot_acc']:.3f} pos_act={val_m['pos_act_acc']:.3f} pos_g@3t={val_m['pos_grid_near3']:.3f} "
-            f"bad_p={val_m['bad_act_p']:.3f} val_mae={val_m['val_mae']:.3f} sc={score:.3f}{marker}",
+            f"bad_p={val_m['bad_act_p']:.3f} bad_gp={val_m['bad_grid_p']:.3f} val_mae={val_m['val_mae']:.3f} sc={score:.3f}{marker}",
             flush=True,
         )
 
