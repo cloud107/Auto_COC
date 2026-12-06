@@ -46,19 +46,25 @@ NEWS_CLOSE_BTN = (1696, 134)
 PROFILE_TOP_LEFT_BTN = (105, 115)
 SETTINGS_TAB_BTN = (1465, 275)
 SCID_SWITCH_ICON_BTN = (1205, 385)
-DEFENDER_ACCOUNT_ROWS = {
-    "A": (1350, 855),   # cloud (Archer avatar, 0 trophies, 9 training bases)
-    "B": (1350, 1075),  # cloud10710 (Headphones avatar, 1000 trophies, 9 training bases)
+# Calibrated 1800x1440 Supercell ID switcher rows on Device 3 (127.0.0.1:16448):
+# (row_xy, needs_scroll_down)
+DEFENDER_ACCOUNT_ROWS: dict[str, tuple[tuple[int, int], bool, str]] = {
+    "A": ((1350, 855), False, "cloud"),
+    "B": ((1350, 1075), False, "cloud10710"),
+    "C": ((1350, 955), True, "cloud1"),
+    "CLOUD1": ((1350, 955), True, "cloud1"),
+    "D": ((1350, 1175), True, "cloud2"),
+    "CLOUD2": ((1350, 1175), True, "cloud2"),
 }
 
 
 def defender_switch_account(def_adb: list[str], account: str) -> None:
-    """Switch Defender MuMu device cleanly between training accounts A (cloud) and B (cloud10710)."""
+    """Switch Defender MuMu device cleanly between Device 3 accounts (A=cloud, B=cloud10710, C/CLOUD1=cloud1, D/CLOUD2=cloud2)."""
     acc = account.strip().upper()
     if acc not in DEFENDER_ACCOUNT_ROWS:
-        raise ValueError(f"Unsupported defender training account '{account}' (allowed: A, B)")
-    row_xy = DEFENDER_ACCOUNT_ROWS[acc]
-    print(f"[DEF] Switching Defender account -> {acc} ({'cloud' if acc == 'A' else 'cloud10710'})...", flush=True)
+        raise ValueError(f"Unsupported defender account '{account}' (allowed: {', '.join(DEFENDER_ACCOUNT_ROWS)})")
+    row_xy, needs_scroll, label = DEFENDER_ACCOUNT_ROWS[acc]
+    print(f"[DEF] Switching Defender account -> {acc} ({label})...", flush=True)
     _ensure_awake(def_adb, "DEF")
     # Close any open Clan or Group chat drawer first so the top-left profile badge is visible
     bgr = _screencap_bgr(def_adb)
@@ -72,6 +78,9 @@ def defender_switch_account(def_adb: list[str], account: str) -> None:
     time.sleep(1.0)
     taps(def_adb, f"input tap {SCID_SWITCH_ICON_BTN[0]} {SCID_SWITCH_ICON_BTN[1]}")
     time.sleep(1.5)
+    if needs_scroll:
+        subprocess.run([*def_adb, "shell", "input swipe 1350 1250 1350 650 350"], check=True)
+        time.sleep(0.8)
     taps(def_adb, f"input tap {row_xy[0]} {row_xy[1]}")
     time.sleep(9.0)
     _ensure_awake(def_adb, "DEF")
