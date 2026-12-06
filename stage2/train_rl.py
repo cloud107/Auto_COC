@@ -926,6 +926,8 @@ def warmup_critic(
     """
     tr_z, tr_g, tr_spans = _extract_episode_latents(model, train_ds, device, chunk_size=64)
     va_z, va_g, va_spans = _extract_episode_latents(model, val_ds, device, chunk_size=64)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     before_tr = _critic_calibration_from_latents(model.value_head, tr_z, tr_g, tr_spans, device)
     before_va = _critic_calibration_from_latents(model.value_head, va_z, va_g, va_spans, device)
     if epochs <= 0 or len(tr_g) == 0:
@@ -934,7 +936,8 @@ def warmup_critic(
     for name, p in model.named_parameters():
         p.requires_grad_(name.startswith("value_head."))
 
-    opt = torch.optim.AdamW(model.value_head.parameters(), lr=lr, weight_decay=1e-4)
+    opt = torch.optim.AdamW(model.value_head.parameters(), lr=lr, weight_decay=1e-4, foreach=False)
+    wb = max(256, int(batch_size))
     print(
         f"\n[CRITIC-WARMUP] Before ({epochs} ep, value_head only, N={len(tr_g)}): "
         f"train_mae={before_tr['mae']:.4f} open10s_bias={before_tr['open10s_bias']:+.4f} | "
@@ -946,15 +949,15 @@ def warmup_critic(
         model.value_head.train()
         perm = torch.randperm(n_tr)
         tot_loss = 0.0
-        for start in range(0, n_tr, batch_size):
-            idx = perm[start : start + batch_size]
+        for start in range(0, n_tr, wb):
+            idx = perm[start : start + wb]
             zb = tr_z[idx].to(device)
             gb = tr_g[idx].to(device)
             v_pred = model.value_head(zb).squeeze(-1)
             loss = F.mse_loss(v_pred.float(), gb)
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.value_head.parameters(), 2.0)
+            torch.nn.utils.clip_grad_norm_(model.value_head.parameters(), 2.0, foreach=False)
             opt.step()
             tot_loss += float(loss.item()) * len(idx)
         ep_stats = _critic_calibration_from_latents(model.value_head, tr_z, tr_g, tr_spans, device)
