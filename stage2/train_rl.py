@@ -844,6 +844,64 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
     return r_env, r_act
 
 
+def _canonicalize_expert_svec(ep: dict) -> None:
+    """Align offline-extracted human replay `s_vec` conventions strictly to live `run_stage1_fsm.py` inputs.
+
+    Eliminates trivial domain-classifier shortcuts that otherwise let `--expert-slot-anchor` memorize
+    replay-only constants instead of transferring human patience timing to live battles:
+      - dims 2, 3, 6 (Miner/Hog/Druid counts): 0.0 (always deployed in Stage 1 live)
+      - dims 8..11 (Hero card_counts[7..10]/5): 0.20 (live runner keeps hero counts at 1, tracks state in dims 20..23)
+      - dim 20 (Dragon Duke hero_state/2): 0.50 (Dragon Duke has no active ability in live Stage 2)
+      - dims 24..27 (hero_hps): replace constant replay proxy 0.85 with realistic live-matched smooth trajectories
+    """
+    sv = ep["s_vec"]
+    if sv.shape[1] < 28:
+        return
+    sv = sv.copy()
+    sv[:, 2] = 0.0
+    sv[:, 3] = 0.0
+    sv[:, 6] = 0.0
+    sv[:, 8:12] = 0.20
+    sv[:, 20] = 0.50
+
+    t_len = len(sv)
+    times = np.asarray(ep["times"], dtype=np.float32) if "times" in ep else (sv[:, 0] * 180.0)
+    a_slot = ep["a_slot"]
+    rev_ticks = np.flatnonzero(a_slot == 16)
+    tome_ticks = np.flatnonzero(a_slot == 9)
+    rc_ticks = np.flatnonzero(a_slot == 10)
+
+    # Dragon HP (dim 24): decays early, jumps back to 0.75 upon Revive (slot 16)
+    d_hp = np.clip(0.85 - 0.03 * times, 0.0, 1.0)
+    if len(rev_ticks) > 0:
+        rt = int(rev_ticks[0])
+        t_rev = float(times[rt])
+        d_hp[rt:] = np.clip(0.75 - 0.015 * np.maximum(0.0, times[rt:] - t_rev), 0.0, 1.0)
+    sv[:, 24] = d_hp
+
+    # Queen HP (dim 25): usually low/dead by mid Stage 2 (matches live mean ~0.05..0.15)
+    q_alive_mask = sv[:, 21] < 0.75
+    sv[:, 25] = np.where(q_alive_mask, np.clip(0.65 - 0.025 * times, 0.0, 1.0), 0.0)
+
+    # Warden HP (dim 26): high before Tome, gradually decays after
+    if len(tome_ticks) > 0:
+        t_w = float(times[int(tome_ticks[0])])
+        w_hp = np.where(times <= t_w, np.clip(1.0 - 0.008 * times, 0.55, 1.0), np.clip(0.85 - 0.015 * np.maximum(0.0, times - t_w), 0.0, 1.0))
+    else:
+        w_hp = np.clip(0.95 - 0.012 * times, 0.0, 1.0)
+    sv[:, 26] = w_hp
+
+    # RC HP (dim 27): high before RC ability, gradually decays after
+    if len(rc_ticks) > 0:
+        t_rc = float(times[int(rc_ticks[0])])
+        rc_hp = np.where(times <= t_rc, np.clip(1.0 - 0.008 * times, 0.45, 1.0), np.clip(0.75 - 0.018 * np.maximum(0.0, times - t_rc), 0.0, 1.0))
+    else:
+        rc_hp = np.clip(0.90 - 0.014 * times, 0.0, 1.0)
+    sv[:, 27] = rc_hp
+
+    ep["s_vec"] = sv.astype(np.float32)
+
+
 def precompute_short_horizon_returns(ds: BattleTrajectoryDataset, gamma: float = 0.975) -> None:
     """Precompute dense rewards (r_env, r_act, r_tot) and Monte Carlo discounted returns G_t for Critic warm-up & GAE."""
     for ep in ds.episodes:
@@ -1556,11 +1614,16 @@ def main() -> None:
     )
     for ep in train_ds.episodes:
         ep["is_expert"] = str(Path(ep["path"]).resolve()) in exp_set
+        if ep["is_expert"]:
+            _canonicalize_expert_svec(ep)
     for ep in val_ds.episodes:
         ep["is_expert"] = str(Path(ep["path"]).resolve()) in exp_set
+        if ep["is_expert"]:
+            _canonicalize_expert_svec(ep)
     if exp_val_ds is not None:
         for ep in exp_val_ds.episodes:
             ep["is_expert"] = True
+            _canonicalize_expert_svec(ep)
     n_exp_loaded = sum(1 for ep in train_ds.episodes if ep["is_expert"])
     if n_exp_loaded:
         print(
@@ -1791,14 +1854,19 @@ def main() -> None:
                 s_map, grid_mask, a_grid_idx = apply_d4_batch_gpu(s_map, grid_mask, a_grid_idx, is_spatial)
             if args.input_noise > 0.0:
                 s_map_in = (s_map + torch.randn_like(s_map) * args.input_noise).clamp_min(0.0)
+                s_vec_in = s_vec.clone()
+                if args.expert_slot_anchor and s_vec_in.shape[1] >= 28:
+                    # Jitter hero HP proxy dims so slot_head never memorizes synthetic vs live HP differences
+                    s_vec_in[:, 24:28] = (s_vec_in[:, 24:28] + torch.randn_like(s_vec_in[:, 24:28]) * 0.10).clamp(0.0, 1.0)
             else:
                 s_map_in = s_map
+                s_vec_in = s_vec
 
             with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
                 ref_slot_logits, _, _ = ref_model(s_map, s_vec, slot_mask, grid_mask, cond_slot=a_slot)
 
             with torch.amp.autocast("cuda", enabled=use_amp):
-                slot_logits, grid_logits, value = model(s_map_in, s_vec, slot_mask, grid_mask, cond_slot=a_slot)
+                slot_logits, grid_logits, value = model(s_map_in, s_vec_in, slot_mask, grid_mask, cond_slot=a_slot)
                 if args.expert_slot_anchor:
                     # Slot timing (`l_slot`) learns strictly from verified Human Master trajectories (no AI early-dump pollution!),
                     # while `l_grid` + `l_ul` + `l_grid_ul` leverage the full Human + AI pool for spatial generalization & blunder repulsion!
