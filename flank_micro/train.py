@@ -171,13 +171,14 @@ def compute_flank_credits(episodes: list[dict], *, verbose: bool = True) -> dict
             hp_after_6s = float(feats[t6, IDX_D_HP]) if d_alive[t6] else 0.0
 
             # Clear negative blunders:
-            # (a) Full HP & low drop & weak/no lethal Dragon threat -> wasted empty Ice Block
-            if dhp >= 0.85 and d_drop15 < 0.08 and d_air_dps < 260.0 and d_lethal < 1.0 and air_sc <= 1.0:
+            # (a) Full HP & no real HP drop yet -> premature Ice Block (even near high air_dps, let Dragon tank
+            #     with its huge HP pool first instead of freezing at 92-100% HP at t=2s!)
+            if dhp >= 0.85 and d_drop15 < 0.08:
                 r_ice[t_i] = -0.22
                 bad_ice[t_i] = True
                 w_ice[t_i] = 0.0
-            # (b) 2nd Ice Block stacked too tightly (<7.5s) while Dragon is healthy & NOT under heavy lethal burst
-            elif ci >= 1 and t_since_prev < 7.5 and dhp >= 0.72 and d_drop15 < 0.16 and d_air_dps < 480.0 and d_lethal < 1.5:
+            # (b) 2nd Ice Block stacked too tightly (<7.5s) while Dragon is still high-HP & not dropping hard
+            elif ci >= 1 and t_since_prev < 7.5 and dhp >= 0.74 and d_drop15 < 0.14:
                 r_ice[t_i] = -0.18
                 bad_ice[t_i] = True
                 w_ice[t_i] = 0.0
@@ -187,25 +188,26 @@ def compute_flank_credits(episodes: list[dict], *, verbose: bool = True) -> dict
                 bad_ice[t_i] = True
                 w_ice[t_i] = 0.0
             else:
-                # Positive: absorbed real HP drop / 3-axis lethal Dragon threat & kept Dragon alive!
-                threat_term = 0.0
-                if dhp <= 0.70:
-                    threat_term += 0.12 * float(np.clip((0.78 - dhp) / 0.48, 0.0, 1.0))
-                if d_drop15 >= 0.10:
-                    threat_term += 0.10 * float(np.clip(d_drop15 / 0.28, 0.0, 1.0))
-                if d_air_dps >= 200.0 or d_lethal >= 1.0:
-                    threat_term += (
-                        0.10 * float(np.clip((d_air_dps - 200.0) / 600.0, 0.0, 1.0))
-                        + 0.06 * float(np.clip(d_lethal / 2.0, 0.0, 1.0))
+                # Positive: absorbed real HP drop + 3-axis lethal Dragon threat & kept Dragon alive!
+                hp_drop_term = 0.0
+                if dhp <= 0.76:
+                    hp_drop_term += 0.13 * float(np.clip((0.82 - dhp) / 0.50, 0.0, 1.0))
+                if d_drop15 >= 0.09:
+                    hp_drop_term += 0.11 * float(np.clip(d_drop15 / 0.28, 0.0, 1.0))
+                dps_term = 0.0
+                if d_air_dps >= 220.0 or d_lethal >= 1.0:
+                    dps_term += (
+                        0.09 * float(np.clip((d_air_dps - 220.0) / 600.0, 0.0, 1.0))
+                        + 0.05 * float(np.clip(d_lethal / 2.0, 0.0, 1.0))
                     )
                 if air_sc >= 2.0:
-                    threat_term += 0.04 * float(np.clip(air_sc / 5.0, 0.0, 1.0))
+                    dps_term += 0.04 * float(np.clip(air_sc / 5.0, 0.0, 1.0))
                 surv_term = (0.10 if alive_10s else 0.0) + (0.06 if hp_after_6s >= 0.38 else 0.0) + (0.08 if ep["dragon_final_alive"] else 0.0)
                 pacing_term = 0.05 if (ci >= 1 and (is_s2 or t_since_prev >= 9.0)) else 0.0
-                score = threat_term + surv_term + pacing_term
-                if threat_term < 0.06 and dhp >= 0.80:
+                score = hp_drop_term + dps_term + surv_term + pacing_term
+                if hp_drop_term < 0.05 and dhp >= 0.80:
                     r_ice[t_i] = -0.12
-                    w_ice[t_i] = 0.30
+                    w_ice[t_i] = 0.25
                 else:
                     r_ice[t_i] = float(np.clip(score, 0.06, 0.45))
                     w_ice[t_i] = float(np.clip(np.exp((r_ice[t_i] * 3.5 + 0.4 * (ep_ret - 1.1)) / 0.8), 0.7, 5.5))
@@ -465,7 +467,7 @@ def _eval_flank(model: FlankHeroMicroNet, loader: DataLoader, device: torch.devi
                 best_fp = fp
         return round(best_th, 3), round(best_rec, 3), round(best_fp, 4)
 
-    ice_th, ice_rec, ice_fp = _calibrate_th(ice_pos_p, ice_neg_p, ice_bad_p, 0.36, 0.50)
+    ice_th, ice_rec, ice_fp = _calibrate_th(ice_pos_p, ice_neg_p, ice_bad_p, 0.38, 0.56)
     q_th, q_rec, q_fp = _calibrate_th(q_pos_p, q_neg_p, q_bad_p, 0.38, 0.58)
     return {
         "ice_pos_p": round(_f(ice_pos_p), 4),
@@ -613,7 +615,7 @@ def main() -> None:
 
     tr_ds = FlankWindowDataset(tr_eps, augment=True)
     va_ds = FlankWindowDataset(val_eps, augment=False)
-    sampler = _build_balanced_sampler(tr_ds, action_frac=0.16, epoch_samples=4096)
+    sampler = _build_balanced_sampler(tr_ds, action_frac=0.10, epoch_samples=4096)
     tr_loader = DataLoader(tr_ds, batch_size=args.batch_size, sampler=sampler, num_workers=0)
     va_loader = DataLoader(va_ds, batch_size=128, shuffle=False, num_workers=0)
 
@@ -733,8 +735,8 @@ def main() -> None:
             )
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    # Calibrate Ice Block threshold safely into [0.38, 0.50] to prevent 0/2 missed Ice Blocks on unseen bases
-    ice_th_save = float(np.clip(best_vm.get("ice_th", 0.44), 0.38, 0.50))
+    # Calibrate Ice Block threshold safely into [0.38, 0.54] to prevent both full-HP premature casts & 0/2 misses
+    ice_th_save = float(np.clip(best_vm.get("ice_th", 0.46), 0.38, 0.54))
     q_th_save = float(np.clip(best_vm.get("q_th", 0.48), 0.38, 0.58))
     if best_state is not None:
         model.load_state_dict(best_state)
