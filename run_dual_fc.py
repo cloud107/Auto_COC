@@ -138,13 +138,39 @@ def _is_clan_chat_open(bgr: np.ndarray) -> bool:
     return float(orange.mean()) > 0.35
 
 
-def _is_group_chat_open(bgr: np.ndarray) -> bool:
-    """Detect whether the wider Global/Group Chat drawer is open via its orange '<' close tab (x=62..68%, y=42..52%)."""
+def _is_group_sidebar_open(bgr: np.ndarray) -> bool:
+    """Detect the Group Chat left icon rail (top-left green Home circle at x=45..140, y=45..140)."""
     h, w = bgr.shape[:2]
-    tab = bgr[int(h * 0.42) : int(h * 0.52), int(w * 0.62) : int(w * 0.68)]
+    if h < 800 or w < 1000:
+        return False
+    roi_home = bgr[int(h * 0.03) : int(h * 0.10), int(w * 0.025) : int(w * 0.08)]
+    hsv_h = cv2.cvtColor(roi_home, cv2.COLOR_BGR2HSV)
+    green_h = (hsv_h[:, :, 0] >= 30) & (hsv_h[:, :, 0] <= 85) & (hsv_h[:, :, 1] >= 100) & (hsv_h[:, :, 2] >= 100)
+    # Also confirm dark charcoal chat sidebar directly below the icons (x=0..8%, y=55..85%)
+    rail = bgr[int(h * 0.55) : int(h * 0.85), int(w * 0.01) : int(w * 0.08)]
+    dark_rail = (rail.max(axis=2) <= 95).mean()
+    return float(green_h.mean()) >= 0.12 and float(dark_rail) >= 0.70
+
+
+def _is_group_chat_open(bgr: np.ndarray) -> bool:
+    """Detect whether the CL Group Chat panel is open and ready to issue/accept FCs.
+
+    Handles BOTH normal state (orange '<' tab at x=62..68%) AND retracted-tab state (e.g. when a village
+    popup opens behind the drawer and the orange tab shrinks to x=61..63%) by also checking the Group Chat
+    sidebar + bottom-right green FC button at (962..1072, 1340..1420).
+    """
+    h, w = bgr.shape[:2]
+    if h < 800 or w < 1000:
+        return False
+    roi_fc = bgr[int(h * 0.93) : int(h * 0.985), int(w * 0.535) : int(w * 0.596)]
+    hsv_fc = cv2.cvtColor(roi_fc, cv2.COLOR_BGR2HSV)
+    green_fc = (hsv_fc[:, :, 0] >= 30) & (hsv_fc[:, :, 0] <= 85) & (hsv_fc[:, :, 1] >= 100) & (hsv_fc[:, :, 2] >= 100)
+    if _is_group_sidebar_open(bgr) and float(green_fc.mean()) >= 0.22:
+        return True
+    tab = bgr[int(h * 0.42) : int(h * 0.52), int(w * 0.61) : int(w * 0.68)]
     hsv = cv2.cvtColor(tab, cv2.COLOR_BGR2HSV)
     orange = (hsv[:, :, 0] >= 10) & (hsv[:, :, 0] <= 26) & (hsv[:, :, 1] >= 160) & (hsv[:, :, 2] >= 160)
-    return float(orange.mean()) > 0.35
+    return float(orange.mean()) > 0.30 and float(green_fc.mean()) >= 0.15
 
 
 GAME_PACKAGE = "com.atrasis.live"
@@ -192,21 +218,28 @@ def _ensure_chat_open(adb: list[str], label: str, chat_mode: str = "clan") -> np
     bgr = _ensure_awake(adb, label)
     if chat_mode == "group":
         if not _is_group_chat_open(bgr):
-            if _is_clan_chat_open(bgr):
+            if _is_group_sidebar_open(bgr):
+                # Group drawer is already open (e.g. on Home/News tab) -> tap CL circle directly!
+                taps(adb, f"input tap {GROUP_CL_CIRCLE[0]} {GROUP_CL_CIRCLE[1]}")
+                time.sleep(1.2)
+            elif _is_clan_chat_open(bgr):
                 # Switch from Clan Chat drawer to Global/Group Chat via the bottom Globe icon
                 taps(adb, f"input tap {GROUP_GLOBE_TAB[0]} {GROUP_GLOBE_TAB[1]}")
                 time.sleep(1.2)
                 taps(adb, f"input tap {GROUP_CL_CIRCLE[0]} {GROUP_CL_CIRCLE[1]}")
-                time.sleep(1.0)
+                time.sleep(1.2)
             else:
                 taps(adb, f"input tap {CLAN_CHAT_TAB[0]} {CLAN_CHAT_TAB[1]}")
                 time.sleep(1.3)
                 bgr = _screencap_bgr(adb)
-                if _is_clan_chat_open(bgr) and not _is_group_chat_open(bgr):
+                if _is_group_sidebar_open(bgr) and not _is_group_chat_open(bgr):
+                    taps(adb, f"input tap {GROUP_CL_CIRCLE[0]} {GROUP_CL_CIRCLE[1]}")
+                    time.sleep(1.2)
+                elif _is_clan_chat_open(bgr) and not _is_group_chat_open(bgr):
                     taps(adb, f"input tap {GROUP_GLOBE_TAB[0]} {GROUP_GLOBE_TAB[1]}")
                     time.sleep(1.2)
                     taps(adb, f"input tap {GROUP_CL_CIRCLE[0]} {GROUP_CL_CIRCLE[1]}")
-                    time.sleep(1.0)
+                    time.sleep(1.2)
             bgr = _screencap_bgr(adb)
         return bgr
     if not _is_clan_chat_open(bgr):
