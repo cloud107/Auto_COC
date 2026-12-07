@@ -330,7 +330,7 @@ def run_stage1(adb, args):
                 f"score={plan['nn_score']:.3f} dest={plan['pred_dest']*100:.1f}% "
                 f"p2={plan['pred_2star']*100:.0f}% p3={plan['pred_3star']*100:.0f}% dsurv={plan['pred_dragon_surv']:.2f} "
                 f"drift=(d:{plan.get('d_inward_drift',0):.2f},q:{plan.get('q_inward_drift',0):.2f}) "
-                f"dd=(spiky:{plan.get('d_in_spiky',0)},mono:{plan.get('d_in_mono',0)},ahero:{plan.get('d_in_ahero',0)},refl:{plan.get('d_refl_hps',0):.1f}/s)",
+                f"dd=(spiky:{plan.get('d_in_spiky',0)},mono:{plan.get('d_in_mono',0)},sinf:{plan.get('d_in_sinf',0)},ahero:{plan.get('d_in_ahero',0)},refl:{plan.get('d_refl_hps',0):.1f}/s,spl:{plan.get('flank_splash_val',0):.1f})",
                 flush=True,
             )
         else:

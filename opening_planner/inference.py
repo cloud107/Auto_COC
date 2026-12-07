@@ -91,18 +91,22 @@ class OpeningPlannerPolicy:
                 if q_drift > 0.45:
                     funnel_pen += 0.018 * (q_drift - 0.45)
 
-                # 2) TH19 Dragon Duke + 2x Ice Block Reflect-Equipment physics:
-                # Penalize dropping Dragon Duke into Spiky Tower / Monolith / enemy air-targeting heroes
-                # (enemy DD, MP, AQ, RC) / Single Inferno, and reward high-attack-speed air defenses
-                # (Air X-Bow 7.8/s, Multi-Inferno 7.8/s, Multi-Archer 5.0/s) that supercharge reflect!
+                # 2) TH19 Stage 1 Threat-Asymmetry & Dragon Duke Reflect-Equipment physics:
+                # - DODGE anti-Dragon single-target killers (low threat to Miners/Hogs, lethal to Dragon Duke):
+                #   Spiky Tower, Monolith, Single Inferno, enemy air-targeting heroes (DD/MP/AQ/RC).
+                # - HUNT fast-attack Reflect Fuel (Air X-Bow 7.8/s, Multi-Inferno 7.8/s, Multi-Archer 5.0/s).
+                # - HUNT main-army AOE splash killers (Bomb Tower, Super Wizard Tower, Firecracker Tower,
+                #   Scattershot) that barely scratch Dragon Duke but melt Miner/Hog swarms!
                 refl_hps = float(d_phys["d_refl_hps"])
+                splash_val = float(d_phys.get("flank_splash_val", 0.0))
                 dragon_adj = (
                     -0.028 * int(d_phys["d_in_spiky"])
-                    - 0.024 * int(d_phys["d_in_mono"])
+                    - 0.025 * int(d_phys["d_in_mono"])
                     - 0.022 * int(d_phys["d_in_ahero"])
-                    - 0.010 * int(d_phys["d_in_sinf"])
+                    - 0.018 * int(d_phys["d_in_sinf"])
                     + 0.024 * min(refl_hps / 12.0, 1.0)
                     - (0.012 if refl_hps < 2.0 else 0.0)
+                    + 0.011 * min(splash_val, 3.0)
                 )
             eff_score = raw_score - funnel_pen + dragon_adj
             item["raw_nn_score"] = round(raw_score, 4)

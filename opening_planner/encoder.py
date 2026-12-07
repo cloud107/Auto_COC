@@ -938,14 +938,32 @@ _REFLECT_AIR_HITS_PER_SEC = {
 }
 
 
+# High-threat splash defenses for the Main Army (Miners + Hogs) that deal low threat to Dragon Duke
+# and are prime targets for Stage 1 flanks (Dragon Duke & Queen+Siege) to clear early:
+_MAIN_ARMY_SPLASH_TARGETS = {
+    "bomb_tower": 1.0,
+    "super_wizard_tower": 1.1,
+    "firecracker_tower": 1.1,
+    "scattershot": 0.9,
+    "wizard_tower": 0.5,
+}
+
+
 def compute_dragon_flank_physics(
     buildings: list[StaticBuilding],
     cand: dict,
 ) -> dict[str, float | int]:
-    """Evaluate TH19 Dragon Duke flank survivability & Reflect-Equipment hit-rate value along his 4-step path."""
+    """Evaluate TH19 Stage 1 flank physics:
+      1) Dragon Duke survivability vs high-threat anti-Dragon single-target killers
+         (Spiky Tower, Monolith, Single Inferno, enemy air-targeting heroes -> DODGE)
+      2) Dragon Duke Reflect-Equipment fuel (fast-attack air hit-rate: Air X-Bow, Multi-Inferno, Multi-Archer)
+      3) Flank value for the Main Army: clearing AOE splash killers (Bomb Tower, Super Wizard Tower,
+         Firecracker Tower, Scattershot) along Dragon Duke's and Queen+Siege's 4-step paths -> HUNT!
+    """
     side = cand["side"]
     wing_swap = int(cand["wing_swap"])
     dc, dr = world_to_canonical_tile(cand["dragon_flank"][0] + 0.5, cand["dragon_flank"][1] + 0.5, side, wing_swap)
+    qc, qr = world_to_canonical_tile(cand["queen_flank"][0] + 0.5, cand["queen_flank"][1] + 0.5, side, wing_swap)
 
     pts_all: list[tuple[float, float]] = []
     spiky: list[tuple[float, float, float]] = []
@@ -954,6 +972,7 @@ def compute_dragon_flank_physics(
     ahero: list[tuple[float, float]] = []
     refl: list[tuple[float, float, float, float]] = []
     fs_cones: list[tuple[float, float, float, float, float, float]] = []
+    splash_targets: list[tuple[float, float, float]] = []
 
     for b in buildings:
         bc, br = world_to_canonical_tile(b.tile[0], b.tile[1], side, wing_swap)
@@ -963,6 +982,8 @@ def compute_dragon_flank_physics(
             continue
         pts_all.append((bc, br))
         rng = b.outer_range if b.outer_range > 0.0 else _DEFAULT_RANGES.get(b.name, 9.0)
+        if b.name in _MAIN_ARMY_SPLASH_TARGETS:
+            splash_targets.append((bc, br, _MAIN_ARMY_SPLASH_TARGETS[b.name]))
         if b.name == "spiky_tower":
             spiky.append((bc, br, rng))
         elif b.name == "monolith":
@@ -985,12 +1006,24 @@ def compute_dragon_flank_physics(
             refl.append((bc, br, rng, _REFLECT_AIR_HITS_PER_SEC[b.name]))
 
     dpath = simulate_funnel_chain((dc, dr), pts_all, steps=4)
+    qpath = simulate_funnel_chain((qc, qr), pts_all, steps=4)
     eval_pts = dpath[1:4] if len(dpath) > 1 else [(dc, dr)]
+    q_eval_pts = qpath[1:4] if len(qpath) > 1 else [(qc, qr)]
 
     in_spiky = sum(1 for x, y, r in spiky if any(math.hypot(x - px, y - py) <= r + 1.0 for px, py in eval_pts))
     in_mono = sum(1 for x, y, r in mono if any(math.hypot(x - px, y - py) <= r + 1.0 for px, py in eval_pts))
     in_sinf = sum(1 for x, y, r in sinf if any(math.hypot(x - px, y - py) <= r + 0.5 for px, py in eval_pts))
     in_ahero = sum(1 for x, y in ahero if any(math.hypot(x - px, y - py) <= 9.5 for px, py in eval_pts))
+
+    # Count main-army splash killers (Bomb Tower, Super Wizard, Firecracker, Scattershot) cleared by flanks!
+    flank_splash_val = 0.0
+    for sx, sy, sw_val in splash_targets:
+        d_reaches = any(math.hypot(sx - px, sy - py) <= 4.8 for px, py in eval_pts)
+        q_reaches = any(math.hypot(sx - px, sy - py) <= 5.5 for px, py in q_eval_pts)
+        if d_reaches:
+            flank_splash_val += sw_val
+        elif q_reaches:
+            flank_splash_val += 0.85 * sw_val
 
     step_rates: list[float] = []
     for px, py in eval_pts:
@@ -1010,4 +1043,5 @@ def compute_dragon_flank_physics(
         "d_in_sinf": int(in_sinf),
         "d_in_ahero": int(in_ahero),
         "d_refl_hps": round(refl_hps, 1),
+        "flank_splash_val": round(flank_splash_val, 2),
     }
