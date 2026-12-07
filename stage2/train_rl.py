@@ -1858,7 +1858,13 @@ def main() -> None:
     parser.add_argument(
         "--expert-slot-anchor",
         action="store_true",
-        help="Train slot_head positive timing strictly from --expert-dirs (human patience!) while using AI eps for grid_head + negative UL",
+        help="Anchor slot_head timing on --expert-dirs; pair with --ai-pos-slot-coef > 0 to also learn from positive-Delta-V AI actions",
+    )
+    parser.add_argument(
+        "--ai-pos-slot-coef",
+        type=float,
+        default=0.0,
+        help="Under --expert-slot-anchor, weight on AI steps with strong positive credit (awr_w>=1.15 & non-bad) so Delta-V AI wins also refine slot_head",
     )
     parser.add_argument(
         "--expert-val-count",
@@ -2181,14 +2187,14 @@ def main() -> None:
             a_grid_idx = batch["a_grid_idx"].to(device, non_blocking=True)
             is_spatial = batch["is_spatial"].to(device, non_blocking=True)
             step_return = batch["ep_return"].to(device, non_blocking=True)
-            awr_w = batch["awr_weight"].to(device, non_blocking=True)
+            raw_awr_w = batch["awr_weight"].to(device, non_blocking=True)
             bad_act = batch["bad_act"].to(device, non_blocking=True)
             bad_grid = batch["bad_grid"].to(device, non_blocking=True)
             is_exp = batch["is_expert"].to(device, non_blocking=True)
             y_3star = batch["y_3star"].to(device, non_blocking=True)
             y_th = batch["y_th"].to(device, non_blocking=True)
             # Normalize batch AWR weights over positive-weight frames so zeroed bad actions don't distort LR
-            awr_w = awr_w / awr_w.mean().clamp_min(1e-6)
+            awr_w = raw_awr_w / raw_awr_w.mean().clamp_min(1e-6)
 
             if use_d4:
                 s_map, grid_mask, a_grid_idx = apply_d4_batch_gpu(s_map, grid_mask, a_grid_idx, is_spatial)
@@ -2217,15 +2223,27 @@ def main() -> None:
                 value = model.value_head(c_in).squeeze(-1)
                 win_logits = model.prob_head(s_vec_in) if model.prob_head is not None else None
                 if args.expert_slot_anchor:
-                    # Slot timing (`l_slot`) learns strictly from verified Human Master trajectories (no AI early-dump pollution!),
-                    # while `l_grid` + `l_ul` + `l_grid_ul` leverage the full Human + AI pool for spatial generalization & blunder repulsion!
+                    # Slot timing (`l_slot`) is anchored on verified Human Master trajectories, PLUS optional
+                    # positive-Delta-V AI actions (`--ai-pos-slot-coef > 0`) so calibrated OOF Delta-V wins
+                    # directly refine slot timing without early-dump pollution!
                     exp_slot_m = is_exp > 0.5
                     if exp_slot_m.any():
                         w_sl = awr_w[exp_slot_m]
                         w_sl = w_sl / w_sl.mean().clamp_min(1e-6)
-                        l_slot = (masked_slot_loss(slot_logits[exp_slot_m], a_slot[exp_slot_m], slot_mask[exp_slot_m], smoothing=0.02) * w_sl).mean()
+                        l_slot_exp = (masked_slot_loss(slot_logits[exp_slot_m], a_slot[exp_slot_m], slot_mask[exp_slot_m], smoothing=0.02) * w_sl).mean()
                     else:
-                        l_slot = torch.tensor(0.0, device=device)
+                        l_slot_exp = torch.tensor(0.0, device=device)
+                    if args.ai_pos_slot_coef > 0.0:
+                        ai_pos_m = (~exp_slot_m) & (bad_act < 0.5) & (bad_grid < 0.5) & (raw_awr_w >= 1.15)
+                        if ai_pos_m.any():
+                            w_ai = raw_awr_w[ai_pos_m]
+                            w_ai = w_ai / w_ai.mean().clamp_min(1e-6)
+                            l_slot_ai = (masked_slot_loss(slot_logits[ai_pos_m], a_slot[ai_pos_m], slot_mask[ai_pos_m], smoothing=0.02) * w_ai).mean()
+                        else:
+                            l_slot_ai = torch.tensor(0.0, device=device)
+                        l_slot = l_slot_exp + float(args.ai_pos_slot_coef) * l_slot_ai
+                    else:
+                        l_slot = l_slot_exp
                 else:
                     l_slot = (masked_slot_loss(slot_logits, a_slot, slot_mask, smoothing=0.02) * awr_w).mean()
 
