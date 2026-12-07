@@ -12,6 +12,7 @@ from .encoder import (
     OPENING_NUM_CHANNELS,
     OPENING_SCALAR_DIM,
     StaticBuilding,
+    compute_dragon_flank_physics,
     encode_all_candidates,
 )
 from .model import OpeningPlannerNet
@@ -75,8 +76,11 @@ class OpeningPlannerPolicy:
             raw_score = float(scores[i].item())
             d_drift = float(sc_np[i, 17])
             q_drift = float(sc_np[i, 19])
+            d_phys = compute_dragon_flank_physics(buildings, cand)
             funnel_pen = 0.0
+            dragon_adj = 0.0
             if funnel_guard:
+                # 1) Anti-double-deep-wrap & high-drift funnel guard:
                 # 41-battle validation audit: double deep_wrap (d=-1 & q=-1) drops 3-star rate from
                 # 72.7% (97.4% avg) down to 37.5% (86.4% avg) because both heroes wrap too far around
                 # the perpendicular edges and leave the entire entry rim untouched!
@@ -86,9 +90,25 @@ class OpeningPlannerPolicy:
                     funnel_pen += 0.018 * (d_drift - 0.35)
                 if q_drift > 0.45:
                     funnel_pen += 0.018 * (q_drift - 0.45)
-            eff_score = raw_score - funnel_pen
+
+                # 2) TH19 Dragon Duke + 2x Ice Block Reflect-Equipment physics:
+                # Penalize dropping Dragon Duke into Spiky Tower / Monolith / enemy air-targeting heroes
+                # (enemy DD, MP, AQ, RC) / Single Inferno, and reward high-attack-speed air defenses
+                # (Air X-Bow 7.8/s, Multi-Inferno 7.8/s, Multi-Archer 5.0/s) that supercharge reflect!
+                refl_hps = float(d_phys["d_refl_hps"])
+                dragon_adj = (
+                    -0.028 * int(d_phys["d_in_spiky"])
+                    - 0.024 * int(d_phys["d_in_mono"])
+                    - 0.022 * int(d_phys["d_in_ahero"])
+                    - 0.010 * int(d_phys["d_in_sinf"])
+                    + 0.024 * min(refl_hps / 12.0, 1.0)
+                    - (0.012 if refl_hps < 2.0 else 0.0)
+                )
+            eff_score = raw_score - funnel_pen + dragon_adj
             item["raw_nn_score"] = round(raw_score, 4)
             item["funnel_penalty"] = round(funnel_pen, 4)
+            item["dragon_physics_adj"] = round(dragon_adj, 4)
+            item.update(d_phys)
             item["nn_score"] = round(eff_score, 4)
             item["pred_dest"] = round(float(preds["destruction"][i].item()), 4)
             item["pred_2star"] = round(float(p2[i].item()), 4)

@@ -329,7 +329,8 @@ def run_stage1(adb, args):
                 f"(side={plan['side']} swap={plan['wing_swap']} d={plan['dragon_shift_name']} q={plan['queen_shift_name']}) "
                 f"score={plan['nn_score']:.3f} dest={plan['pred_dest']*100:.1f}% "
                 f"p2={plan['pred_2star']*100:.0f}% p3={plan['pred_3star']*100:.0f}% dsurv={plan['pred_dragon_surv']:.2f} "
-                f"drift=(d:{plan.get('d_inward_drift',0):.2f},q:{plan.get('q_inward_drift',0):.2f})",
+                f"drift=(d:{plan.get('d_inward_drift',0):.2f},q:{plan.get('q_inward_drift',0):.2f}) "
+                f"dd=(spiky:{plan.get('d_in_spiky',0)},mono:{plan.get('d_in_mono',0)},ahero:{plan.get('d_in_ahero',0)},refl:{plan.get('d_refl_hps',0):.1f}/s)",
                 flush=True,
             )
         else:
@@ -673,7 +674,7 @@ def run_stage1(adb, args):
 
     funnel_log = {"samples": []}
     funnel_extended_logged = False
-    max_funnel_extend_s = 6.0
+    max_funnel_extend_s = 3.0
 
     with closing(healing_frames(adb, templates, viewport, funnel_log)) as fframes:
         for fs in fframes:
@@ -681,8 +682,8 @@ def run_stage1(adb, args):
             if fs.phase != "battle":
                 break
             if elapsed_b >= args.main_wave_at:
-                # Dynamic funnel wait: if the entry rim is still a wide intact row (> 12.0t) and at least
-                # one flank hero is still alive chewing buildings, extend wait up to +6.0s before committing!
+                # Dynamic funnel wait: ONLY extend (up to +3.0s) when facing a true wide intact row
+                # (>= 5 surviving outer buildings AND raw_span >= 16.0t) while a flank hero is still alive!
                 can_extend = (
                     elapsed_b < (args.main_wave_at + max_funnel_extend_s)
                     and (dragon_still_alive or queen_still_alive)
@@ -692,10 +693,11 @@ def run_stage1(adb, args):
                         plan, encoder.deployable_mask, encoder.buildings, encoder.non_defense_buildings
                     )
                     live_raw_span = float(live_rt.get("raw_rim_span", 0.0))
-                    if live_raw_span > 12.0:
+                    live_n_outer = len(live_rt.get("outer_targets") or [])
+                    if bool(live_rt.get("pinch_mode", False)):
                         if not funnel_extended_logged:
                             print(
-                                f"[FUNNEL] Entry rim still wide (raw_span={live_raw_span:.1f}t > 12t) at t={elapsed_b:.1f}s "
+                                f"[FUNNEL] True wide intact row ({live_n_outer} blds, raw_span={live_raw_span:.1f}t >= 16t) at t={elapsed_b:.1f}s "
                                 f"with flank alive (D={dragon_still_alive}, Q={queen_still_alive}) -> extending up to +{max_funnel_extend_s:.0f}s...",
                                 flush=True,
                             )
@@ -703,7 +705,7 @@ def run_stage1(adb, args):
                     else:
                         if funnel_extended_logged:
                             print(
-                                f"[FUNNEL] Entry rim narrowed to {live_raw_span:.1f}t at t={elapsed_b:.1f}s -> launching main_wave!",
+                                f"[FUNNEL] Entry rim cleared to {live_n_outer} blds / {live_raw_span:.1f}t at t={elapsed_b:.1f}s -> launching main_wave!",
                                 flush=True,
                             )
                         break

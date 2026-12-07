@@ -340,21 +340,22 @@ def retarget_main_line_to_outer_buildings(
     def _cell_at(ax_target: float) -> tuple[int, int]:
         return min(side_cells, key=lambda cell: abs(cell[axis] - ax_target))
 
-    # Strict tight-pack policy (NEVER fan Miners 19-22 tiles wide outside Grand Warden's aura!):
-    # - Cleanly funneled rim (raw_rim_span <= 10.0t): drop all 4 Miner squads tightly within <= 9.0t.
-    # - Wide intact outer row (raw_rim_span > 10.0t): pick the cleanest 9.0t sliding window (hugging
-    #   whichever flank was cleared & aligned toward Town Hall) and execute a Two-Beat Pinch-Drop:
-    #   Beat 1 drops 2 outer-shoulder Miners (+/- 4.5t) + optional pinch Archers 2.0s early to cut
+    # Strict tight-pack & surgical pinch-drop policy:
+    # - Normal/sparse rim (< 5 surviving outer buildings OR raw_rim_span < 16.0t): drop all 4 Miner squads
+    #   immediately (capped within <= 13.0t so they stay unified without starving main-push tempo!).
+    # - True intact wide outer row (len(rim) >= 5 AND raw_rim_span >= 16.0t): pick the cleanest 9.0t sliding
+    #   window (hugging whichever flank was cleared & aligned toward Town Hall) and execute a Two-Beat
+    #   Pinch-Drop: Beat 1 drops 2 outer-shoulder Miners (+/- 4.5t) + optional pinch Archers 2.0s early to cut
     #   both shoulders; Beat 2 drops inner 2 Miners + Warden + Druids + Hogs + RC tightly in center +/- 1.8t!
-    pinch_mode = raw_rim_span > 10.0
+    pinch_mode = (len(rim) >= 5) and (raw_rim_span >= 16.0)
     shoulder_line: list[tuple[int, int]] = []
     inner_miner_line: list[tuple[int, int]] = []
     pinch_archers: list[tuple[int, int]] = []
     pinch_pause_s = 0.0
 
     if not pinch_mode:
-        raw_lo = max(lo_ax, min(ax_vals), med_ax - 4.5)
-        raw_hi = min(hi_ax, max(ax_vals), med_ax + 4.5)
+        raw_lo = max(lo_ax, min(ax_vals), med_ax - 6.5)
+        raw_hi = min(hi_ax, max(ax_vals), med_ax + 6.5)
         tight_span = max(0.0, raw_hi - raw_lo)
         if tight_span < 3.5:
             target_axes = [med_ax - 2.0, med_ax - 0.7, med_ax + 0.7, med_ax + 2.0]
@@ -366,7 +367,7 @@ def retarget_main_line_to_outer_buildings(
         best_c = med_ax
         new_main_line = [_cell_at(tax) for tax in target_axes]
         new_center = _cell_at(best_c)
-        core_line = [_cell_at(best_c - 1.8), _cell_at(best_c + 1.8)]
+        core_line = [_cell_at(best_c - 2.0), _cell_at(best_c + 2.0)]
         deployed_span = max(0.0, max(target_axes) - min(target_axes))
         miner_headstart_s = round(float(np.clip(0.85 + 0.14 * len(rim) + 0.03 * deployed_span, 0.9, 1.85)), 2)
     else:

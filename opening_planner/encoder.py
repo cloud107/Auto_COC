@@ -911,3 +911,103 @@ def encode_all_candidates(
         sp_list.append(sp)
         sc_list.append(sc)
     return cands, np.stack(sp_list, axis=0), np.stack(sc_list, axis=0)
+
+
+# ---------------------------------------------------------------------------
+# TH19 Dragon Duke + 2x Ice Block Reflect-Equipment Flank Physics
+# ---------------------------------------------------------------------------
+# Defending heroes capable of attacking air troops (Dragon Duke):
+_AIR_TARGETING_HEROES = frozenset({
+    "hero_dd", "hero_mp", "hero_aq", "hero_rc", "hero_gw", "hero_unknown",
+})
+# Incoming air attack frequency (hits/sec) for Dragon Duke's Reflect/Counter-Attack equipment:
+# Fast-firing multi-hit defenses (Air X-Bow 7.8/s, Multi-Inferno 7.8/s, Multi-Archer 5.0/s)
+# melt entire compartments via reflect during Ice Block, whereas slow chunk defenses
+# (Firecracker Tower 0.3/s, Air Defense 0.5/s, Scattershot 0.3/s) yield minimal reflect value!
+_REFLECT_AIR_HITS_PER_SEC = {
+    "multi_archer_tower": 5.0,
+    "archer_tower": 2.0,
+    "hidden_tesla": 1.8,
+    "multi_gear_tower": 2.0,
+    "firespitter": 2.0,
+    "firecracker_tower": 0.3,
+    "air_defense": 0.5,
+    "scattershot": 0.3,
+    "super_wizard_tower": 0.6,
+    "wizard_tower": 0.6,
+}
+
+
+def compute_dragon_flank_physics(
+    buildings: list[StaticBuilding],
+    cand: dict,
+) -> dict[str, float | int]:
+    """Evaluate TH19 Dragon Duke flank survivability & Reflect-Equipment hit-rate value along his 4-step path."""
+    side = cand["side"]
+    wing_swap = int(cand["wing_swap"])
+    dc, dr = world_to_canonical_tile(cand["dragon_flank"][0] + 0.5, cand["dragon_flank"][1] + 0.5, side, wing_swap)
+
+    pts_all: list[tuple[float, float]] = []
+    spiky: list[tuple[float, float, float]] = []
+    mono: list[tuple[float, float, float]] = []
+    sinf: list[tuple[float, float, float]] = []
+    ahero: list[tuple[float, float]] = []
+    refl: list[tuple[float, float, float, float]] = []
+    fs_cones: list[tuple[float, float, float, float, float, float]] = []
+
+    for b in buildings:
+        bc, br = world_to_canonical_tile(b.tile[0], b.tile[1], side, wing_swap)
+        if b.is_hero:
+            if b.name in _AIR_TARGETING_HEROES:
+                ahero.append((bc, br))
+            continue
+        pts_all.append((bc, br))
+        rng = b.outer_range if b.outer_range > 0.0 else _DEFAULT_RANGES.get(b.name, 9.0)
+        if b.name == "spiky_tower":
+            spiky.append((bc, br, rng))
+        elif b.name == "monolith":
+            mono.append((bc, br, rng))
+        elif b.name == "inferno_tower":
+            if b.mode == "multi":
+                refl.append((bc, br, rng, 7.8))
+            else:
+                sinf.append((bc, br, rng))
+        elif b.name == "x_bow":
+            if b.mode != "ground":
+                refl.append((bc, br, rng or 11.5, 7.8))
+        elif b.name == "firespitter":
+            if b.facing_rad is not None and b.cone_half_angle_rad is not None:
+                f_can = world_to_canonical_angle(b.facing_rad, side, wing_swap)
+                fs_cones.append((bc, br, rng or 16.0, b.min_range, f_can, b.cone_half_angle_rad))
+            else:
+                refl.append((bc, br, 12.0, 1.0))
+        elif b.name in _REFLECT_AIR_HITS_PER_SEC:
+            refl.append((bc, br, rng, _REFLECT_AIR_HITS_PER_SEC[b.name]))
+
+    dpath = simulate_funnel_chain((dc, dr), pts_all, steps=4)
+    eval_pts = dpath[1:4] if len(dpath) > 1 else [(dc, dr)]
+
+    in_spiky = sum(1 for x, y, r in spiky if any(math.hypot(x - px, y - py) <= r + 1.0 for px, py in eval_pts))
+    in_mono = sum(1 for x, y, r in mono if any(math.hypot(x - px, y - py) <= r + 1.0 for px, py in eval_pts))
+    in_sinf = sum(1 for x, y, r in sinf if any(math.hypot(x - px, y - py) <= r + 0.5 for px, py in eval_pts))
+    in_ahero = sum(1 for x, y in ahero if any(math.hypot(x - px, y - py) <= 9.5 for px, py in eval_pts))
+
+    step_rates: list[float] = []
+    for px, py in eval_pts:
+        r_sum = sum(rate for x, y, rng, rate in refl if math.hypot(x - px, y - py) <= rng + 1.0)
+        for fx, fy, fr, fmin, fang, fhalf in fs_cones:
+            dd = math.hypot(px - fx, py - fy)
+            if fmin <= dd <= fr:
+                aa = abs((math.atan2(py - fy, px - fx) - fang + math.pi) % (2.0 * math.pi) - math.pi)
+                if aa <= fhalf:
+                    r_sum += 2.0
+        step_rates.append(r_sum)
+
+    refl_hps = float(np.mean(step_rates)) if step_rates else 0.0
+    return {
+        "d_in_spiky": int(in_spiky),
+        "d_in_mono": int(in_mono),
+        "d_in_sinf": int(in_sinf),
+        "d_in_ahero": int(in_ahero),
+        "d_refl_hps": round(refl_hps, 1),
+    }
