@@ -264,6 +264,13 @@ def defender_issue_challenge(def_adb: list[str], layout_slot: int, chat_mode: st
     # Open layout picker
     taps(def_adb, f"input tap {FC_CHANGE_LAYOUT_BTN[0]} {FC_CHANGE_LAYOUT_BTN[1]}")
     time.sleep(1.4)
+    if layout_slot <= 6:
+        # COC remembers the last-selected layout scroll position when opening the picker!
+        # Always hard-anchor to the left wall first so slots 1..6 have zero drift even after slots 6..9.
+        for _ in range(4):
+            taps(def_adb, "input swipe 400 520 1400 520 250")
+            time.sleep(0.30)
+        time.sleep(0.40)
     if layout_slot <= 3:
         cx, cy = FC_LAYOUT_CARDS[layout_slot - 1]
     elif layout_slot in (4, 5):
