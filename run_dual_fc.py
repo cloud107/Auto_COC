@@ -248,14 +248,31 @@ def _is_challenge_already_played(bgr: np.ndarray, atk_btn: tuple[int, int]) -> b
 
 
 def _is_fc_dialog_open(bgr: np.ndarray) -> bool:
-    """Detect the bright green '更换阵型' button inside the main Friendly Challenge dialog."""
+    """Detect the main Friendly Challenge dialog via its top-right red 'X' button (and absence of green back arrow)."""
     h, w = bgr.shape[:2]
     if h < 800 or w < 1000:
         return False
-    roi = bgr[625:705, 190:530]
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    green = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 85) & (hsv[:, :, 1] >= 110) & (hsv[:, :, 2] >= 110)
-    return float(green.mean()) >= 0.25
+    roi_x = bgr[130:230, 1655:1750]
+    hsv_x = cv2.cvtColor(roi_x, cv2.COLOR_BGR2HSV)
+    red_x = ((hsv_x[:, :, 0] <= 10) | (hsv_x[:, :, 0] >= 170)) & (hsv_x[:, :, 1] >= 130) & (hsv_x[:, :, 2] >= 130)
+    roi_back = bgr[145:225, 80:250]
+    hsv_b = cv2.cvtColor(roi_back, cv2.COLOR_BGR2HSV)
+    green_b = (hsv_b[:, :, 0] >= 30) & (hsv_b[:, :, 0] <= 85) & (hsv_b[:, :, 1] >= 110) & (hsv_b[:, :, 2] >= 110)
+    return float(red_x.mean()) >= 0.22 and float(green_b.mean()) < 0.12
+
+
+def _is_fc_picker_open(bgr: np.ndarray) -> bool:
+    """Detect the '选择新的友谊战阵型' layout picker carousel via its top-left green back arrow '<-'."""
+    h, w = bgr.shape[:2]
+    if h < 800 or w < 1000:
+        return False
+    roi_back = bgr[145:225, 80:250]
+    hsv_b = cv2.cvtColor(roi_back, cv2.COLOR_BGR2HSV)
+    green_b = (hsv_b[:, :, 0] >= 30) & (hsv_b[:, :, 0] <= 85) & (hsv_b[:, :, 1] >= 110) & (hsv_b[:, :, 2] >= 110)
+    roi_x = bgr[130:230, 1655:1750]
+    hsv_x = cv2.cvtColor(roi_x, cv2.COLOR_BGR2HSV)
+    red_x = ((hsv_x[:, :, 0] <= 10) | (hsv_x[:, :, 0] >= 170)) & (hsv_x[:, :, 1] >= 130) & (hsv_x[:, :, 2] >= 130)
+    return float(green_b.mean()) >= 0.25 and float(red_x.mean()) < 0.10
 
 
 def _fc_layout_thumb(bgr: np.ndarray) -> np.ndarray:
@@ -274,28 +291,36 @@ def defender_issue_challenge(
 
     Calibrated zero-drift scroll positions on 1800x1440 (9 total slots: 1..3 Home Village, 4..9 War Base):
       - Slots 1..3 (left wall, no scroll): x = 320, 800, 1280
-      - Slots 4..5 (1 swipe 1400->920 350ms): x = 930, 1405
+      - Slots 4..5 (1 swipe 1400->920 420ms): x = 930, 1405
       - Slot  6    (1 slow swipe 1620->180 1000ms): x = 575
       - Slots 7..9 (5 swipes to right wall): x = 525, 1005, 1485
     """
     _ensure_chat_open(def_adb, "DEF", chat_mode=chat_mode)
-    # Open Friendly Challenge dialog (verify green '更换阵型' button is visible)
+    # Open Friendly Challenge dialog (verify top-right red 'X' button is visible)
     fc_btn = GROUP_FC_GREEN_BTN if chat_mode == "group" else FC_GREEN_BTN
     for _ in range(2):
         taps(def_adb, f"input tap {fc_btn[0]} {fc_btn[1]}")
         time.sleep(1.5)
-        bgr_dlg = _screencap_bgr(def_adb)
-        if _is_fc_dialog_open(bgr_dlg):
+        if _is_fc_dialog_open(_screencap_bgr(def_adb)):
             break
 
-    # Closed-loop layout selection with visual thumbnail duplicate guard (up to 3 attempts)
+    # Closed-loop layout selection with strict picker-open & thumbnail duplicate verification (up to 3 attempts)
+    picked_ok = False
     for pick_try in range(3):
-        # Open layout picker and verify FC dialog closed into the picker carousel
+        # Open layout picker and verify top-left green back arrow '<-' is actually visible!
+        picker_ready = False
         for _ in range(2):
+            if _is_fc_picker_open(_screencap_bgr(def_adb)):
+                picker_ready = True
+                break
             taps(def_adb, f"input tap {FC_CHANGE_LAYOUT_BTN[0]} {FC_CHANGE_LAYOUT_BTN[1]}")
             time.sleep(1.5)
-            if not _is_fc_dialog_open(_screencap_bgr(def_adb)):
+            if _is_fc_picker_open(_screencap_bgr(def_adb)):
+                picker_ready = True
                 break
+        if not picker_ready:
+            print(f"[DEF] Layout picker did not open for slot #{layout_slot} (attempt {pick_try + 1}/3) -> retrying...", flush=True)
+            continue
 
         if layout_slot <= 6:
             # COC remembers the last-selected layout scroll position when opening the picker!
@@ -328,9 +353,10 @@ def defender_issue_challenge(
         bgr_after = _screencap_bgr(def_adb)
         if not _is_fc_dialog_open(bgr_after):
             # Tap didn't register (e.g., landed during inertia or on gap); retry tap once
-            taps(def_adb, f"input tap {cx} {cy}")
-            time.sleep(1.3)
-            bgr_after = _screencap_bgr(def_adb)
+            if _is_fc_picker_open(bgr_after):
+                taps(def_adb, f"input tap {cx} {cy}")
+                time.sleep(1.3)
+                bgr_after = _screencap_bgr(def_adb)
             if not _is_fc_dialog_open(bgr_after):
                 # Back out to FC dialog and retry the whole swipe
                 taps(def_adb, "input tap 160 180")
@@ -349,7 +375,7 @@ def defender_issue_challenge(
                 if mad < 6.5 and mad < dup_mad:
                     dup_mad = mad
                     dup_slot = other_slot
-            if dup_slot is not None and pick_try < 2:
+            if dup_slot is not None:
                 print(
                     f"[DEF] Visual duplicate guard: slot #{layout_slot} matched slot #{dup_slot} "
                     f"(MAD={dup_mad:.1f}) -> retrying selection ({pick_try + 1}/3)...",
@@ -357,7 +383,11 @@ def defender_issue_challenge(
                 )
                 continue
             seen_slot_thumbs[layout_slot] = thumb_now
+        picked_ok = True
         break
+
+    if not picked_ok:
+        raise RuntimeError(f"Failed to verify unique layout selection for slot #{layout_slot} after 3 attempts")
 
     # Post Friendly Challenge
     taps(def_adb, f"input tap {FC_START_BTN[0]} {FC_START_BTN[1]}")
