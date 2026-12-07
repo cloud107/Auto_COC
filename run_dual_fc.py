@@ -151,15 +151,28 @@ GAME_PACKAGE = "com.atrasis.live"
 GAME_ACTIVITY = "com.atrasis.live/com.atrasis.main.AtrasisGameApp"
 
 
-def _ensure_game_foreground(adb: list[str], label: str) -> None:
-    """Bring Atrasis Ultimate back to the foreground if Chrome or another app stole focus."""
+def _ensure_game_foreground(adb: list[str], label: str) -> bool:
+    """Bring AtrasisGameApp back to the foreground if Chrome, another app, or an in-app AdActivity stole focus.
+
+    Returns True if recovery action was needed, False if AtrasisGameApp was already focused.
+    """
     out = subprocess.check_output([*adb, "shell", "dumpsys", "window"], timeout=10, text=True, errors="ignore")
-    focused = [line for line in out.splitlines() if "mCurrentFocus" in line or "mFocusedApp" in line]
-    if any(GAME_PACKAGE in line for line in focused):
-        return
-    print(f"[{label}] {GAME_PACKAGE} not in foreground -> bringing game to front...", flush=True)
+    focused = [line.strip() for line in out.splitlines() if "mCurrentFocus" in line or "mFocusedApp" in line]
+    if any("AtrasisGameApp" in line for line in focused):
+        return False
+    if any("chrome" in line.lower() for line in focused):
+        print(f"[{label}] Chrome ad redirect detected -> force-stopping Chrome & returning to game...", flush=True)
+        subprocess.run([*adb, "shell", "am", "force-stop", "com.android.chrome"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.6)
+    elif any(GAME_PACKAGE in line for line in focused):
+        print(f"[{label}] In-app ad activity detected ({focused[0] if focused else ''}) -> dismissing...", flush=True)
+        taps(adb, "input tap 1733 90; sleep 0.6; input keyevent 4")
+        time.sleep(1.0)
+    else:
+        print(f"[{label}] {GAME_PACKAGE} not in foreground -> bringing game to front...", flush=True)
     subprocess.run([*adb, "shell", "am", "start", "-n", GAME_ACTIVITY], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(5.0)
+    time.sleep(3.5)
+    return True
 
 
 def _ensure_awake(adb: list[str], label: str) -> np.ndarray:
@@ -281,6 +294,37 @@ def _fc_layout_thumb(bgr: np.ndarray) -> np.ndarray:
     return cv2.resize(crop, (96, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
 
 
+def _open_fc_dialog(def_adb: list[str], chat_mode: str = "clan") -> None:
+    """Ensure the main Friendly Challenge dialog (top-right red 'X') is open, recovering from Atrasis ads/redirects."""
+    fc_btn = GROUP_FC_GREEN_BTN if chat_mode == "group" else FC_GREEN_BTN
+    for attempt in range(3):
+        bgr = _ensure_awake(def_adb, "DEF")
+        if _is_fc_dialog_open(bgr):
+            return
+        if _is_fc_picker_open(bgr):
+            taps(def_adb, "input tap 160 180")
+            time.sleep(1.0)
+            if _is_fc_dialog_open(_screencap_bgr(def_adb)):
+                return
+        bgr = _ensure_chat_open(def_adb, "DEF", chat_mode=chat_mode)
+        chat_open = _is_group_chat_open(bgr) if chat_mode == "group" else _is_clan_chat_open(bgr)
+        if not chat_open:
+            print(f"[DEF] Chat drawer blocked (attempt {attempt + 1}/3) -> checking foreground/ad...", flush=True)
+            if not _ensure_game_foreground(def_adb, "DEF"):
+                taps(def_adb, "input tap 1733 90; sleep 0.6; input tap 1696 134")
+                time.sleep(1.0)
+            continue
+        taps(def_adb, f"input tap {fc_btn[0]} {fc_btn[1]}")
+        time.sleep(1.5)
+        if _is_fc_dialog_open(_screencap_bgr(def_adb)):
+            return
+        print(f"[DEF] FC dialog did not open (attempt {attempt + 1}/3) -> checking foreground/ad...", flush=True)
+        if not _ensure_game_foreground(def_adb, "DEF"):
+            taps(def_adb, "input tap 1733 90; sleep 0.6; input tap 1696 134")
+            time.sleep(1.0)
+    raise RuntimeError("Could not open Friendly Challenge dialog after 3 attempts (blocked by ad or overlay)")
+
+
 def defender_issue_challenge(
     def_adb: list[str],
     layout_slot: int,
@@ -295,14 +339,7 @@ def defender_issue_challenge(
       - Slot  6    (1 slow swipe 1620->180 1000ms): x = 575
       - Slots 7..9 (5 swipes to right wall): x = 525, 1005, 1485
     """
-    _ensure_chat_open(def_adb, "DEF", chat_mode=chat_mode)
-    # Open Friendly Challenge dialog (verify top-right red 'X' button is visible)
-    fc_btn = GROUP_FC_GREEN_BTN if chat_mode == "group" else FC_GREEN_BTN
-    for _ in range(2):
-        taps(def_adb, f"input tap {fc_btn[0]} {fc_btn[1]}")
-        time.sleep(1.5)
-        if _is_fc_dialog_open(_screencap_bgr(def_adb)):
-            break
+    _open_fc_dialog(def_adb, chat_mode=chat_mode)
 
     # Closed-loop layout selection with strict picker-open & thumbnail duplicate verification (up to 3 attempts)
     picked_ok = False
@@ -310,9 +347,12 @@ def defender_issue_challenge(
         # Open layout picker and verify top-left green back arrow '<-' is actually visible!
         picker_ready = False
         for _ in range(2):
-            if _is_fc_picker_open(_screencap_bgr(def_adb)):
+            bgr_now = _screencap_bgr(def_adb)
+            if _is_fc_picker_open(bgr_now):
                 picker_ready = True
                 break
+            if not _is_fc_dialog_open(bgr_now):
+                _open_fc_dialog(def_adb, chat_mode=chat_mode)
             taps(def_adb, f"input tap {FC_CHANGE_LAYOUT_BTN[0]} {FC_CHANGE_LAYOUT_BTN[1]}")
             time.sleep(1.5)
             if _is_fc_picker_open(_screencap_bgr(def_adb)):
@@ -580,7 +620,7 @@ def main() -> None:
                     except Exception as exc:
                         last_exc = exc
                         print(f"[DUAL-FC {ep_num}/{total}] Setup attempt {setup_try + 1}/2 failed: {exc}", flush=True)
-                        if setup_try == 0 and slot <= 3:
+                        if setup_try == 0 and slot <= 3 and ("replay" in str(exc).lower() or "stale" in str(exc).lower()):
                             # Home Village slots 1..3 can be blocked by spawned obstacles; auto-clear before retry
                             try:
                                 _defender_clear_obstacles(def_adb)
