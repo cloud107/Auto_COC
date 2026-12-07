@@ -672,12 +672,43 @@ def run_stage1(adb, args):
         return True
 
     funnel_log = {"samples": []}
+    funnel_extended_logged = False
+    max_funnel_extend_s = 6.0
 
     with closing(healing_frames(adb, templates, viewport, funnel_log)) as fframes:
         for fs in fframes:
             elapsed_b = time.monotonic() - battle_started_at
-            if elapsed_b >= args.main_wave_at or fs.phase != "battle":
+            if fs.phase != "battle":
                 break
+            if elapsed_b >= args.main_wave_at:
+                # Dynamic funnel wait: if the entry rim is still a wide intact row (> 12.0t) and at least
+                # one flank hero is still alive chewing buildings, extend wait up to +6.0s before committing!
+                can_extend = (
+                    elapsed_b < (args.main_wave_at + max_funnel_extend_s)
+                    and (dragon_still_alive or queen_still_alive)
+                )
+                if can_extend:
+                    live_rt = retarget_main_line_to_outer_buildings(
+                        plan, encoder.deployable_mask, encoder.buildings, encoder.non_defense_buildings
+                    )
+                    live_raw_span = float(live_rt.get("raw_rim_span", 0.0))
+                    if live_raw_span > 12.0:
+                        if not funnel_extended_logged:
+                            print(
+                                f"[FUNNEL] Entry rim still wide (raw_span={live_raw_span:.1f}t > 12t) at t={elapsed_b:.1f}s "
+                                f"with flank alive (D={dragon_still_alive}, Q={queen_still_alive}) -> extending up to +{max_funnel_extend_s:.0f}s...",
+                                flush=True,
+                            )
+                            funnel_extended_logged = True
+                    else:
+                        if funnel_extended_logged:
+                            print(
+                                f"[FUNNEL] Entry rim narrowed to {live_raw_span:.1f}t at t={elapsed_b:.1f}s -> launching main_wave!",
+                                flush=True,
+                            )
+                        break
+                else:
+                    break
             if time.monotonic() - fs.timestamp > 0.35:
                 continue
 
@@ -921,43 +952,99 @@ def run_stage1(adb, args):
         "new_main_line": [list(c) for c in retarget["main_line"]],
         "orig_center": list(plan["center"]),
         "new_center": list(retarget["center"]),
+        "raw_rim_span": retarget.get("raw_rim_span", 0.0),
+        "rim_span": retarget.get("rim_span", 0.0),
+        "pinch_mode": bool(retarget.get("pinch_mode", False)),
+        "shoulder_line": [list(c) for c in retarget.get("shoulder_line", [])],
+        "inner_miner_line": [list(c) for c in retarget.get("inner_miner_line", [])],
+        "pinch_archers": [list(c) for c in retarget.get("pinch_archers", [])],
         "outer_targets": retarget["outer_targets"],
     }
+    pinch_archers_used = 0
     if retarget["retargeted"]:
         main_line_now = retarget["main_line"]
         core_line_now = retarget.get("core_line", main_line_now[1:3])
         center_now = retarget["center"]
         miner_pause_s = float(retarget.get("miner_headstart_s", 1.35))
-        # Spread 4 Miner squads across ALL surviving outer buildings + drop Grand Warden immediately for aura,
-        # then pause dynamically (0.9..2.2s) so Miners chew through the outer rim before Druids + Hogs + RC
-        # jump in — preventing Hogs from racing ahead into core fire alone!
-        main_stage["commands"] = [
-            {
-                "unit": u,
-                "slot": CARDS[u],
-                "points": [tile_to_screen(c, deploy=True) for c in cells],
-                **({"pause_after": miner_pause_s} if u == "grand_warden" else {}),
-            }
-            for u, cells in (
-                ("miner_squad", main_line_now),
-                ("grand_warden", [center_now]),
-                ("druid", core_line_now),
-                ("hog_squad", core_line_now),
-                ("royal_champion", [center_now]),
+        if retarget.get("pinch_mode") and retarget.get("shoulder_line") and retarget.get("inner_miner_line"):
+            # Two-Beat Pinch-Drop: Beat 1 drops 2 outer-shoulder Miners (+/- 4.5t) + optional pinch Archers
+            # 1.65..2.0s early to cut both shoulders cleanly; Beat 2 drops inner 2 Miners + Warden + Druids +
+            # Hogs + RC tightly in center (+/- 1.8t) so the entire army enters the core as ONE pack under Warden aura!
+            sh_line = retarget["shoulder_line"]
+            in_line = retarget["inner_miner_line"]
+            pinch_pause_s = float(retarget.get("pinch_pause_s", 2.0))
+            p_arch = list(retarget.get("pinch_archers") or [])
+            cmds_now = []
+            if p_arch and SLOTS["archer"] in available and card_counts.get(SLOTS["archer"], 0) >= 1:
+                use_arch = p_arch[: int(card_counts.get(SLOTS["archer"], 0))]
+                cmds_now.append({
+                    "unit": "archer",
+                    "slot": SLOTS["archer"],
+                    "points": [tile_to_screen(c, deploy=True) for c in use_arch],
+                })
+                pinch_archers_used = len(use_arch)
+            cmds_now.append({
+                "unit": "miner_squad",
+                "slot": CARDS["miner_squad"],
+                "points": [tile_to_screen(c, deploy=True) for c in sh_line],
+                "pause_after": pinch_pause_s,
+            })
+            cmds_now.append({
+                "unit": "miner_squad",
+                "slot": CARDS["miner_squad"],
+                "points": [tile_to_screen(c, deploy=True) for c in in_line],
+            })
+            cmds_now.append({
+                "unit": "grand_warden",
+                "slot": CARDS["grand_warden"],
+                "points": [tile_to_screen(center_now, deploy=True)],
+                "pause_after": miner_pause_s,
+            })
+            for u, cells in (("druid", core_line_now), ("hog_squad", core_line_now), ("royal_champion", [center_now])):
+                cmds_now.append({
+                    "unit": u,
+                    "slot": CARDS[u],
+                    "points": [tile_to_screen(c, deploy=True) for c in cells],
+                })
+            main_stage["commands"] = cmds_now
+            print(
+                f"[MAIN] PINCH-DROP onto wide rim ({len(retarget['outer_targets'])} outer blds, "
+                f"raw_span={retarget.get('raw_rim_span', 0.0)}t -> tight_span={retarget.get('rim_span', 0.0)}t, "
+                f"pinch={pinch_pause_s:.2f}s, archers={pinch_archers_used}, headstart={miner_pause_s:.2f}s): "
+                f"shoulders={sh_line} inner={in_line} core={core_line_now} center={center_now}",
+                flush=True,
             )
-        ]
-        print(
-            f"[MAIN] Retargeted main_wave onto {len(retarget['outer_targets'])} surviving outer buildings "
-            f"(span={retarget.get('rim_span', 0.0)}t, headstart={miner_pause_s:.2f}s): "
-            f"miner_line={main_line_now} core_line={core_line_now} center={center_now}",
-            flush=True,
-        )
+        else:
+            # Cleanly funneled rim (<= 10t): tight 4-Miner pack + Warden immediately, then pause before Hogs/Druids/RC
+            main_stage["commands"] = [
+                {
+                    "unit": u,
+                    "slot": CARDS[u],
+                    "points": [tile_to_screen(c, deploy=True) for c in cells],
+                    **({"pause_after": miner_pause_s} if u == "grand_warden" else {}),
+                }
+                for u, cells in (
+                    ("miner_squad", main_line_now),
+                    ("grand_warden", [center_now]),
+                    ("druid", core_line_now),
+                    ("hog_squad", core_line_now),
+                    ("royal_champion", [center_now]),
+                )
+            ]
+            print(
+                f"[MAIN] Retargeted main_wave onto {len(retarget['outer_targets'])} surviving outer buildings "
+                f"(raw_span={retarget.get('raw_rim_span', 0.0)}t, span={retarget.get('rim_span', 0.0)}t, headstart={miner_pause_s:.2f}s): "
+                f"miner_line={main_line_now} core_line={core_line_now} center={center_now}",
+                flush=True,
+            )
     else:
         center_now = plan["center"]
         # Even without retargeting, give fanned Miners + Warden a 1.1s head-start before Hogs jump in
         for cmd in main_stage["commands"]:
             if cmd["unit"] == "grand_warden":
                 cmd["pause_after"] = 1.10
+    if pinch_archers_used > 0:
+        card_counts[SLOTS["archer"]] = max(0, int(card_counts.get(SLOTS["archer"], 0)) - pinch_archers_used)
     persist()
 
     fsm = PotentialFieldFSM(
@@ -1035,20 +1122,26 @@ def run_stage1(adb, args):
 
             def _find_undeployed(img_now, cc_now):
                 bad = []
+                seen_units = set()
                 for cmd in main_stage["commands"]:
                     u = cmd["unit"]
+                    if u in seen_units or u == "archer":
+                        continue
+                    seen_units.add(u)
                     sl = int(cmd["slot"])
                     info = cc_now.get(u) or {}
                     delta = float(info.get("appearance_delta") or 0.0)
                     rem = info.get("remaining")
+                    all_pts = [pt for c in main_stage["commands"] if c["unit"] == u for pt in c["points"]]
+                    merged_cmd = dict(cmd, points=all_pts) if len(all_pts) > len(cmd["points"]) else cmd
                     if u in ("grand_warden", "royal_champion"):
                         if hero_hp_fraction(img_now, sl) <= 0.0:
-                            bad.append(cmd)
+                            bad.append(merged_cmd)
                     else:
                         if rem is not None and int(rem) > 0:
-                            bad.append(cmd)
+                            bad.append(merged_cmd)
                         elif u == "miner_squad" and delta < 22.0:
-                            bad.append(cmd)
+                            bad.append(merged_cmd)
                 return bad
 
             retried_log = []

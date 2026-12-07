@@ -51,6 +51,7 @@ class OpeningPlannerPolicy:
         w_dragon_surv: float = 0.18,
         w_funnel: float = 0.12,
         w_queen_surv: float = 0.05,
+        funnel_guard: bool = True,
     ) -> list[dict]:
         cands, sp_np, sc_np = encode_all_candidates(buildings, deployable_mask, th_tile=th_tile)
         sp_t = torch.from_numpy(sp_np).to(self.device)
@@ -71,7 +72,24 @@ class OpeningPlannerPolicy:
         ranked: list[dict] = []
         for i, cand in enumerate(cands):
             item = dict(cand)
-            item["nn_score"] = round(float(scores[i].item()), 4)
+            raw_score = float(scores[i].item())
+            d_drift = float(sc_np[i, 17])
+            q_drift = float(sc_np[i, 19])
+            funnel_pen = 0.0
+            if funnel_guard:
+                # 41-battle validation audit: double deep_wrap (d=-1 & q=-1) drops 3-star rate from
+                # 72.7% (97.4% avg) down to 37.5% (86.4% avg) because both heroes wrap too far around
+                # the perpendicular edges and leave the entire entry rim untouched!
+                if int(cand["dragon_shift"]) == -1 and int(cand["queen_shift"]) == -1:
+                    funnel_pen += 0.025
+                if d_drift > 0.35:
+                    funnel_pen += 0.018 * (d_drift - 0.35)
+                if q_drift > 0.45:
+                    funnel_pen += 0.018 * (q_drift - 0.45)
+            eff_score = raw_score - funnel_pen
+            item["raw_nn_score"] = round(raw_score, 4)
+            item["funnel_penalty"] = round(funnel_pen, 4)
+            item["nn_score"] = round(eff_score, 4)
             item["pred_dest"] = round(float(preds["destruction"][i].item()), 4)
             item["pred_2star"] = round(float(p2[i].item()), 4)
             item["pred_3star"] = round(float(p3[i].item()), 4)
@@ -79,8 +97,8 @@ class OpeningPlannerPolicy:
             item["pred_funnel"] = round(float(preds["funnel_quality"][i].item()), 4)
             item["pred_dragon_clear"] = round(float(preds["dragon_clear"][i].item()), 4)
             item["pred_queen_surv"] = round(float(preds["queen_surv"][i].item()), 4)
-            item["d_inward_drift"] = round(float(sc_np[i, 17]), 3)
-            item["q_inward_drift"] = round(float(sc_np[i, 19]), 3)
+            item["d_inward_drift"] = round(d_drift, 3)
+            item["q_inward_drift"] = round(q_drift, 3)
             item["score"] = round(-item["nn_score"], 4)
             ranked.append(item)
         ranked.sort(key=lambda x: x["nn_score"], reverse=True)

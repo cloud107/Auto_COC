@@ -307,6 +307,13 @@ def retarget_main_line_to_outer_buildings(
             "core_line": list(plan["main_line"][1:3]),
             "center": tuple(plan["center"]),
             "retargeted": False,
+            "raw_rim_span": 0.0,
+            "rim_span": 0.0,
+            "pinch_mode": False,
+            "shoulder_line": [],
+            "inner_miner_line": [],
+            "pinch_archers": [],
+            "pinch_pause_s": 0.0,
             "outer_targets": [],
         }
 
@@ -319,47 +326,117 @@ def retarget_main_line_to_outer_buildings(
     non_def_rim = [item for item in rim if getattr(item[2], "is_non_defense", False)]
     anchor_rim = non_def_rim if len(non_def_rim) >= 2 else rim
     ax_vals = [item[1] for item in anchor_rim]
+    all_rim_axes = [item[1] for item in rim]
     med_ax = float(np.median(ax_vals))
+    raw_rim_span = max(0.0, max(all_rim_axes) - min(all_rim_axes))
 
-    # Flexible multi-point Miner sweep:
-    # - Few/tight outer buildings (<= 3.5t span): keep 4 taps tight right on them.
-    # - Wide outer rim (especially when BOTH Dragon & Queen wrap onto the side flanks): fan the 4 Miner
-    #   squads up to 22 tiles wide (+/- 11t) across ALL surviving outer buildings so they clear the full
-    #   rim simultaneously instead of lingering outside while Hogs rush into core fire alone!
-    raw_lo = max(lo_ax, min(ax_vals), med_ax - 11.0)
-    raw_hi = min(hi_ax, max(ax_vals), med_ax + 11.0)
-    rim_span = max(0.0, raw_hi - raw_lo)
-    if rim_span < 3.5:
-        target_axes = [med_ax - 2.0, med_ax - 0.7, med_ax + 0.7, med_ax + 2.0]
-    else:
-        clamped_vals = [float(np.clip(v, raw_lo, raw_hi)) for v in ax_vals]
-        q_axes = [float(v) for v in np.quantile(clamped_vals, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0])]
-        if q_axes[-1] - q_axes[0] >= 5.0:
+    # Locate Town Hall along the entry axis so tight entry windows bias toward the Town Hall corridor
+    th_ax = None
+    for b in (buildings or ()):
+        if getattr(b, "name", "") == "town_hall" and getattr(b, "alive", True):
+            th_ax = float(b.tile[axis])
+            break
+
+    def _cell_at(ax_target: float) -> tuple[int, int]:
+        return min(side_cells, key=lambda cell: abs(cell[axis] - ax_target))
+
+    # Strict tight-pack policy (NEVER fan Miners 19-22 tiles wide outside Grand Warden's aura!):
+    # - Cleanly funneled rim (raw_rim_span <= 10.0t): drop all 4 Miner squads tightly within <= 9.0t.
+    # - Wide intact outer row (raw_rim_span > 10.0t): pick the cleanest 9.0t sliding window (hugging
+    #   whichever flank was cleared & aligned toward Town Hall) and execute a Two-Beat Pinch-Drop:
+    #   Beat 1 drops 2 outer-shoulder Miners (+/- 4.5t) + optional pinch Archers 2.0s early to cut
+    #   both shoulders; Beat 2 drops inner 2 Miners + Warden + Druids + Hogs + RC tightly in center +/- 1.8t!
+    pinch_mode = raw_rim_span > 10.0
+    shoulder_line: list[tuple[int, int]] = []
+    inner_miner_line: list[tuple[int, int]] = []
+    pinch_archers: list[tuple[int, int]] = []
+    pinch_pause_s = 0.0
+
+    if not pinch_mode:
+        raw_lo = max(lo_ax, min(ax_vals), med_ax - 4.5)
+        raw_hi = min(hi_ax, max(ax_vals), med_ax + 4.5)
+        tight_span = max(0.0, raw_hi - raw_lo)
+        if tight_span < 3.5:
+            target_axes = [med_ax - 2.0, med_ax - 0.7, med_ax + 0.7, med_ax + 2.0]
+        else:
+            clamped_vals = [float(np.clip(v, raw_lo, raw_hi)) for v in ax_vals]
+            q_axes = [float(v) for v in np.quantile(clamped_vals, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0])]
             lin_axes = [float(v) for v in np.linspace(raw_lo, raw_hi, 4)]
             target_axes = [0.55 * q + 0.45 * l for q, l in zip(q_axes, lin_axes)]
+        best_c = med_ax
+        new_main_line = [_cell_at(tax) for tax in target_axes]
+        new_center = _cell_at(best_c)
+        core_line = [_cell_at(best_c - 1.8), _cell_at(best_c + 1.8)]
+        deployed_span = max(0.0, max(target_axes) - min(target_axes))
+        miner_headstart_s = round(float(np.clip(0.85 + 0.14 * len(rim) + 0.03 * deployed_span, 0.9, 1.85)), 2)
+    else:
+        win_half = 4.5  # strict 9.0-tile max spread (100% inside Grand Warden's aura!)
+        search_lo = max(lo_ax + win_half, min(all_rim_axes) + 2.0)
+        search_hi = min(hi_ax - win_half, max(all_rim_axes) - 2.0)
+        if search_hi < search_lo:
+            cand_centers = [float(np.clip(center_ax, lo_ax + 2.0, hi_ax - 2.0))]
         else:
-            target_axes = q_axes
+            n_steps = max(3, int(round(search_hi - search_lo)) + 1)
+            cand_centers = [float(v) for v in np.linspace(search_lo, search_hi, n_steps)]
 
-    new_main_line = [
-        min(side_cells, key=lambda cell: abs(cell[axis] - tax))
-        for tax in target_axes
-    ]
-    new_center = min(side_cells, key=lambda cell: abs(cell[axis] - med_ax))
-    # Keep Hogs + Druids focused near center (+/- 2.0t) so they stay unified under Grand Warden's aura!
-    core_line = [
-        min(side_cells, key=lambda cell: abs(cell[axis] - (med_ax - 2.0))),
-        min(side_cells, key=lambda cell: abs(cell[axis] - (med_ax + 2.0))),
-    ]
-    # Dynamic Miner head-start before dropping Hogs/Druids/RC: wider/denser surviving outer rim needs
-    # 1.2..2.2s so Miners finish chewing the outer layer and enter the core synchronized with Hogs!
-    miner_headstart_s = round(float(np.clip(0.85 + 0.14 * len(rim) + 0.04 * rim_span, 0.9, 2.2)), 2)
+        best_c = center_ax
+        best_score = -1e9
+        for wc in cand_centers:
+            inside_cnt = sum(1 for v in all_rim_axes if (wc - win_half) <= v <= (wc + win_half))
+            # Count protruding outer buildings just outside the 9t window that could pull Miners sideways
+            outside_near = sum(
+                1 for v in all_rim_axes
+                if ((wc - 9.5) <= v < (wc - win_half)) or ((wc + win_half) < v <= (wc + 9.5))
+            )
+            th_pen = 0.08 * abs(wc - th_ax) if th_ax is not None else 0.0
+            center_pen = 0.04 * abs(wc - center_ax)
+            score_w = -0.45 * outside_near - th_pen - center_pen + 0.12 * min(inside_cnt, 3)
+            if score_w > best_score:
+                best_score = score_w
+                best_c = wc
+
+        sh_lo = max(lo_ax, best_c - win_half)
+        sh_hi = min(hi_ax, best_c + win_half)
+        shoulder_line = [_cell_at(sh_lo), _cell_at(sh_hi)]
+        inner_miner_line = [_cell_at(best_c - 1.8), _cell_at(best_c + 1.8)]
+        new_main_line = [shoulder_line[0], inner_miner_line[0], inner_miner_line[1], shoulder_line[1]]
+        new_center = _cell_at(best_c)
+        core_line = [_cell_at(best_c - 1.8), _cell_at(best_c + 1.8)]
+        deployed_span = max(0.0, sh_hi - sh_lo)
+        pinch_pause_s = 2.0 if raw_rim_span >= 13.5 else 1.65
+        miner_headstart_s = 1.05
+
+        # When facing a severely intact wide row (>= 13.5t), deploy up to 2 Archers on protruding outer
+        # non-defense trash buildings just outside the two shoulders to help pinch the funnel shut!
+        if raw_rim_span >= 13.5:
+            left_trash = [
+                item for item in non_def_rim
+                if (best_c - 9.2) <= item[1] < (best_c - win_half - 0.3)
+            ]
+            right_trash = [
+                item for item in non_def_rim
+                if (best_c + win_half + 0.3) < item[1] <= (best_c + 9.2)
+            ]
+            if left_trash:
+                # Pick the trash building closest to the left shoulder so it severs the sideways chain
+                lt = max(left_trash, key=lambda x: x[1])
+                pinch_archers.append(_cell_at(lt[1]))
+            if right_trash:
+                rt_b = min(right_trash, key=lambda x: x[1])
+                pinch_archers.append(_cell_at(rt_b[1]))
 
     return {
         "main_line": new_main_line,
         "core_line": core_line,
         "center": new_center,
         "retargeted": True,
-        "rim_span": round(rim_span, 1),
+        "raw_rim_span": round(raw_rim_span, 1),
+        "rim_span": round(deployed_span, 1),
+        "pinch_mode": pinch_mode,
+        "shoulder_line": shoulder_line,
+        "inner_miner_line": inner_miner_line,
+        "pinch_archers": pinch_archers,
+        "pinch_pause_s": pinch_pause_s,
         "miner_headstart_s": miner_headstart_s,
         "outer_targets": [
             {
