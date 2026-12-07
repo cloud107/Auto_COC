@@ -247,8 +247,30 @@ def _is_challenge_already_played(bgr: np.ndarray, atk_btn: tuple[int, int]) -> b
     return float(blue.mean()) >= 0.06
 
 
-def defender_issue_challenge(def_adb: list[str], layout_slot: int, chat_mode: str = "clan") -> None:
-    """Have Defender open Friendly Challenge, pick `layout_slot` (1..9), and post it to Clan/Group Chat.
+def _is_fc_dialog_open(bgr: np.ndarray) -> bool:
+    """Detect the bright green '更换阵型' button inside the main Friendly Challenge dialog."""
+    h, w = bgr.shape[:2]
+    if h < 800 or w < 1000:
+        return False
+    roi = bgr[625:705, 190:530]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    green = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 85) & (hsv[:, :, 1] >= 110) & (hsv[:, :, 2] >= 110)
+    return float(green.mean()) >= 0.25
+
+
+def _fc_layout_thumb(bgr: np.ndarray) -> np.ndarray:
+    """Extract normalized 96x64 RGB thumbnail of the '当前阵型' preview inside the FC dialog."""
+    crop = bgr[290:570, 140:580]
+    return cv2.resize(crop, (96, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+
+def defender_issue_challenge(
+    def_adb: list[str],
+    layout_slot: int,
+    chat_mode: str = "clan",
+    seen_slot_thumbs: dict[int, np.ndarray] | None = None,
+) -> None:
+    """Have Defender open Friendly Challenge, pick `layout_slot` (1..9), visually verify no duplicate, and post.
 
     Calibrated zero-drift scroll positions on 1800x1440 (9 total slots: 1..3 Home Village, 4..9 War Base):
       - Slots 1..3 (left wall, no scroll): x = 320, 800, 1280
@@ -257,40 +279,86 @@ def defender_issue_challenge(def_adb: list[str], layout_slot: int, chat_mode: st
       - Slots 7..9 (5 swipes to right wall): x = 525, 1005, 1485
     """
     _ensure_chat_open(def_adb, "DEF", chat_mode=chat_mode)
-    # Open Friendly Challenge dialog
+    # Open Friendly Challenge dialog (verify green '更换阵型' button is visible)
     fc_btn = GROUP_FC_GREEN_BTN if chat_mode == "group" else FC_GREEN_BTN
-    taps(def_adb, f"input tap {fc_btn[0]} {fc_btn[1]}")
-    time.sleep(1.4)
-    # Open layout picker
-    taps(def_adb, f"input tap {FC_CHANGE_LAYOUT_BTN[0]} {FC_CHANGE_LAYOUT_BTN[1]}")
-    time.sleep(1.4)
-    if layout_slot <= 6:
-        # COC remembers the last-selected layout scroll position when opening the picker!
-        # Always hard-anchor to the left wall first so slots 1..6 have zero drift even after slots 6..9.
-        for _ in range(4):
-            taps(def_adb, "input swipe 400 520 1400 520 250")
-            time.sleep(0.30)
-        time.sleep(0.40)
-    if layout_slot <= 3:
-        cx, cy = FC_LAYOUT_CARDS[layout_slot - 1]
-    elif layout_slot in (4, 5):
-        taps(def_adb, "input swipe 1400 520 920 520 350")
-        time.sleep(0.75)
-        cx, cy = (930, 520) if layout_slot == 4 else (1405, 520)
-    elif layout_slot == 6:
-        taps(def_adb, "input swipe 1620 520 180 520 1000")
-        time.sleep(0.80)
-        cx, cy = (575, 520)
-    else:
-        # Hard right-wall anchor for slots 7, 8, 9 (zero cumulative drift)
-        for _ in range(5):
-            taps(def_adb, "input swipe 1400 520 700 520 300")
-            time.sleep(0.35)
-        time.sleep(0.45)
-        right_cards = {7: (525, 520), 8: (1005, 520), 9: (1485, 520)}
-        cx, cy = right_cards.get(layout_slot, (1485, 520))
-    taps(def_adb, f"input tap {cx} {cy}")
-    time.sleep(1.1)
+    for _ in range(2):
+        taps(def_adb, f"input tap {fc_btn[0]} {fc_btn[1]}")
+        time.sleep(1.5)
+        bgr_dlg = _screencap_bgr(def_adb)
+        if _is_fc_dialog_open(bgr_dlg):
+            break
+
+    # Closed-loop layout selection with visual thumbnail duplicate guard (up to 3 attempts)
+    for pick_try in range(3):
+        # Open layout picker and verify FC dialog closed into the picker carousel
+        for _ in range(2):
+            taps(def_adb, f"input tap {FC_CHANGE_LAYOUT_BTN[0]} {FC_CHANGE_LAYOUT_BTN[1]}")
+            time.sleep(1.5)
+            if not _is_fc_dialog_open(_screencap_bgr(def_adb)):
+                break
+
+        if layout_slot <= 6:
+            # COC remembers the last-selected layout scroll position when opening the picker!
+            # Always hard-anchor to the left wall first so slots 1..6 have zero drift even after slots 6..9.
+            for _ in range(4):
+                taps(def_adb, "input swipe 400 520 1400 520 250")
+                time.sleep(0.32)
+            time.sleep(0.55)
+        if layout_slot <= 3:
+            cx, cy = FC_LAYOUT_CARDS[layout_slot - 1]
+        elif layout_slot in (4, 5):
+            taps(def_adb, "input swipe 1400 520 920 520 420")
+            time.sleep(0.95)
+            cx, cy = (930, 520) if layout_slot == 4 else (1405, 520)
+        elif layout_slot == 6:
+            taps(def_adb, "input swipe 1620 520 180 520 1000")
+            time.sleep(0.95)
+            cx, cy = (575, 520)
+        else:
+            # Hard right-wall anchor for slots 7, 8, 9 (zero cumulative drift)
+            for _ in range(5):
+                taps(def_adb, "input swipe 1400 520 700 520 300")
+                time.sleep(0.35)
+            time.sleep(0.60)
+            right_cards = {7: (525, 520), 8: (1005, 520), 9: (1485, 520)}
+            cx, cy = right_cards.get(layout_slot, (1485, 520))
+
+        taps(def_adb, f"input tap {cx} {cy}")
+        time.sleep(1.3)
+        bgr_after = _screencap_bgr(def_adb)
+        if not _is_fc_dialog_open(bgr_after):
+            # Tap didn't register (e.g., landed during inertia or on gap); retry tap once
+            taps(def_adb, f"input tap {cx} {cy}")
+            time.sleep(1.3)
+            bgr_after = _screencap_bgr(def_adb)
+            if not _is_fc_dialog_open(bgr_after):
+                # Back out to FC dialog and retry the whole swipe
+                taps(def_adb, "input tap 160 180")
+                time.sleep(1.1)
+                print(f"[DEF] Slot #{layout_slot} tap did not close picker (attempt {pick_try + 1}/3) -> retrying...", flush=True)
+                continue
+
+        if seen_slot_thumbs is not None:
+            thumb_now = _fc_layout_thumb(bgr_after)
+            dup_slot = None
+            dup_mad = 999.0
+            for other_slot, other_thumb in seen_slot_thumbs.items():
+                if other_slot == layout_slot:
+                    continue
+                mad = float(np.mean(np.abs(thumb_now - other_thumb)))
+                if mad < 6.5 and mad < dup_mad:
+                    dup_mad = mad
+                    dup_slot = other_slot
+            if dup_slot is not None and pick_try < 2:
+                print(
+                    f"[DEF] Visual duplicate guard: slot #{layout_slot} matched slot #{dup_slot} "
+                    f"(MAD={dup_mad:.1f}) -> retrying selection ({pick_try + 1}/3)...",
+                    flush=True,
+                )
+                continue
+            seen_slot_thumbs[layout_slot] = thumb_now
+        break
+
     # Post Friendly Challenge
     taps(def_adb, f"input tap {FC_START_BTN[0]} {FC_START_BTN[1]}")
     time.sleep(1.8)
@@ -448,10 +516,14 @@ def main() -> None:
     micro_ucb_sums = {b: 0.0 for b in range(4)}
     micro_ucb_total = 0
 
+    # Visual duplicate-layout guard per account across the batch
+    seen_thumbs_by_acc: dict[str | None, dict[int, np.ndarray]] = {}
+
     for rnd in range(1, args.rounds + 1):
         for acc in accounts:
             if acc is not None:
                 defender_switch_account(def_adb, acc)
+            acc_thumbs = seen_thumbs_by_acc.setdefault(acc, {})
             for slot in layouts:
                 ep_num += 1
                 prefix = f"acc{acc}-" if acc is not None else ""
@@ -469,7 +541,9 @@ def main() -> None:
                     try:
                         if args.defender_serial == args.attacker_serial:
                             attacker_return_home(atk_adb, templates)
-                        defender_issue_challenge(def_adb, slot, chat_mode=args.chat_mode)
+                        defender_issue_challenge(
+                            def_adb, slot, chat_mode=args.chat_mode, seen_slot_thumbs=acc_thumbs
+                        )
                         attacker_accept_challenge(atk_adb, templates, chat_mode=args.chat_mode)
                         setup_ok = True
                         break
