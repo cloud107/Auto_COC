@@ -164,13 +164,13 @@ def audit_model(name: str, model: FactorizedBattlePolicy, ds: BattleTrajectoryDa
 
 def main() -> None:
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    # Reconstruct exact held-out 15% val split (seed=42) from training pool!
+    # Reconstruct exact held-out 15% val split (seed=42) of the 5 modern TH19 + paid pro dirs (ZERO train overlap for iter15/16b/16c!)
     rl_dirs = [
         ROOT / "runs" / d
         for d in [
             "grp-th19-threat-r1-ab36", "grp-th19-threat-r2-ab36",
             "grp-cloud1-pro-r1-c18", "grp-cloud1-pro-r2-c18",
-            "grp-ab-iter14c-r1-ab18", "grp-joint-ucb-v3-ab36", "grp-v3b-rl9-flank-ab36",
+            "grp-ab-iter14c-r1-ab18",
         ]
     ]
     paths = discover_trajectories(rl_dirs)
@@ -179,11 +179,12 @@ def main() -> None:
     n_val = max(1, int(round(len(paths) * 0.15)))
     val_paths = paths[:n_val]
     val_ds = BattleTrajectoryDataset(val_paths, awr_beta=0.0, d4_augment=False, min_destruction=30)
-    print(f"Loaded {len(val_ds.episodes)} held-out AI validation episodes (seed=42, ZERO train overlap)")
+    print(f"Loaded {len(val_ds.episodes)} strictly held-out AI validation episodes (seed=42, ZERO train overlap)")
 
     for label, ckpt in [
         ("iter15 (34-dim baseline)", ROOT / "models" / "stage2-rl-iter15.pt"),
-        ("iter16 (44-dim ledger + OOF Delta-V)", ROOT / "models" / "stage2-rl-iter16.pt"),
+        ("iter16b (44-dim ai-pos=0.55)", ROOT / "models" / "stage2-rl-iter16b.pt"),
+        ("iter16c (44-dim balanced ai-pos=0.12)", ROOT / "models" / "stage2-rl-iter16c.pt"),
     ]:
         if ckpt.exists():
             m = load_model(ckpt, device)
