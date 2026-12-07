@@ -11,21 +11,36 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset, WeightedRandomSampler
 
+from battle_grid_state import LEDGER_VEC_DIM, compute_ledger_features_sequence
 from th19_threat_model import guardian_one_hot
 
 GRID_SIZE = 44
 NUM_SLOTS = 18
 GLOBAL_VEC_DIM = 24  # 2 (time, dest) + 18 (card_counts) + 4 (hero_states)
+STAGE2_VEC_DIM = 44  # 24 (S_global) + 4 (hero_hps) + 6 (threat+Guardian) + 10 (remaining-building ledger & momentum)
 # Slots whose action specifies a 44x44 map tile (deployable troops + spells incl. CC Rage 17 & Overgrowth 18;
 # excludes 0=noop, heroes 7..10 abilities, and HUD-portrait revive where a_grid[1] < 0)
 SPATIAL_ACTION_SLOTS = frozenset({1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16, 17, 18})
 
 
-def episode_return(final_destruction: int | float | None, final_stars: int | float | None) -> float:
-    """Scalar episode outcome reward R in [0.0, 1.65] for AWR weighting & Critic pretraining."""
+def outcome_flags(final_destruction: int | float | None, final_stars: int | float | None) -> tuple[float, float]:
+    """Return binary (y_3star, y_th_taken) outcome labels aligned with offline budget analysis."""
     dest = float(final_destruction) if (final_destruction is not None and final_destruction >= 0) else 0.0
     stars = int(final_stars) if (final_stars is not None and final_stars >= 0) else 0
-    return (dest / 100.0) + (0.50 if stars >= 3 else (0.15 if stars == 2 else 0.0))
+    y_3star = 1.0 if stars >= 3 else 0.0
+    y_th = 1.0 if (stars >= 2 or (stars == 1 and dest < 50.0)) else 0.0
+    return y_3star, y_th
+
+
+def episode_return(final_destruction: int | float | None, final_stars: int | float | None) -> float:
+    """TH-separated scalar episode outcome return R in [-0.25, 1.55] (cleanly separates 79% 2* from 92% 1*)."""
+    dest = float(final_destruction) if (final_destruction is not None and final_destruction >= 0) else 0.0
+    stars = int(final_stars) if (final_stars is not None and final_stars >= 0) else 0
+    y_3, y_th = outcome_flags(dest, stars)
+    r = 0.50 * (dest / 100.0) + 0.45 * y_th + 0.60 * y_3
+    if stars == 0:
+        r -= 0.25
+    return r
 
 
 def apply_d4_transform(
@@ -152,45 +167,56 @@ class BattleTrajectoryDataset(Dataset):
         raw_returns: list[float] = []
         for path in npz_paths:
             try:
-                data = np.load(path, allow_pickle=False)
-                s_sp = data["S_spatial"].astype(np.float16)  # (T, 8, 44, 44) stored in fp16 to halve host RAM
-                s_gl = data["S_global"].astype(np.float32)   # (T, 22) legacy or (T, 24) with CC spells
-                if len(s_sp) == 0:
-                    continue
-                t_len = len(s_sp)
-                if s_gl.shape[1] < GLOBAL_VEC_DIM:
-                    # Legacy 16-slot layout: [time, dest, counts(16), hero_states(4)] -> insert 2 zeros for CC slots 17..18
-                    s_gl = np.concatenate(
-                        [s_gl[:, :18], np.zeros((t_len, GLOBAL_VEC_DIM - s_gl.shape[1]), dtype=np.float32), s_gl[:, 18:]],
-                        axis=1,
-                    )
-                if "S_extra" in data:
-                    s_ex = data["S_extra"].astype(np.float16)
-                else:
-                    s_ex = np.zeros((t_len, 5, GRID_SIZE, GRID_SIZE), dtype=np.float16)
-                if "hero_hps" in data:
-                    h_hp = data["hero_hps"].astype(np.float32)
-                else:
-                    h_hp = np.zeros((t_len, 4), dtype=np.float32)
+                with np.load(path, allow_pickle=False) as data:
+                    s_sp = data["S_spatial"].astype(np.float16)  # (T, 8, 44, 44) stored in fp16 to halve host RAM
+                    s_gl = data["S_global"].astype(np.float32)   # (T, 22) legacy or (T, 24) with CC spells
+                    if len(s_sp) == 0:
+                        continue
+                    t_len = len(s_sp)
+                    if s_gl.shape[1] < GLOBAL_VEC_DIM:
+                        # Legacy 16-slot layout: [time, dest, counts(16), hero_states(4)] -> insert 2 zeros for CC slots 17..18
+                        s_gl = np.concatenate(
+                            [s_gl[:, :18], np.zeros((t_len, GLOBAL_VEC_DIM - s_gl.shape[1]), dtype=np.float32), s_gl[:, 18:]],
+                            axis=1,
+                        )
+                    if "S_extra" in data:
+                        s_ex = data["S_extra"].astype(np.float16)
+                    else:
+                        s_ex = np.zeros((t_len, 5, GRID_SIZE, GRID_SIZE), dtype=np.float16)
+                    if "hero_hps" in data:
+                        h_hp = data["hero_hps"].astype(np.float32)
+                    else:
+                        h_hp = np.zeros((t_len, 4), dtype=np.float32)
 
-                slot_mask = data["slot_mask"].astype(bool)
-                if slot_mask.shape[1] < NUM_SLOTS + 1:
-                    pad_w = (NUM_SLOTS + 1) - slot_mask.shape[1]
-                    slot_mask = np.concatenate([slot_mask, np.zeros((t_len, pad_w), dtype=bool)], axis=1)
-                grid_mask = data["grid_mask"].astype(bool)
-                a_slot = data["a_slot"].astype(np.int64)
-                a_grid = data["a_grid"].astype(np.int64)
-                if "times" in data and len(data["times"]) == t_len:
-                    times = data["times"].astype(np.float32)
-                else:
-                    times = (s_gl[:, 0] * 180.0).astype(np.float32)
-                incoming_dps = (
-                    data["incoming_dps"].astype(np.float32)
-                    if ("incoming_dps" in data and len(data["incoming_dps"]) == t_len)
-                    else None
-                )
-                dest = int(np.asarray(data["final_destruction"]).reshape(-1)[0]) if "final_destruction" in data else -1
-                stars = int(np.asarray(data["final_stars"]).reshape(-1)[0]) if "final_stars" in data else -1
+                    slot_mask = data["slot_mask"].astype(bool)
+                    if slot_mask.shape[1] < NUM_SLOTS + 1:
+                        pad_w = (NUM_SLOTS + 1) - slot_mask.shape[1]
+                        slot_mask = np.concatenate([slot_mask, np.zeros((t_len, pad_w), dtype=bool)], axis=1)
+                    grid_mask = data["grid_mask"].astype(bool)
+                    a_slot = data["a_slot"].astype(np.int64)
+                    a_grid = data["a_grid"].astype(np.int64)
+                    if "times" in data and len(data["times"]) == t_len:
+                        times = data["times"].astype(np.float32)
+                    else:
+                        times = (s_gl[:, 0] * 180.0).astype(np.float32)
+                    incoming_dps = (
+                        data["incoming_dps"].astype(np.float32)
+                        if ("incoming_dps" in data and len(data["incoming_dps"]) == t_len)
+                        else None
+                    )
+                    guardian_dps_raw = (
+                        data["guardian_dps"].astype(np.float32)
+                        if ("guardian_dps" in data and len(data["guardian_dps"]) == t_len)
+                        else None
+                    )
+                    g_name = ""
+                    if "guardian_name" in data:
+                        try:
+                            g_name = str(np.asarray(data["guardian_name"]).reshape(-1)[0])
+                        except Exception:
+                            g_name = ""
+                    dest = int(np.asarray(data["final_destruction"]).reshape(-1)[0]) if "final_destruction" in data else -1
+                    stars = int(np.asarray(data["final_stars"]).reshape(-1)[0]) if "final_stars" in data else -1
 
                 # If final_destruction wasn't read (-1) or OCR misfired (0% on a >=1-star battle), fall back to live max destruction
                 if dest < 0 or (dest == 0 and stars >= 1):
@@ -214,31 +240,37 @@ class BattleTrajectoryDataset(Dataset):
                 s_map = np.concatenate([s_sp, s_ex], axis=1)   # (T, 13, 44, 44)
                 # Build 6-dim live threat + Guardian identity vector for ALL episodes (new & legacy!):
                 # [total_dps/1200, splash_dps/1000, guardian_dps/500, is_smasher, is_log_thrower, is_longshot]
-                g_name = ""
-                if "guardian_name" in data:
+                opening_pred: dict[str, float] | None = None
+                rj_p = path.parent / "run.json"
+                if rj_p.exists():
                     try:
-                        g_name = str(np.asarray(data["guardian_name"]).reshape(-1)[0])
-                    except Exception:
-                        g_name = ""
-                if not g_name:
-                    rj_p = path.parent / "run.json"
-                    if rj_p.exists():
-                        try:
-                            rj_d = json.loads(rj_p.read_text(encoding="utf-8"))
+                        rj_d = json.loads(rj_p.read_text(encoding="utf-8"))
+                        if not g_name:
                             g_obj = rj_d.get("guardian")
                             if isinstance(g_obj, dict):
                                 g_name = str(g_obj.get("name") or "")
                             elif isinstance(g_obj, str):
                                 g_name = g_obj
-                        except Exception:
-                            pass
+                        pl_d = rj_d.get("plan") or {}
+                        if (
+                            pl_d.get("pred_dest") is not None
+                            and pl_d.get("pred_2star") is not None
+                            and pl_d.get("pred_3star") is not None
+                        ):
+                            opening_pred = {
+                                "pred_dest": float(pl_d["pred_dest"]),
+                                "pred_2star": float(pl_d["pred_2star"]),
+                                "pred_3star": float(pl_d["pred_3star"]),
+                            }
+                    except Exception:
+                        pass
                 g_sm, g_lg, g_ls = guardian_one_hot(g_name)
                 threat_vec = np.zeros((t_len, 6), dtype=np.float32)
                 if incoming_dps is not None:
                     threat_vec[:, 0] = np.clip(incoming_dps[:, 0] / 1200.0, 0.0, 2.0)
                     threat_vec[:, 1] = np.clip(incoming_dps[:, 1] / 1000.0, 0.0, 2.0)
-                if "guardian_dps" in data and len(data["guardian_dps"]) == t_len:
-                    threat_vec[:, 2] = np.clip(data["guardian_dps"].astype(np.float32) / 500.0, 0.0, 2.0)
+                if guardian_dps_raw is not None:
+                    threat_vec[:, 2] = np.clip(guardian_dps_raw / 500.0, 0.0, 2.0)
                 else:
                     # Infer active Guardian contact from Ch 9 & Ch 4 spatial overlap for existing 160 episodes!
                     g_overlap = (s_map[:, 9].astype(np.float32) * s_map[:, 4].astype(np.float32)).sum(axis=(1, 2))
@@ -248,7 +280,14 @@ class BattleTrajectoryDataset(Dataset):
                 threat_vec[:, 4] = g_lg
                 threat_vec[:, 5] = g_ls
 
-                s_vec = np.concatenate([s_gl, h_hp, threat_vec], axis=1)   # (T, 34)
+                # Zero-recollection 10-dim Remaining-Building Ledger & Force Momentum vector (matches live bit-for-bit)
+                ledger_vec = compute_ledger_features_sequence(
+                    s_sp, s_ex, s_gl, times, incoming_dps, a_slot=a_slot
+                )
+                del s_sp, s_ex
+                y_3star, y_th = outcome_flags(dest_eff, stars if stars >= 0 else None)
+
+                s_vec = np.concatenate([s_gl, h_hp, threat_vec, ledger_vec], axis=1)   # (T, 44)
                 ep_idx = len(self.episodes)
                 self.episodes.append({
                     "path": str(path),
@@ -260,9 +299,12 @@ class BattleTrajectoryDataset(Dataset):
                     "a_grid": a_grid,
                     "times": times,
                     "incoming_dps": incoming_dps,
+                    "opening_pred": opening_pred,
                     "ret": ret,
                     "dest": dest_eff,
                     "stars": stars,
+                    "y_3star": y_3star,
+                    "y_th": y_th,
                     "awr_weight": 1.0,
                 })
                 raw_returns.append(ret)
@@ -334,6 +376,8 @@ class BattleTrajectoryDataset(Dataset):
                 float(ep["bad_grid_mask"][step_i]) if "bad_grid_mask" in ep else 0.0, dtype=torch.float32
             ),
             "is_expert": torch.tensor(1.0 if ep.get("is_expert", False) else 0.0, dtype=torch.float32),
+            "y_3star": torch.tensor(float(ep.get("y_3star", 0.0)), dtype=torch.float32),
+            "y_th": torch.tensor(float(ep.get("y_th", 0.0)), dtype=torch.float32),
         }
 
     def make_balanced_sampler(

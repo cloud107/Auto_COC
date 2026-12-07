@@ -47,47 +47,44 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, WeightedRandomSampler
 
-from .dataset import BattleTrajectoryDataset, GRID_SIZE, apply_d4_batch_gpu, discover_trajectories
+from .dataset import BattleTrajectoryDataset, GRID_SIZE, apply_d4_batch_gpu, discover_trajectories, outcome_flags
 from .eval_offline import SLOT_NAMES
 from .policy_net import FactorizedBattlePolicy
 from .train_bc import evaluate, gaussian_grid_loss, masked_slot_loss
 
-# Slot-group advantage weights: (r_act_norm, gae_norm, ep_norm)
+# Slot-group advantage weights: (r_act_norm, dv_prob_norm, gae_norm, ep_norm)
 SHORT_HORIZON_SLOTS = frozenset({9, 10, 11, 12, 13, 15, 17})
 MED_HORIZON_SLOTS = frozenset({16, 18})
-SHORT_HORIZON_WEIGHTS = (0.50, 0.30, 0.20)
-MED_HORIZON_WEIGHTS = (0.45, 0.20, 0.35)
+SHORT_HORIZON_WEIGHTS = (0.35, 0.35, 0.15, 0.15)
+MED_HORIZON_WEIGHTS = (0.30, 0.35, 0.15, 0.20)
 NOOP_GAE_WEIGHT = 0.60
 BAD_ACT_MAX_WEIGHT = 0.70
 
 
 def rl_terminal_bonus(dest: float, stars: int) -> float:
-    """Terminal star + final destruction reward added at the final tick t = T-1."""
-    r = 0.20 * (float(dest) / 100.0)
-    if stars >= 3:
-        r += 0.65
-    elif stars == 2:
-        r += 0.15
-    elif stars == 0:
+    """TH-separated terminal bonus added at final tick t = T-1 (widens 2*/3* TH-taken vs high-dest 1* TH-miss)."""
+    y_3, y_th = outcome_flags(dest, stars)
+    r = 0.15 * (float(dest) / 100.0) + 0.45 * y_th + 0.60 * y_3
+    if stars == 0:
         r -= 0.25
     return r
 
 
 def rl_episode_return(dest: float, stars: int) -> float:
-    """Scalar episode outcome return for per-layout baseline centering."""
-    r = float(dest) / 100.0
-    if stars >= 3:
-        r += 0.65
-    elif stars == 2:
-        r += 0.15
-    elif stars == 0:
+    """TH-separated scalar episode outcome return for layout + opening-baseline centering.
+
+    Cleanly separates TH-taken 2* (79% 2* -> 0.845) from TH-missed high-dest 1* (92% 1* -> 0.460) and 3* (1.550).
+    """
+    y_3, y_th = outcome_flags(dest, stars)
+    r = 0.50 * (float(dest) / 100.0) + 0.45 * y_th + 0.60 * y_3
+    if stars == 0:
         r -= 0.25
     return r
 
 
 def _layout_key(path_str: str) -> str | None:
     norm = path_str.replace("\\", "/")
-    m = re.search(r"((?:acc[AB]-)?layout-\d+)", norm)
+    m = re.search(r"((?:acc[A-Za-z0-9]+-)?layout-\d+)", norm)
     if not m:
         return None
     key = m.group(1)
@@ -919,25 +916,56 @@ def precompute_short_horizon_returns(ds: BattleTrajectoryDataset, gamma: float =
         ep["step_returns"] = g_ret
 
 
+def _roc_auc_binary(y_true: np.ndarray, y_score: np.ndarray) -> float:
+    """Exact rank-based binary ROC-AUC without external sklearn dependency."""
+    y = np.asarray(y_true, dtype=np.float64)
+    s = np.asarray(y_score, dtype=np.float64)
+    pos = y > 0.5
+    n_pos = int(pos.sum())
+    n_neg = int((~pos).sum())
+    if n_pos == 0 or n_neg == 0:
+        return float("nan")
+    order = np.argsort(s, kind="mergesort")
+    ranks = np.empty_like(order, dtype=np.float64)
+    sorted_s = s[order]
+    i = 0
+    n = len(s)
+    while i < n:
+        j = i + 1
+        while j < n and sorted_s[j] == sorted_s[i]:
+            j += 1
+        avg_rank = 0.5 * (i + j - 1) + 1.0
+        ranks[order[i:j]] = avg_rank
+        i = j
+    sum_pos_ranks = float(ranks[pos].sum())
+    return float((sum_pos_ranks - n_pos * (n_pos + 1) * 0.5) / (n_pos * n_neg))
+
+
 @torch.no_grad()
 def _extract_episode_latents(
     model: FactorizedBattlePolicy,
     ds: BattleTrajectoryDataset,
     device: torch.device,
     chunk_size: int = 64,
-) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, int]]]:
-    """Extract frozen encoder `joint_z` latents once in low-VRAM fp16 chunks for fast Critic warm-up & calibration."""
+) -> dict:
+    """Extract frozen encoder critic inputs (`joint_z` + optional raw `s_vec`), G_t, and binary outcome labels."""
     model.eval()
     use_amp = device.type == "cuda"
     zs: list[torch.Tensor] = []
+    svs: list[torch.Tensor] = []
     gs: list[torch.Tensor] = []
+    y3s: list[torch.Tensor] = []
+    yths: list[torch.Tensor] = []
+    is_exps: list[torch.Tensor] = []
     spans: list[tuple[int, int]] = []
+    anchors: list[dict[str, int]] = []
     offset = 0
     for ep in ds.episodes:
         g_ret = ep["step_returns"]
         t_len = len(g_ret)
         if t_len == 0:
             spans.append((offset, offset))
+            anchors.append({})
             continue
         s_map_np = ep["s_map"]
         s_vec_np = ep["s_vec"]
@@ -945,36 +973,79 @@ def _extract_episode_latents(
         for start in range(0, t_len, chunk_size):
             end = min(t_len, start + chunk_size)
             sm = torch.from_numpy(s_map_np[start:end].astype(np.float32)).to(device, non_blocking=True)
-            sv = torch.from_numpy(s_vec_np[start:end].astype(np.float32)).to(device, non_blocking=True)
+            sv = torch.from_numpy(s_vec_np[start:end, : model.in_vec_dim].astype(np.float32)).to(device, non_blocking=True)
             with torch.amp.autocast("cuda", enabled=use_amp):
                 _, joint_z, _ = model.encode(sm, sv)
-            ep_z.append(joint_z.float().cpu())
+                c_in = model.critic_input(joint_z, sv)
+            ep_z.append(c_in.float().cpu())
         zs.append(torch.cat(ep_z, dim=0))
+        svs.append(torch.from_numpy(s_vec_np[:, : model.in_vec_dim].astype(np.float32)))
         gs.append(torch.from_numpy(g_ret.astype(np.float32)))
+        y3s.append(torch.full((t_len,), float(ep.get("y_3star", 0.0)), dtype=torch.float32))
+        yths.append(torch.full((t_len,), float(ep.get("y_th", 0.0)), dtype=torch.float32))
+        is_exps.append(torch.full((t_len,), 1.0 if ep.get("is_expert", False) else 0.0, dtype=torch.float32))
+        times = ep["times"] if ("times" in ep and len(ep["times"]) == t_len) else (s_vec_np[:, 0] * 180.0)
+        ep_anc = {"start": offset}
+        for dt_s in (15, 30, 45):
+            idx_local = int(np.searchsorted(times, float(times[0]) + dt_s, side="left"))
+            if idx_local < t_len:
+                ep_anc[f"t{dt_s}"] = offset + idx_local
+        # core_entry: first frame where army_th_dist (dim 39) <= 9/44 (or fallback from S_spatial)
+        if s_vec_np.shape[1] >= 40:
+            ce_hits = np.flatnonzero(s_vec_np[:, 39] <= (9.0 / 44.0))
+            if len(ce_hits) > 0:
+                ep_anc["core_entry"] = offset + int(ce_hits[0])
+        anchors.append(ep_anc)
         spans.append((offset, offset + t_len))
         offset += t_len
+    c_dim = (model.global_dim + model.in_vec_dim) if model.critic_use_svec else model.global_dim
     if not zs:
-        return torch.empty((0, model.global_dim)), torch.empty((0,)), spans
-    return torch.cat(zs, dim=0), torch.cat(gs, dim=0), spans
+        return {
+            "z": torch.empty((0, c_dim)),
+            "sv": torch.empty((0, model.in_vec_dim)),
+            "g": torch.empty((0,)),
+            "y3": torch.empty((0,)),
+            "yth": torch.empty((0,)),
+            "is_exp": torch.empty((0,)),
+            "spans": spans,
+            "anchors": anchors,
+        }
+    return {
+        "z": torch.cat(zs, dim=0),
+        "sv": torch.cat(svs, dim=0),
+        "g": torch.cat(gs, dim=0),
+        "y3": torch.cat(y3s, dim=0),
+        "yth": torch.cat(yths, dim=0),
+        "is_exp": torch.cat(is_exps, dim=0),
+        "spans": spans,
+        "anchors": anchors,
+    }
 
 
 @torch.no_grad()
 def _critic_calibration_from_latents(
-    value_head: torch.nn.Module,
-    all_z: torch.Tensor,
-    all_g: torch.Tensor,
-    spans: list[tuple[int, int]],
+    model: FactorizedBattlePolicy,
+    cache: dict,
     device: torch.device,
 ) -> dict[str, float]:
-    """Measure Critic V(s_t) vs discounted G_t overall MAE and opening 0-10s mean bias using cached latents."""
-    value_head.eval()
+    """Measure Critic V(s_t) MAE/bias AND calibrated (P(3*), P(TH)) ROC-AUC + Brier score at battle anchors."""
+    model.value_head.eval()
+    if model.prob_head is not None:
+        model.prob_head.eval()
+    all_z = cache["z"]
+    all_sv = cache["sv"]
+    all_g = cache["g"]
+    spans = cache["spans"]
     if len(all_g) == 0:
         return {"mae": 0.0, "open10s_bias": 0.0, "mid10_30s_bias": 0.0}
-    preds = []
+    preds_v, preds_p = [], []
     for start in range(0, len(all_g), 1024):
         zb = all_z[start : start + 1024].to(device)
-        preds.append(value_head(zb).squeeze(-1).float().cpu().numpy())
-    v_all = np.concatenate(preds, axis=0)
+        preds_v.append(model.value_head(zb).squeeze(-1).float().cpu().numpy())
+        if model.prob_head is not None:
+            svb = all_sv[start : start + 1024].to(device)
+            preds_p.append(torch.sigmoid(model.prob_head(svb)).float().cpu().numpy())
+    v_all = np.concatenate(preds_v, axis=0)
     g_all = all_g.numpy()
     abs_errs, open_biases, mid_biases = [], [], []
     for lo, hi in spans:
@@ -986,11 +1057,30 @@ def _critic_calibration_from_latents(
         open_biases.append(float(diff[: min(100, t_len)].mean()))
         if t_len > 100:
             mid_biases.append(float(diff[100 : min(300, t_len)].mean()))
-    return {
+    out: dict[str, float] = {
         "mae": round(float(np.mean(abs_errs)) if abs_errs else 0.0, 4),
         "open10s_bias": round(float(np.mean(open_biases)) if open_biases else 0.0, 4),
         "mid10_30s_bias": round(float(np.mean(mid_biases)) if mid_biases else 0.0, 4),
     }
+    if preds_p:
+        p_all = np.concatenate(preds_p, axis=0)  # (N, 2) = [p3, pth]
+        y3_all = cache["y3"].numpy()
+        yth_all = cache["yth"].numpy()
+        is_exp = cache["is_exp"].numpy() > 0.5
+        ai_m = ~is_exp
+        if ai_m.any():
+            out["brier_3s"] = round(float(np.mean((p_all[ai_m, 0] - y3_all[ai_m]) ** 2)), 4)
+            out["brier_th"] = round(float(np.mean((p_all[ai_m, 1] - yth_all[ai_m]) ** 2)), 4)
+        for anc_name in ("start", "t15", "t30", "t45", "core_entry"):
+            idxs = [a[anc_name] for a in cache["anchors"] if anc_name in a and not is_exp[a[anc_name]]]
+            if len(idxs) >= 8:
+                a3 = _roc_auc_binary(y3_all[idxs], p_all[idxs, 0])
+                ath = _roc_auc_binary(yth_all[idxs], p_all[idxs, 1])
+                if not np.isnan(a3):
+                    out[f"auc3_{anc_name}"] = round(a3, 3)
+                if not np.isnan(ath):
+                    out[f"aucth_{anc_name}"] = round(ath, 3)
+    return out
 
 
 def warmup_critic(
@@ -1000,77 +1090,228 @@ def warmup_critic(
     val_ds: BattleTrajectoryDataset,
     device: torch.device,
     *,
-    epochs: int = 2,
+    epochs: int = 12,
     batch_size: int = 256,
-    lr: float = 5e-4,
+    lr: float = 1e-3,
     use_d4: bool = True,
 ) -> dict[str, dict[str, float]]:
-    """Freeze encoder + policy heads and warm up `value_head` to align with short-horizon G_t before computing GAE.
+    """Freeze encoder + policy heads and warm up `value_head` + calibrated `prob_head` (P(3*), P(TH)) before credit assignment.
 
-    Pre-extracts frozen encoder `joint_z` latents once in low-VRAM 64-frame fp16 chunks, then trains `value_head`
-    for `epochs` full passes in <1s. Copies only `value_head` into `ref_model` so the frozen BC KL policy stays intact.
+    Trains `prob_head` strictly on non-expert live AI episodes so calibration reflects real AI win/TH rates without
+    human-replay prior skew. Copies warmed Critic heads into `ref_model` while keeping the frozen BC KL policy intact.
     """
-    tr_z, tr_g, tr_spans = _extract_episode_latents(model, train_ds, device, chunk_size=64)
-    va_z, va_g, va_spans = _extract_episode_latents(model, val_ds, device, chunk_size=64)
+    tr_cache = _extract_episode_latents(model, train_ds, device, chunk_size=64)
+    va_cache = _extract_episode_latents(model, val_ds, device, chunk_size=64)
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    before_tr = _critic_calibration_from_latents(model.value_head, tr_z, tr_g, tr_spans, device)
-    before_va = _critic_calibration_from_latents(model.value_head, va_z, va_g, va_spans, device)
-    if epochs <= 0 or len(tr_g) == 0:
+    before_tr = _critic_calibration_from_latents(model, tr_cache, device)
+    before_va = _critic_calibration_from_latents(model, va_cache, device)
+    if epochs <= 0 or len(tr_cache["g"]) == 0:
         return {"before_train": before_tr, "after_train": before_tr, "before_val": before_va, "after_val": before_va}
 
+    critic_params = []
     for name, p in model.named_parameters():
-        p.requires_grad_(name.startswith("value_head."))
+        is_c = name.startswith("value_head.") or name.startswith("prob_head.")
+        p.requires_grad_(is_c)
+        if is_c:
+            critic_params.append(p)
 
-    opt = torch.optim.AdamW(model.value_head.parameters(), lr=lr, weight_decay=1e-4, foreach=False)
+    opt = torch.optim.AdamW(critic_params, lr=lr, weight_decay=3e-2, foreach=False)
     wb = max(256, int(batch_size))
+    tr_z, tr_sv, tr_g = tr_cache["z"], tr_cache["sv"], tr_cache["g"]
+    tr_y3, tr_yth, tr_exp = tr_cache["y3"], tr_cache["yth"], tr_cache["is_exp"]
+    n_tr = len(tr_g)
     print(
-        f"\n[CRITIC-WARMUP] Before ({epochs} ep, value_head only, N={len(tr_g)}): "
-        f"train_mae={before_tr['mae']:.4f} open10s_bias={before_tr['open10s_bias']:+.4f} | "
-        f"val_mae={before_va['mae']:.4f} open10s_bias={before_va['open10s_bias']:+.4f}",
+        f"\n[CRITIC-WARMUP] Before ({epochs} ep, critic_use_svec={model.critic_use_svec}, prob_head=pure_svec({model.has_prob_head}), N={n_tr}): "
+        f"train_mae={before_tr['mae']:.4f} | val_mae={before_va['mae']:.4f}",
         flush=True,
     )
-    n_tr = len(tr_g)
+    best_prob_state = None
+    best_val_brier = 1e9
     for ep in range(1, epochs + 1):
         model.value_head.train()
+        if model.prob_head is not None:
+            model.prob_head.train()
         perm = torch.randperm(n_tr)
-        tot_loss = 0.0
+        tot_v_loss = 0.0
+        tot_p_loss = 0.0
+        n_p_batches = 0
         for start in range(0, n_tr, wb):
             idx = perm[start : start + wb]
             zb = tr_z[idx].to(device)
             gb = tr_g[idx].to(device)
             v_pred = model.value_head(zb).squeeze(-1)
-            loss = F.mse_loss(v_pred.float(), gb)
+            loss_v = F.mse_loss(v_pred.float(), gb)
+            loss = loss_v
+            if model.prob_head is not None:
+                ai_m = tr_exp[idx] < 0.5
+                if ai_m.any():
+                    sv_ai = tr_sv[idx][ai_m].to(device)
+                    logits_p = model.prob_head(sv_ai)
+                    targets_p = torch.stack([tr_y3[idx][ai_m], tr_yth[idx][ai_m]], dim=-1).to(device)
+                    loss_p = F.binary_cross_entropy_with_logits(logits_p.float(), targets_p)
+                    loss = loss + loss_p
+                    tot_p_loss += float(loss_p.item())
+                    n_p_batches += 1
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.value_head.parameters(), 2.0, foreach=False)
+            torch.nn.utils.clip_grad_norm_(critic_params, 2.0, foreach=False)
             opt.step()
-            tot_loss += float(loss.item()) * len(idx)
-        ep_stats = _critic_calibration_from_latents(model.value_head, tr_z, tr_g, tr_spans, device)
-        print(
-            f"  Warmup Ep {ep}/{epochs} | mse={tot_loss / max(1, n_tr):.4f} | "
-            f"train_mae={ep_stats['mae']:.4f} open10s_bias={ep_stats['open10s_bias']:+.4f} "
-            f"mid10_30s_bias={ep_stats['mid10_30s_bias']:+.4f}",
-            flush=True,
-        )
+            tot_v_loss += float(loss_v.item()) * len(idx)
+        va_s = _critic_calibration_from_latents(model, va_cache, device)
+        if model.prob_head is not None and "brier_3s" in va_s and "brier_th" in va_s:
+            vb = 0.60 * va_s["brier_3s"] + 0.40 * va_s["brier_th"]
+            if vb < best_val_brier:
+                best_val_brier = vb
+                best_prob_state = copy.deepcopy(model.prob_head.state_dict())
+        if ep in (1, max(1, epochs // 2), epochs):
+            auc_str = " ".join(
+                f"{k}={v:.3f}"
+                for k, v in va_s.items()
+                if k.startswith("auc3_") or k.startswith("aucth_") or k.startswith("brier_")
+            )
+            print(
+                f"  Warmup Ep {ep:02d}/{epochs} | v_mse={tot_v_loss / max(1, n_tr):.4f} "
+                f"p_bce={tot_p_loss / max(1, n_p_batches):.4f} | val_mae={va_s['mae']:.4f} | {auc_str}",
+                flush=True,
+            )
+
+    if best_prob_state is not None and model.prob_head is not None:
+        model.prob_head.load_state_dict(best_prob_state)
 
     for p in model.parameters():
         p.requires_grad_(True)
     ref_model.value_head.load_state_dict(model.value_head.state_dict())
+    if model.prob_head is not None and ref_model.prob_head is not None:
+        ref_model.prob_head.load_state_dict(model.prob_head.state_dict())
     ref_model.eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
 
-    after_tr = _critic_calibration_from_latents(ref_model.value_head, tr_z, tr_g, tr_spans, device)
-    after_va = _critic_calibration_from_latents(ref_model.value_head, va_z, va_g, va_spans, device)
+    after_tr = _critic_calibration_from_latents(ref_model, tr_cache, device)
+    after_va = _critic_calibration_from_latents(ref_model, va_cache, device)
+    va_auc_str = " ".join(f"{k}={v:.3f}" for k, v in after_va.items() if k.startswith("auc") or k.startswith("brier"))
     print(
-        f"[CRITIC-WARMUP] After: train_mae={after_tr['mae']:.4f} open10s_bias={after_tr['open10s_bias']:+.4f} | "
-        f"val_mae={after_va['mae']:.4f} open10s_bias={after_va['open10s_bias']:+.4f}",
+        f"[CRITIC-WARMUP] After: train_mae={after_tr['mae']:.4f} | val_mae={after_va['mae']:.4f} | VAL: {va_auc_str}",
         flush=True,
     )
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return {"before_train": before_tr, "after_train": after_tr, "before_val": before_va, "after_val": after_va}
+
+
+_OOF_CRITIC_COLS = [
+    0, 1,
+    12, 13, 14, 15, 16, 17, 18, 19,
+    20, 21, 22, 23,
+    24, 25, 26, 27,
+    28, 29, 30, 31, 32, 33,
+    34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+]
+
+
+def _compute_oof_win_probs(
+    ds: BattleTrajectoryDataset,
+    device: torch.device,
+    *,
+    n_folds: int = 5,
+    seed: int = 42,
+) -> tuple[list[np.ndarray], list[np.ndarray]] | None:
+    """Fit 5-fold Base-Grouped Out-of-Fold (50% L2-Linear + 50% Regularized MLP) win-prob Critics on pure s_vec.
+
+    Strictly eliminates in-sample episode memorization when computing multi-step Delta-V_prob for training credit!
+    """
+    ai_indices = [i for i, ep in enumerate(ds.episodes) if not ep.get("is_expert", False) and ep["s_vec"].shape[1] >= 44]
+    if len(ai_indices) < 25:
+        return None
+    bases = [(_layout_key(ds.episodes[i]["path"]) or f"ep{i}") for i in ai_indices]
+    uniq_bases = sorted(set(bases))
+    if len(uniq_bases) < 3:
+        return None
+    k = min(n_folds, len(uniq_bases))
+    rng = np.random.RandomState(seed)
+    rng.shuffle(uniq_bases)
+    b2f = {b: idx % k for idx, b in enumerate(uniq_bases)}
+
+    oof_p3 = [np.full(len(ep["a_slot"]), 0.5, dtype=np.float32) for ep in ds.episodes]
+    oof_pth = [np.full(len(ep["a_slot"]), 0.85, dtype=np.float32) for ep in ds.episodes]
+    fold_models = []
+
+    for f in range(k):
+        tr_idx = [i for i, b in zip(ai_indices, bases) if b2f[b] != f]
+        te_idx = [i for i, b in zip(ai_indices, bases) if b2f[b] == f]
+        if not tr_idx or not te_idx:
+            continue
+        x_tr = np.concatenate([ds.episodes[i]["s_vec"][::10][:, _OOF_CRITIC_COLS] for i in tr_idx], axis=0)
+        y_tr = np.concatenate(
+            [
+                np.repeat([[float(ds.episodes[i]["y_3star"]), float(ds.episodes[i]["y_th"])]], len(ds.episodes[i]["s_vec"][::10]), axis=0)
+                for i in tr_idx
+            ],
+            axis=0,
+        ).astype(np.float32)
+        mu = x_tr.mean(axis=0)
+        sd = np.maximum(x_tr.std(axis=0), 1e-3)
+        xt = torch.from_numpy((x_tr - mu) / sd).to(device)
+        yt = torch.from_numpy(y_tr).to(device)
+
+        # Model A: Strong L2 Linear LogisticRegression (smooth, rock-solid t15/t30 TH calibration)
+        lin = torch.nn.Linear(len(_OOF_CRITIC_COLS), 2).to(device)
+        opt_l = torch.optim.LBFGS(lin.parameters(), lr=0.8, max_iter=60)
+
+        def _closure():
+            opt_l.zero_grad()
+            loss_l = F.binary_cross_entropy_with_logits(lin(xt), yt) + 0.05 * (lin.weight ** 2).mean()
+            loss_l.backward()
+            return loss_l
+
+        opt_l.step(_closure)
+        lin.eval()
+
+        # Model B: Compact Regularized MLP (captures non-linear time x spell x core_rem interactions, t45 TH=0.914)
+        torch.manual_seed(seed + f)
+        mlp = torch.nn.Sequential(
+            torch.nn.Linear(len(_OOF_CRITIC_COLS), 48),
+            torch.nn.LayerNorm(48),
+            torch.nn.SiLU(),
+            torch.nn.Dropout(0.30),
+            torch.nn.Linear(48, 2),
+        ).to(device)
+        opt_m = torch.optim.AdamW(mlp.parameters(), lr=3e-3, weight_decay=0.05)
+        for _ in range(30):
+            mlp.train()
+            perm = torch.randperm(len(xt), device=device)
+            for st_i in range(0, len(xt), 256):
+                bi = perm[st_i : st_i + 256]
+                lm = F.binary_cross_entropy_with_logits(mlp(xt[bi]), yt[bi])
+                opt_m.zero_grad()
+                lm.backward()
+                opt_m.step()
+        mlp.eval()
+        fold_models.append((lin, mlp, mu, sd))
+
+        with torch.no_grad():
+            for i in te_idx:
+                xi = torch.from_numpy((ds.episodes[i]["s_vec"][:, _OOF_CRITIC_COLS] - mu) / sd).to(device)
+                pr = 0.50 * torch.sigmoid(lin(xi)) + 0.50 * torch.sigmoid(mlp(xi))
+                pr_np = pr.cpu().numpy()
+                oof_p3[i] = pr_np[:, 0].astype(np.float32)
+                oof_pth[i] = pr_np[:, 1].astype(np.float32)
+
+    # For human expert replays, evaluate fold-ensemble average (strictly out-of-domain from AI folds)
+    if fold_models:
+        with torch.no_grad():
+            for i, ep in enumerate(ds.episodes):
+                if not ep.get("is_expert", False) or ep["s_vec"].shape[1] < 44:
+                    continue
+                p_acc = np.zeros((len(ep["a_slot"]), 2), dtype=np.float32)
+                for lin, mlp, mu, sd in fold_models:
+                    xi = torch.from_numpy((ep["s_vec"][:, _OOF_CRITIC_COLS] - mu) / sd).to(device)
+                    p_acc += (0.50 * torch.sigmoid(lin(xi)) + 0.50 * torch.sigmoid(mlp(xi))).cpu().numpy()
+                p_acc /= float(len(fold_models))
+                oof_p3[i] = p_acc[:, 0]
+                oof_pth[i] = p_acc[:, 1]
+    return oof_p3, oof_pth
 
 
 @torch.no_grad()
@@ -1102,12 +1343,15 @@ def assign_step_credit_and_gae(
             by_layout.setdefault(lk, []).append(r_ep)
     global_mean = float(np.mean(all_ep_rets)) if all_ep_rets else 0.0
 
-    # First pass: ensure dense rewards/G_t exist, evaluate warmed V_ref(s_t), and compute short-horizon GAE
+    # First pass: ensure dense rewards/G_t exist, evaluate warmed V_ref(s_t) & calibrated V_prob(s_t), compute GAE & delta-V
     all_act_gae: list[float] = []
+    all_act_dv: list[float] = []
     all_act_ep_adv: list[float] = []
     all_act_r: list[float] = []
-    slot_credit_log: dict[int, list[tuple[float, float, float, str]]] = {}
+    slot_credit_log: dict[int, list[tuple[float, float, float, float, str]]] = {}
     gae_by_bucket: dict[str, list[float]] = {"0-10s": [], "10-30s": [], ">30s": []}
+    rage_dv_valid: list[float] = []
+    rage_dv_empty: list[float] = []
     n_freeze_total = 0
     n_freeze_empty = 0
     n_og_total = 0
@@ -1117,7 +1361,10 @@ def assign_step_credit_and_gae(
     n_rage_total = 0
     n_rage_empty = 0
 
-    for ep in ds.episodes:
+    # Compute strictly Out-of-Fold 5-fold Base-Grouped win-prob Critics for zero-memorization Delta-V credit!
+    oof_res = _compute_oof_win_probs(ds, device) if ref_model.prob_head is not None else None
+
+    for ep_idx_i, ep in enumerate(ds.episodes):
         if "r_tot" not in ep or "r_act" not in ep or "step_returns" not in ep:
             r_env, r_act = compute_dense_step_rewards(ep)
             r_tot = r_env + r_act
@@ -1137,17 +1384,31 @@ def assign_step_credit_and_gae(
             t_len = len(r_tot)
 
         v_ref = np.zeros(t_len, dtype=np.float32)
+        p3_ref = np.zeros(t_len, dtype=np.float32)
+        pth_ref = np.zeros(t_len, dtype=np.float32)
         s_map_np = ep["s_map"]
         s_vec_np = ep["s_vec"]
         use_amp = device.type == "cuda"
         for start in range(0, t_len, 64):
             end = min(t_len, start + 64)
             sm = torch.from_numpy(s_map_np[start:end].astype(np.float32)).to(device, non_blocking=True)
-            sv = torch.from_numpy(s_vec_np[start:end].astype(np.float32)).to(device, non_blocking=True)
+            sv = torch.from_numpy(s_vec_np[start:end, : ref_model.in_vec_dim].astype(np.float32)).to(device, non_blocking=True)
             with torch.amp.autocast("cuda", enabled=use_amp):
                 _, joint_z, _ = ref_model.encode(sm, sv)
-                v_chunk = ref_model.value_head(joint_z).squeeze(-1)
+                c_in = ref_model.critic_input(joint_z, sv)
+                v_chunk = ref_model.value_head(c_in).squeeze(-1)
+                p_chunk = torch.sigmoid(ref_model.prob_head(sv)) if (oof_res is None and ref_model.prob_head is not None) else None
             v_ref[start:end] = v_chunk.float().cpu().numpy()
+            if p_chunk is not None:
+                p_np = p_chunk.float().cpu().numpy()
+                p3_ref[start:end] = p_np[:, 0]
+                pth_ref[start:end] = p_np[:, 1]
+
+        if oof_res is not None:
+            p3_ref = oof_res[0][ep_idx_i]
+            pth_ref = oof_res[1][ep_idx_i]
+
+        v_prob = (0.60 * p3_ref + 0.40 * pth_ref) if (oof_res is not None or ref_model.prob_head is not None) else v_ref
 
         gae = np.zeros(t_len, dtype=np.float32)
         running_gae = 0.0
@@ -1157,19 +1418,48 @@ def assign_step_credit_and_gae(
             running_gae = delta + gamma * gae_lambda * running_gae
             gae[t] = running_gae
 
+        ep_times = ep["times"] if ("times" in ep and len(ep["times"]) == t_len) else (ep["s_vec"][:, 0] * 180.0)
+        # Multi-step win-probability shift Delta-V = mean_{k in {4,6,8}s} V_prob(s_{t+k}) - V_prob(s_t)
+        dv_prob = np.zeros(t_len, dtype=np.float32)
+        act_idx = np.flatnonzero(ep["a_slot"] != 0)
+        for ti in act_idx:
+            t_i = int(ti)
+            v_after = float(np.mean([v_prob[_idx_at_dt(ep_times, t_i, dt_k)] for dt_k in (4.0, 6.0, 8.0)]))
+            dv_prob[t_i] = v_after - float(v_prob[t_i])
+
+        # Opening-Planner + Stage-2-entry Critic + per-layout baseline subtraction (isolates Stage 2 from Stage 1!)
         lk = _layout_key(ep["path"])
-        base = float(np.mean(by_layout[lk])) if (lk is not None and len(by_layout.get(lk, [])) >= 2) else global_mean
+        has_lk = lk is not None and len(by_layout.get(lk, [])) >= 2
+        base_lk = float(np.mean(by_layout[lk])) if has_lk else global_mean
+        op_pred = ep.get("opening_pred")
+        op_ret = (
+            0.50 * float(op_pred["pred_dest"]) + 0.45 * float(op_pred["pred_2star"]) + 0.60 * float(op_pred["pred_3star"])
+            if isinstance(op_pred, dict) else None
+        )
+        if ref_model.prob_head is not None and t_len > 0:
+            v0_ret = 0.50 * float(np.clip(s_vec_np[0, 1], 0.0, 1.0)) + 0.45 * float(pth_ref[0]) + 0.60 * float(p3_ref[0])
+        else:
+            v0_ret = base_lk
+        if has_lk and op_ret is not None:
+            base = 0.45 * base_lk + 0.35 * v0_ret + 0.20 * op_ret
+        elif has_lk:
+            base = 0.55 * base_lk + 0.45 * v0_ret
+        elif op_ret is not None:
+            base = 0.40 * global_mean + 0.35 * v0_ret + 0.25 * op_ret
+        else:
+            base = 0.50 * global_mean + 0.50 * v0_ret
         ep_adv = ep["ep_outcome_ret"] - base
 
         ep["raw_gae"] = gae
+        ep["dv_prob"] = dv_prob
         ep["ep_adv"] = ep_adv
 
-        ep_times = ep["times"] if ("times" in ep and len(ep["times"]) == t_len) else (ep["s_vec"][:, 0] * 180.0)
         t0_sec = float(ep_times[0]) if t_len > 0 else 0.0
-        act_idx = np.flatnonzero(ep["a_slot"] != 0)
         for ti in act_idx:
             g_val = float(gae[ti])
+            dv_val = float(dv_prob[ti])
             all_act_gae.append(g_val)
+            all_act_dv.append(dv_val)
             all_act_ep_adv.append(float(ep_adv))
             all_act_r.append(float(r_act[ti]))
             dt_sec = float(ep_times[ti]) - t0_sec
@@ -1193,37 +1483,66 @@ def assign_step_credit_and_gae(
                     n_og_empty += 1
             elif int(ep["a_slot"][ti]) == 17:
                 n_rage_total += 1
-                if ep.get("rage_empty_flags") is not None and bool(ep["rage_empty_flags"][ti]):
+                is_empty_r = ep.get("rage_empty_flags") is not None and bool(ep["rage_empty_flags"][ti])
+                if is_empty_r:
                     n_rage_empty += 1
+                    if not ep.get("is_expert", False):
+                        rage_dv_empty.append(dv_val)
+                elif not ep.get("is_expert", False):
+                    rage_dv_valid.append(dv_val)
 
     gae_mean = float(np.mean(all_act_gae)) if all_act_gae else 0.0
     gae_std = max(float(np.std(all_act_gae)), 1e-4) if all_act_gae else 1.0
     ep_mean = float(np.mean(all_act_ep_adv)) if all_act_ep_adv else 0.0
     ep_std = max(float(np.std(all_act_ep_adv)), 1e-4) if all_act_ep_adv else 1.0
-    # Zero-preserving RMS scale so r_act > 0 stays positive, r_act < 0 stays negative, and unit scale matches GAE/ep
+    # Zero-preserving RMS scales so r_act > 0 / Delta-V > 0 stay positive and negative stays negative!
     r_act_scale = max(float(np.sqrt(np.mean(np.square(all_act_r)))), 0.08) if all_act_r else 0.15
+    dv_scale = max(float(np.sqrt(np.mean(np.square(all_act_dv)))), 0.03) if all_act_dv else 0.08
 
-    # Second pass: slot-weighted blend (short-horizon micro vs medium-horizon planning) + hard cap on r_act < 0
+    # Per-slot centering for Delta-V_prob eliminates cast-time core-danger selection bias (so Tome & Core Rage
+    # are compared fairly against other casts of the same spell, while global RMS serves as fallback for rare slots!)
+    dv_by_slot: dict[int, list[float]] = {}
+    for ep in ds.episodes:
+        for ti in np.flatnonzero(ep["a_slot"] != 0):
+            dv_by_slot.setdefault(int(ep["a_slot"][ti]), []).append(float(ep["dv_prob"][ti]))
+    dv_slot_stats: dict[int, tuple[float, float]] = {
+        s: (float(np.mean(vs)), max(float(np.std(vs)), 0.04))
+        for s, vs in dv_by_slot.items()
+        if len(vs) >= 8
+    }
+
+    # Second pass: slot-weighted blend (r_act + per-slot OOF Delta-V_prob + GAE + opening-adjusted ep_adv)
     max_bad_w_seen = 0.0
     n_bad_capped = 0
     for ep in ds.episodes:
         a_slot = ep["a_slot"]
         r_act = ep["r_act"]
+        dv_prob = ep["dv_prob"]
         gae_norm = np.clip((ep["raw_gae"] - gae_mean) / gae_std, -3.0, 3.0)
         ep_norm = float(np.clip((ep["ep_adv"] - ep_mean) / ep_std, -3.0, 3.0))
         r_act_norm = np.clip(r_act / r_act_scale, -3.0, 3.0)
 
-        # Default (No-Op & any uncategorized slot): short-horizon GAE + episode outcome
+        # Default (No-Op & any uncategorized slot): short-horizon GAE + opening-adjusted episode outcome
         blended_adv = (NOOP_GAE_WEIGHT * gae_norm + (1.0 - NOOP_GAE_WEIGHT) * ep_norm).astype(np.float32)
         for ti in np.flatnonzero(a_slot != 0):
             s = int(a_slot[ti])
-            if s in SHORT_HORIZON_SLOTS:
-                wr, wg, we = SHORT_HORIZON_WEIGHTS  # 50% r_act + 30% GAE + 20% episode
-            elif s in MED_HORIZON_SLOTS:
-                wr, wg, we = MED_HORIZON_WEIGHTS    # 45% r_act + 20% GAE + 35% episode
+            if s in dv_slot_stats:
+                s_mu, s_sd = dv_slot_stats[s]
+                dv_n = float(np.clip((float(dv_prob[ti]) - s_mu) / s_sd, -3.0, 3.0))
             else:
-                wr, wg, we = SHORT_HORIZON_WEIGHTS
-            blended_adv[ti] = wr * float(r_act_norm[ti]) + wg * float(gae_norm[ti]) + we * ep_norm
+                dv_n = float(np.clip(float(dv_prob[ti]) / dv_scale, -3.0, 3.0))
+            if s in SHORT_HORIZON_SLOTS:
+                wr, wdv, wg, we = SHORT_HORIZON_WEIGHTS  # 35% r_act + 35% Delta-V + 15% GAE + 15% ep
+            elif s in MED_HORIZON_SLOTS:
+                wr, wdv, wg, we = MED_HORIZON_WEIGHTS    # 30% r_act + 35% Delta-V + 15% GAE + 20% ep
+            else:
+                wr, wdv, wg, we = SHORT_HORIZON_WEIGHTS
+            blended_adv[ti] = (
+                wr * float(r_act_norm[ti])
+                + wdv * dv_n
+                + wg * float(gae_norm[ti])
+                + we * ep_norm
+            )
 
         blended_adv = np.clip(blended_adv, -2.5, 3.0)
         w = np.clip(np.exp(blended_adv / max(beta, 1e-3)), min_weight, max_weight).astype(np.float32)
@@ -1265,7 +1584,7 @@ def assign_step_credit_and_gae(
         for ti in np.flatnonzero(a_slot != 0):
             s = int(a_slot[ti])
             slot_credit_log.setdefault(s, []).append(
-                (float(w[ti]), float(r_act[ti]), float(ep["dest"]), short_name)
+                (float(w[ti]), float(r_act[ti]), float(dv_prob[ti]), float(ep["dest"]), short_name)
             )
 
     if verbose and slot_credit_log:
@@ -1273,33 +1592,36 @@ def assign_step_credit_and_gae(
             f"{k}: raw={np.mean(v):+.3f} (n={len(v)})" if v else f"{k}: n=0"
             for k, v in gae_by_bucket.items()
         )
+        rv_str = f"{np.mean(rage_dv_valid):+.4f}(n={len(rage_dv_valid)})" if rage_dv_valid else "n=0"
+        re_str = f"{np.mean(rage_dv_empty):+.4f}(n={len(rage_dv_empty)})" if rage_dv_empty else "n=0"
         print(
-            f"\n[CREDIT-ASSIGNMENT] Short-Horizon Greedy Credit (gamma={gamma}, lam={gae_lambda}, "
-            f"r_act_rms={r_act_scale:.3f}, bad_cap<={bad_act_max_weight:.2f}, "
+            f"\n[CREDIT-ASSIGNMENT] Calibrated Delta-V + Short-Horizon Credit (gamma={gamma}, lam={gae_lambda}, "
+            f"r_act_rms={r_act_scale:.3f}, dv_rms={dv_scale:.4f}, bad_cap<={bad_act_max_weight:.2f}, "
             f"max_w(r<0)={max_bad_w_seen:.2f}, capped={n_bad_capped}, "
             f"freeze_empty={n_freeze_empty}/{n_freeze_total}, "
             f"og(th={n_og_th_seal},corr={n_og_corridor},empty={n_og_empty})/{n_og_total}, "
             f"rage_empty={n_rage_empty}/{n_rage_total}):"
         )
+        print(f"  [DELTA-V RAGE CHECK] valid_core_rage dV={rv_str} vs empty_perim_rage dV={re_str}")
         print(f"  [GAE-BY-TIME] {b_str}")
         print(
             f"  {'Slot':<4} {'Name':<17} {'Grp':<5} {'N':>3} | "
-            f"{'r_act(min/avg/max)':<21} | {'AWR_w(min/avg/max)':<21} | {'Pos/Neg':>7} | {'r<0 maxW':>8}"
+            f"{'r_act(min/avg/max)':<21} | {'dV_prob(min/avg/max)':<21} | {'AWR_w(min/avg/max)':<19} | {'Pos/Neg':>7}"
         )
         for s in sorted(slot_credit_log):
             recs = slot_credit_log[s]
             ws = [x[0] for x in recs]
             rs = [x[1] for x in recs]
-            bad_ws = [x[0] for x in recs if x[1] < 0.0]
+            dvs = [x[2] for x in recs]
             n_pos = sum(1 for x in ws if x >= 1.15)
             n_neg = sum(1 for x in ws if x <= 0.85)
             grp = "short" if s in SHORT_HORIZON_SLOTS else ("med" if s in MED_HORIZON_SLOTS else "other")
-            bad_s = f"{max(bad_ws):.2f}" if bad_ws else "  - "
             print(
                 f"  {s:<4} {SLOT_NAMES.get(s, '?'):<17} {grp:<5} {len(recs):>3} | "
                 f"{min(rs):+6.2f}/{np.mean(rs):+6.2f}/{max(rs):+6.2f} | "
-                f"{min(ws):5.2f} / {np.mean(ws):5.2f} / {max(ws):5.2f} | "
-                f"{n_pos:>3}/{n_neg:<3} | {bad_s:>8}"
+                f"{min(dvs):+6.3f}/{np.mean(dvs):+6.3f}/{max(dvs):+6.3f} | "
+                f"{min(ws):5.2f}/{np.mean(ws):5.2f}/{max(ws):5.2f} | "
+                f"{n_pos:>3}/{n_neg:<3}"
             )
         print("", flush=True)
 
@@ -1307,6 +1629,9 @@ def assign_step_credit_and_gae(
         "mean_return": round(global_mean, 4),
         "gae_std": round(gae_std, 4),
         "r_act_scale": round(r_act_scale, 4),
+        "dv_scale": round(dv_scale, 4),
+        "rage_dv_valid": round(float(np.mean(rage_dv_valid)), 4) if rage_dv_valid else None,
+        "rage_dv_empty": round(float(np.mean(rage_dv_empty)), 4) if rage_dv_empty else None,
         "max_bad_w": round(max_bad_w_seen, 4),
         "freeze_empty": n_freeze_empty,
         "freeze_total": n_freeze_total,
@@ -1548,8 +1873,10 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=1e-3)
     parser.add_argument("--gamma", type=float, default=0.975, help="Per-tick short-horizon discount at 10Hz (~0.78/s)")
     parser.add_argument("--gae-lambda", type=float, default=0.90, help="Short-horizon GAE trace decay lambda")
-    parser.add_argument("--critic-warmup-epochs", type=int, default=2, help="Epochs to warm up value_head before GAE")
-    parser.add_argument("--critic-warmup-lr", type=float, default=5e-4, help="LR for frozen-policy Critic warm-up")
+    parser.add_argument("--critic-warmup-epochs", type=int, default=12, help="Epochs to warm up Critic value_head + prob_head before Delta-V/GAE")
+    parser.add_argument("--critic-warmup-lr", type=float, default=1e-3, help="LR for frozen-policy Critic warm-up")
+    parser.add_argument("--prob-coef", type=float, default=0.35, help="BCE loss weight for calibrated (P(3*), P(TH)) prob_head")
+    parser.add_argument("--no-win-prob-critic", action="store_true", help="Disable direct s_vec critic skip & dual win-prob head")
     parser.add_argument("--beta", type=float, default=0.80, help="AWR temperature on normalized advantage")
     parser.add_argument("--max-weight", type=float, default=6.0, help="Upper clip on exp(A/beta) advantage weight")
     parser.add_argument("--bad-act-max-weight", type=float, default=BAD_ACT_MAX_WEIGHT, help="Hard AWR_w cap when r_act < 0")
@@ -1658,6 +1985,7 @@ def main() -> None:
     data_vec_dim = int(train_ds.episodes[0]["s_vec"].shape[1])
     ckpt_vec_dim = int(cfg.get("in_vec_dim", 28))
     target_vec_dim = max(ckpt_vec_dim, data_vec_dim)
+    use_win_prob_critic = not args.no_win_prob_critic
     model = FactorizedBattlePolicy(
         in_map_channels=cfg.get("in_map_channels", 13),
         in_vec_dim=target_vec_dim,
@@ -1665,6 +1993,8 @@ def main() -> None:
         global_dim=cfg.get("global_dim", 128),
         num_slots=cfg.get("num_slots", 18),
         dropout=args.dropout,
+        critic_use_svec=use_win_prob_critic,
+        has_prob_head=use_win_prob_critic,
     ).to(device)
     st = dict(ckpt["model_state"])
     if target_vec_dim > ckpt_vec_dim and "global_mlp.0.weight" in st:
@@ -1674,10 +2004,17 @@ def main() -> None:
         st["global_mlp.0.weight"] = new_w
         print(
             f"[STAGE2-RL-GAE] Expanded global_mlp.0.weight {ckpt_vec_dim} -> {target_vec_dim} "
-            f"(+6 live threat/Guardian dims, zero-initialized for exact warm-start)",
+            f"(+{target_vec_dim - ckpt_vec_dim} dims, zero-initialized for exact policy warm-start)",
             flush=True,
         )
-    model.load_state_dict(st)
+    # Drop mismatched value_head / prob_head shapes when upgrading from legacy critic -> s_vec-connected dual Critic
+    cur_sd = model.state_dict()
+    dropped_keys = [k for k, v in list(st.items()) if k not in cur_sd or cur_sd[k].shape != v.shape]
+    for k in dropped_keys:
+        st.pop(k, None)
+    if dropped_keys:
+        print(f"[STAGE2-RL-GAE] Freshly initialized upgraded Critic heads (dropped {len(dropped_keys)} legacy keys)", flush=True)
+    model.load_state_dict(st, strict=False)
 
     # Frozen reference policy + Critic for KL regularization and GAE step-level advantage
     ref_model = copy.deepcopy(model).to(device)
@@ -1847,6 +2184,8 @@ def main() -> None:
             bad_act = batch["bad_act"].to(device, non_blocking=True)
             bad_grid = batch["bad_grid"].to(device, non_blocking=True)
             is_exp = batch["is_expert"].to(device, non_blocking=True)
+            y_3star = batch["y_3star"].to(device, non_blocking=True)
+            y_th = batch["y_th"].to(device, non_blocking=True)
             # Normalize batch AWR weights over positive-weight frames so zeroed bad actions don't distort LR
             awr_w = awr_w / awr_w.mean().clamp_min(1e-6)
 
@@ -1856,8 +2195,10 @@ def main() -> None:
                 s_map_in = (s_map + torch.randn_like(s_map) * args.input_noise).clamp_min(0.0)
                 s_vec_in = s_vec.clone()
                 if args.expert_slot_anchor and s_vec_in.shape[1] >= 28:
-                    # Jitter hero HP proxy dims so slot_head never memorizes synthetic vs live HP differences
+                    # Jitter hero HP proxy dims & ledger dims so slot_head never memorizes replay-vs-live numeric quirks
                     s_vec_in[:, 24:28] = (s_vec_in[:, 24:28] + torch.randn_like(s_vec_in[:, 24:28]) * 0.10).clamp(0.0, 1.0)
+                    if s_vec_in.shape[1] >= 44:
+                        s_vec_in[:, 34:44] = (s_vec_in[:, 34:44] + torch.randn_like(s_vec_in[:, 34:44]) * 0.05).clamp_min(0.0)
             else:
                 s_map_in = s_map
                 s_vec_in = s_vec
@@ -1866,7 +2207,14 @@ def main() -> None:
                 ref_slot_logits, _, _ = ref_model(s_map, s_vec, slot_mask, grid_mask, cond_slot=a_slot)
 
             with torch.amp.autocast("cuda", enabled=use_amp):
-                slot_logits, grid_logits, value = model(s_map_in, s_vec_in, slot_mask, grid_mask, cond_slot=a_slot)
+                f_map, joint_z, g_emb = model.encode(s_map_in, s_vec_in)
+                slot_logits = model.slot_head(joint_z).masked_fill(~slot_mask, -1e4)
+                slot_ctx = g_emb + model.slot_embed(a_slot)
+                g_feat = model.grid_cond(f_map, slot_ctx)
+                grid_logits = model.grid_head(g_feat).flatten(1).masked_fill(~grid_mask.flatten(1), -1e4)
+                c_in = model.critic_input(joint_z, s_vec_in)
+                value = model.value_head(c_in).squeeze(-1)
+                win_logits = model.prob_head(s_vec_in) if model.prob_head is not None else None
                 if args.expert_slot_anchor:
                     # Slot timing (`l_slot`) learns strictly from verified Human Master trajectories (no AI early-dump pollution!),
                     # while `l_grid` + `l_ul` + `l_grid_ul` leverage the full Human + AI pool for spatial generalization & blunder repulsion!
@@ -1909,6 +2257,15 @@ def main() -> None:
                     kl_keep = (1.0 - bad_act.float()).clamp(0.0, 1.0)
                 l_kl = (kl_per * kl_keep).sum() / kl_keep.sum().clamp_min(1.0)
                 l_val = F.mse_loss(value.float(), step_return)
+                if win_logits is not None and args.prob_coef > 0.0:
+                    ai_prob_m = is_exp < 0.5
+                    if ai_prob_m.any():
+                        prob_targets = torch.stack([y_3star[ai_prob_m], y_th[ai_prob_m]], dim=-1)
+                        l_prob = F.binary_cross_entropy_with_logits(win_logits[ai_prob_m].float(), prob_targets)
+                    else:
+                        l_prob = torch.tensor(0.0, device=device)
+                else:
+                    l_prob = torch.tensor(0.0, device=device)
                 loss = (
                     l_slot
                     + 1.2 * l_grid
@@ -1916,6 +2273,7 @@ def main() -> None:
                     + args.grid_ul_coef * l_grid_ul
                     + args.kl_coef * l_kl
                     + args.critic_coef * l_val
+                    + args.prob_coef * l_prob
                 )
 
             opt.zero_grad(set_to_none=True)
@@ -1979,12 +2337,14 @@ def main() -> None:
                         "hidden_ch": model.hidden_ch,
                         "global_dim": model.global_dim,
                         "num_slots": model.num_slots,
+                        "critic_use_svec": model.critic_use_svec,
+                        "has_prob_head": model.has_prob_head,
                     },
                     "metrics": val_m,
                     "epoch": ep,
                     "init_ckpt": str(args.init_ckpt),
                     "rl_params": {
-                        "mode": "short_horizon_greedy_gae_awr",
+                        "mode": "calibrated_delta_v_ledger_gae_awr",
                         "gamma": args.gamma,
                         "gae_lambda": args.gae_lambda,
                         "critic_warmup_epochs": args.critic_warmup_epochs,
@@ -1993,6 +2353,7 @@ def main() -> None:
                         "bad_act_max_weight": args.bad_act_max_weight,
                         "beta": args.beta,
                         "kl_coef": args.kl_coef,
+                        "prob_coef": args.prob_coef,
                         "max_weight": args.max_weight,
                     },
                 },

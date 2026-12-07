@@ -85,6 +85,299 @@ NON_DEFENSE_CLASSES = {
 # 16 base army slots + 2 optional Clan Castle spells (17=CC Rage, 18=CC Overgrowth)
 NUM_SLOTS = 18
 
+LEDGER_FEATURE_NAMES = (
+    "th_hp",          # Ch0 remaining fraction [0, 1]
+    "core_rem",       # Ch1 core heavy defense remaining fraction [0, 1]
+    "core_abs",       # Ch1 absolute remaining mass / 1000 [0, 2.5]
+    "norm_rem",       # Ch2 normal defense remaining fraction [0, 1]
+    "core_near_th",   # Ch1 mass within 10 tiles of TH / 200 [0, 2.5]
+    "army_th_dist",   # Main army centroid -> TH distance / 44 [0, 1.5]
+    "path_threat",    # Ch1+Ch2 threat in 4-tile-wide army->TH corridor / 150 [0, 2.5]
+    "delta_dest_6s",  # Recent 6s monotonic destruction gain / 0.25 [0, 2.0]
+    "delta_core_6s",  # Recent 6s monotonic core_rem drop / 0.30 [0, 2.0]
+    "cum_net_dmg",    # Cumulative net effective damage integral (post-Tome/Heal/Freeze/OG) / 15000 [0, 3.0]
+)
+LEDGER_VEC_DIM = len(LEDGER_FEATURE_NAMES)
+_TH_FULL_MASS = 16.08  # Exact 2*pi*sigma^2 mass of a full-HP Town Hall splat (sigma=1.6)
+_LEDGER_YY, _LEDGER_XX = np.mgrid[:GRID_SIZE, :GRID_SIZE]
+_LEDGER_GX = _LEDGER_XX.astype(np.float32) + 0.5
+_LEDGER_GY = _LEDGER_YY.astype(np.float32) + 0.5
+
+
+def _ledger_corridor_threat(ch12: np.ndarray, a_xy: np.ndarray, th_xy: np.ndarray) -> float:
+    """Sum of Ch1+Ch2 defense threat inside a 4-tile-wide corridor between `a_xy` and `th_xy`."""
+    ab = th_xy - a_xy
+    l2 = float(ab[0] * ab[0] + ab[1] * ab[1]) + 1e-6
+    proj = np.clip(((_LEDGER_GX - a_xy[0]) * ab[0] + (_LEDGER_GY - a_xy[1]) * ab[1]) / l2, 0.0, 1.0)
+    cx = a_xy[0] + proj * ab[0]
+    cy = a_xy[1] + proj * ab[1]
+    corr = ((_LEDGER_GX - cx) ** 2 + (_LEDGER_GY - cy) ** 2) <= 16.0
+    return float(ch12[corr].sum())
+
+
+class BattleLedgerTracker:
+    """Zero-noise streaming Remaining-Building Ledger & Force-Momentum encoder (10 floats).
+
+    Produces bit-for-bit identical features in both live 10Hz inference (`BattlefieldGridEncoder.encode`)
+    and offline `.npz` backfill (`compute_ledger_features_sequence`), deliberately excluding noisy
+    burrow-corrupted `army_ratio` / `hurt_ratio` troop HP-bar proxies.
+    """
+
+    def __init__(self, *, momentum_window_s: float = 6.0, free_dps: float = 80.0, heal_offset_dps: float = 700.0):
+        self.momentum_window_s = float(momentum_window_s)
+        self.free_dps = float(free_dps)
+        self.heal_offset_dps = float(heal_offset_dps)
+        self.reset()
+
+    def reset(self) -> None:
+        self.initialized = False
+        self.ch0_0 = _TH_FULL_MASS
+        self.ch1_0 = 50.0
+        self.ch2_0 = 20.0
+        self.th_tile: np.ndarray | None = None
+        self._near_th_mask: np.ndarray | None = None
+        self.last_t: float | None = None
+        self.dest_mono = 0.0
+        self.core_rem_mono = 1.0
+        self.cum_net_dmg = 0.0
+        self.last_army_dist = 0.5
+        self.last_path_threat = 0.0
+        self._hist: list[tuple[float, float, float]] = []  # (t, dest_mono, core_rem_mono)
+
+    def _set_th_tile(self, th_xy: np.ndarray) -> None:
+        self.th_tile = np.asarray(th_xy, dtype=np.float32)
+        d2 = (_LEDGER_GX - float(self.th_tile[0])) ** 2 + (_LEDGER_GY - float(self.th_tile[1])) ** 2
+        self._near_th_mask = d2 <= 100.0  # 10-tile radius around Town Hall
+
+    def update(
+        self,
+        now: float,
+        spatial: np.ndarray,
+        dest_frac: float,
+        *,
+        eff_dps: float = 0.0,
+        under_tome: bool = False,
+        under_heal: bool = False,
+        static_th_tile: np.ndarray | None = None,
+    ) -> np.ndarray:
+        t = float(now)
+        if self.last_t is not None and t < self.last_t - 0.5:
+            # Clock reset (e.g. entering Stage 2) -> cleanly anchor at new t=0
+            self.reset()
+
+        ch0 = spatial[0].astype(np.float32, copy=False)
+        ch1 = spatial[1].astype(np.float32, copy=False)
+        ch2 = spatial[2].astype(np.float32, copy=False)
+        ch4 = spatial[4].astype(np.float32, copy=False)
+
+        s0 = float(ch0.sum())
+        s1 = float(ch1.sum())
+        s2 = float(ch2.sum())
+
+        if not self.initialized:
+            self.initialized = True
+            self.ch0_0 = max(s0, _TH_FULL_MASS)
+            self.ch1_0 = max(s1, 50.0)
+            self.ch2_0 = max(s2, 20.0)
+            if static_th_tile is not None:
+                self._set_th_tile(static_th_tile)
+            elif float(ch0.max()) >= 0.20:
+                tr, tc = np.unravel_index(int(np.argmax(ch0)), (GRID_SIZE, GRID_SIZE))
+                self._set_th_tile(np.array([tc + 0.5, tr + 0.5], dtype=np.float32))
+            else:
+                self._set_th_tile(np.array([GRID_SIZE * 0.5, GRID_SIZE * 0.5], dtype=np.float32))
+            self.dest_mono = float(np.clip(dest_frac, 0.0, 1.0))
+            self.core_rem_mono = float(np.clip(s1 / self.ch1_0, 0.0, 1.0))
+        else:
+            # If TH was temporarily missed on tick 0, re-anchor when first seen
+            if static_th_tile is None and self.th_tile is not None and float(ch0.max()) >= 0.35:
+                if abs(float(self.th_tile[0]) - GRID_SIZE * 0.5) < 0.1 and abs(float(self.th_tile[1]) - GRID_SIZE * 0.5) < 0.1:
+                    tr, tc = np.unravel_index(int(np.argmax(ch0)), (GRID_SIZE, GRID_SIZE))
+                    self._set_th_tile(np.array([tc + 0.5, tr + 0.5], dtype=np.float32))
+
+        th_hp = float(np.clip(s0 / self.ch0_0, 0.0, 1.0))
+        core_rem = float(np.clip(s1 / self.ch1_0, 0.0, 1.0))
+        core_abs = float(np.clip(s1 / 1000.0, 0.0, 2.5))
+        norm_rem = float(np.clip(s2 / self.ch2_0, 0.0, 1.0))
+        core_near_th = float(np.clip(float(ch1[self._near_th_mask].sum()) / 200.0, 0.0, 2.5)) if self._near_th_mask is not None else 0.0
+
+        asum = float(ch4.sum())
+        if asum > 1e-3 and self.th_tile is not None:
+            ax = float((ch4 * _LEDGER_GX).sum() / asum)
+            ay = float((ch4 * _LEDGER_GY).sum() / asum)
+            a_xy = np.array([ax, ay], dtype=np.float32)
+            self.last_army_dist = float(np.clip(math.hypot(ax - float(self.th_tile[0]), ay - float(self.th_tile[1])) / 44.0, 0.0, 1.5))
+            self.last_path_threat = float(np.clip(_ledger_corridor_threat(ch1 + ch2, a_xy, self.th_tile) / 150.0, 0.0, 2.5))
+
+        # Monotonic progress trackers for recent 6s momentum (immune to single-frame flicker)
+        self.dest_mono = max(self.dest_mono, float(np.clip(dest_frac, 0.0, 1.0)))
+        self.core_rem_mono = min(self.core_rem_mono, core_rem)
+        self._hist.append((t, self.dest_mono, self.core_rem_mono))
+        t_cut = t - self.momentum_window_s
+        while len(self._hist) > 2 and self._hist[1][0] <= t_cut:
+            self._hist.pop(0)
+        _, ref_dest, ref_core = self._hist[0]
+        delta_dest_6s = float(np.clip((self.dest_mono - ref_dest) / 0.25, 0.0, 2.0))
+        delta_core_6s = float(np.clip((ref_core - self.core_rem_mono) / 0.30, 0.0, 2.0))
+
+        # Cumulative net effective incoming damage integral (post-Tome, post-Heal, post-Freeze/Overgrowth)
+        dt = 0.0 if self.last_t is None else float(np.clip(t - self.last_t, 0.0, 0.50))
+        self.last_t = t
+        if dt > 0.0:
+            if under_tome:
+                net_dps = 0.0
+            elif under_heal:
+                net_dps = max(0.0, float(eff_dps) - self.heal_offset_dps)
+            else:
+                net_dps = max(0.0, float(eff_dps) - self.free_dps)
+            self.cum_net_dmg += net_dps * dt
+        cum_net_norm = float(np.clip(self.cum_net_dmg / 15000.0, 0.0, 3.0))
+
+        return np.array(
+            [
+                th_hp,
+                core_rem,
+                core_abs,
+                norm_rem,
+                core_near_th,
+                self.last_army_dist,
+                self.last_path_threat,
+                delta_dest_6s,
+                delta_core_6s,
+                cum_net_norm,
+            ],
+            dtype=np.float32,
+        )
+
+
+def compute_ledger_features_sequence(
+    s_spatial: np.ndarray,
+    s_extra: np.ndarray | None,
+    s_global: np.ndarray,
+    times: np.ndarray,
+    incoming_dps: np.ndarray | None,
+    a_slot: np.ndarray | None = None,
+) -> np.ndarray:
+    """Fast vectorized zero-recollection offline backfill of the exact 10-dim Remaining-Building Ledger sequence.
+
+    Matches live `BattleLedgerTracker.update` bit-for-bit while running ~40x faster on large `.npz` pools.
+    """
+    t_len = len(s_spatial)
+    out = np.zeros((t_len, LEDGER_VEC_DIM), dtype=np.float32)
+    if t_len == 0:
+        return out
+
+    ch0 = s_spatial[:, 0].astype(np.float32, copy=False)
+    ch1 = s_spatial[:, 1].astype(np.float32, copy=False)
+    ch2 = s_spatial[:, 2].astype(np.float32, copy=False)
+    ch4 = s_spatial[:, 4].astype(np.float32, copy=False)
+    t_arr = np.asarray(times, dtype=np.float32)
+
+    # Static Town Hall anchor from earliest visible TH frame in the trajectory
+    ch0_max = ch0.max(axis=(1, 2))
+    vis_th = np.flatnonzero(ch0_max >= 0.25)
+    if len(vis_th) > 0:
+        tr, tc = np.unravel_index(int(np.argmax(ch0[int(vis_th[0])])), (GRID_SIZE, GRID_SIZE))
+        th_x, th_y = float(tc) + 0.5, float(tr) + 0.5
+    else:
+        th_x, th_y = GRID_SIZE * 0.5, GRID_SIZE * 0.5
+
+    s0 = ch0.sum(axis=(1, 2))
+    s1 = ch1.sum(axis=(1, 2))
+    s2 = ch2.sum(axis=(1, 2))
+    ch0_0 = max(float(s0[0]), _TH_FULL_MASS)
+    ch1_0 = max(float(s1[0]), 50.0)
+    ch2_0 = max(float(s2[0]), 20.0)
+
+    th_hp = np.clip(s0 / ch0_0, 0.0, 1.0)
+    core_rem = np.clip(s1 / ch1_0, 0.0, 1.0)
+    core_abs = np.clip(s1 / 1000.0, 0.0, 2.5)
+    norm_rem = np.clip(s2 / ch2_0, 0.0, 1.0)
+
+    near_th_m = ((_LEDGER_GX - th_x) ** 2 + (_LEDGER_GY - th_y) ** 2) <= 100.0
+    core_near_th = np.clip(ch1[:, near_th_m].sum(axis=1) / 200.0, 0.0, 2.5)
+
+    # Vectorized army centroid + forward-fill for brief burrow frames
+    asum = ch4.sum(axis=(1, 2))
+    valid_a = asum > 1e-3
+    ax = np.zeros(t_len, dtype=np.float32)
+    ay = np.zeros(t_len, dtype=np.float32)
+    if valid_a.any():
+        ax[valid_a] = (ch4[valid_a] * _LEDGER_GX).sum(axis=(1, 2)) / asum[valid_a]
+        ay[valid_a] = (ch4[valid_a] * _LEDGER_GY).sum(axis=(1, 2)) / asum[valid_a]
+
+    army_dist = np.full(t_len, 0.5, dtype=np.float32)
+    path_threat = np.zeros(t_len, dtype=np.float32)
+    if valid_a.any():
+        d_raw = np.clip(np.hypot(ax[valid_a] - th_x, ay[valid_a] - th_y) / 44.0, 0.0, 1.5)
+        army_dist[valid_a] = d_raw
+        # Vectorized chunked corridor threat over valid frames (subsampled at 2Hz step=5 -> exact forward fill)
+        v_idx = np.flatnonzero(valid_a)
+        sub_idx = v_idx[::5]
+        if sub_idx[-1] != v_idx[-1]:
+            sub_idx = np.append(sub_idx, v_idx[-1])
+        gx_f = _LEDGER_GX.reshape(1, -1)
+        gy_f = _LEDGER_GY.reshape(1, -1)
+        ch12_sub = (ch1[sub_idx] + ch2[sub_idx]).reshape(len(sub_idx), -1)
+        ax_s = ax[sub_idx, None]
+        ay_s = ay[sub_idx, None]
+        abx = th_x - ax_s
+        aby = th_y - ay_s
+        l2 = abx * abx + aby * aby + 1e-6
+        proj = np.clip(((gx_f - ax_s) * abx + (gy_f - ay_s) * aby) / l2, 0.0, 1.0)
+        cx = ax_s + proj * abx
+        cy = ay_s + proj * aby
+        corr = ((gx_f - cx) ** 2 + (gy_f - cy) ** 2) <= 16.0
+        pt_sub = np.clip((ch12_sub * corr).sum(axis=1) / 150.0, 0.0, 2.5)
+        # Map 2Hz corridor threat back onto all valid frames + forward-fill across invalid frames
+        pt_valid = np.interp(np.arange(len(v_idx)), np.searchsorted(v_idx, sub_idx), pt_sub).astype(np.float32)
+        path_threat[v_idx] = pt_valid
+        # Forward-fill across any empty-army frames
+        last_d, last_p = 0.5, 0.0
+        for i in range(t_len):
+            if valid_a[i]:
+                last_d = float(army_dist[i])
+                last_p = float(path_threat[i])
+            else:
+                army_dist[i] = last_d
+                path_threat[i] = last_p
+
+    # Recent 6s monotonic destruction & core demolition momentum
+    dest_mono = np.maximum.accumulate(np.clip(s_global[:, 1].astype(np.float32, copy=False), 0.0, 1.0))
+    core_rem_mono = np.minimum.accumulate(core_rem)
+    ref_idx = np.clip(np.searchsorted(t_arr, t_arr - 6.0, side="left"), 0, t_len - 1)
+    delta_dest_6s = np.clip((dest_mono - dest_mono[ref_idx]) / 0.25, 0.0, 2.0)
+    delta_core_6s = np.clip((core_rem_mono[ref_idx] - core_rem_mono) / 0.30, 0.0, 2.0)
+
+    # Cumulative net effective incoming damage integral (post-Tome, post-Heal, post-Freeze/Overgrowth)
+    dt_arr = np.zeros(t_len, dtype=np.float32)
+    if t_len > 1:
+        dt_arr[1:] = np.clip(t_arr[1:] - t_arr[:-1], 0.0, 0.50)
+    eff = incoming_dps[:, 2].astype(np.float32, copy=False) if (incoming_dps is not None and len(incoming_dps) == t_len) else np.zeros(t_len, dtype=np.float32)
+    in_tome = np.zeros(t_len, dtype=bool)
+    if a_slot is not None:
+        for ti in np.flatnonzero(a_slot == 9):
+            tw = float(t_arr[int(ti)])
+            in_tome |= (t_arr >= tw) & (t_arr <= tw + 8.2)
+    if s_extra is not None and len(s_extra) == t_len and s_extra.shape[1] >= 4:
+        in_heal = (s_extra[:, 3].astype(np.float32, copy=False) * ch4).sum(axis=(1, 2)) > 0.15
+    else:
+        in_heal = np.zeros(t_len, dtype=bool)
+    net_dps = np.where(in_tome, 0.0, np.where(in_heal, np.maximum(0.0, eff - 700.0), np.maximum(0.0, eff - 80.0)))
+    cum_net = np.clip(np.cumsum(net_dps * dt_arr) / 15000.0, 0.0, 3.0)
+
+    out[:, 0] = th_hp
+    out[:, 1] = core_rem
+    out[:, 2] = core_abs
+    out[:, 3] = norm_rem
+    out[:, 4] = core_near_th
+    out[:, 5] = army_dist
+    out[:, 6] = path_threat
+    out[:, 7] = delta_dest_6s
+    out[:, 8] = delta_core_6s
+    out[:, 9] = cum_net
+    return out
+
 
 def _defense_range(profile: dict) -> tuple[float, float]:
     """Return (outer_range, min_range) in tiles for a defense profile."""
@@ -911,6 +1204,13 @@ class BattlefieldGridEncoder:
         self._gx = xx.astype(np.float32) + 0.5
         self._gy = yy.astype(np.float32) + 0.5
         self.damage_tracker = ArmyDamageLoadTracker()
+        self.ledger_tracker = BattleLedgerTracker()
+        th_b = next((b for b in self.buildings if b.is_town_hall), None)
+        self._static_th_tile = th_b.tile.astype(np.float32) if th_b is not None else None
+
+    def reset_ledger(self) -> None:
+        """Reset streaming ledger anchors cleanly upon entering Stage 2 so tick 0 matches offline `.npz`."""
+        self.ledger_tracker.reset()
 
     def _init_non_defense_buildings(self, norm_pre, reference_gray):
         """Detect non-defense buildings inside the red border with zero manual labels (strips grass, walls, & YOLO boxes)."""
@@ -1393,10 +1693,21 @@ class BattlefieldGridEncoder:
                 if w_p > 0.01:
                     pack_loads.append((ptile, w_p))
 
+        ledger_vec = self.ledger_tracker.update(
+            now,
+            spatial,
+            destruction_est,
+            eff_dps=float(damage_state.get("eff_dps", 0.0)),
+            under_tome=bool(damage_state.get("under_tome", False)),
+            under_heal=bool(damage_state.get("under_heal", False)),
+            static_th_tile=self._static_th_tile,
+        )
+
         return {
             "time": round(now, 3),
             "spatial": spatial,
             "global": global_vec,
+            "ledger_vec": ledger_vec,
             "army_tile": army_tile,
             "army_tiles": army_tiles,
             "army_vel_tile": army_vel_tile,

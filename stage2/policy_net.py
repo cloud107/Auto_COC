@@ -48,6 +48,8 @@ class FactorizedBattlePolicy(nn.Module):
         global_dim: int = 128,
         num_slots: int = NUM_SLOTS,
         dropout: float = 0.0,
+        critic_use_svec: bool = False,
+        has_prob_head: bool = False,
     ):
         super().__init__()
         self.in_map_channels = in_map_channels
@@ -56,6 +58,8 @@ class FactorizedBattlePolicy(nn.Module):
         self.global_dim = global_dim
         self.num_slots = num_slots
         self.dropout_p = float(dropout)
+        self.critic_use_svec = bool(critic_use_svec)
+        self.has_prob_head = bool(has_prob_head)
         self.spatial_drop = nn.Dropout2d(p=min(0.25, self.dropout_p * 0.7)) if self.dropout_p > 0.0 else nn.Identity()
         self.feat_drop = nn.Dropout(p=self.dropout_p) if self.dropout_p > 0.0 else nn.Identity()
 
@@ -110,12 +114,45 @@ class FactorizedBattlePolicy(nn.Module):
             nn.Conv2d(hidden_ch // 2, 1, kernel_size=1),
         )
 
-        # Head 3: Critic V(s) predicting expected episode outcome return
-        self.value_head = nn.Sequential(
-            nn.Linear(global_dim, global_dim // 2),
-            nn.SiLU(),
-            nn.Linear(global_dim // 2, 1),
-        )
+        # Head 3: Critic V(s) predicting expected episode outcome return (+ optional direct s_vec skip & win-prob head)
+        critic_in = (global_dim + in_vec_dim) if self.critic_use_svec else global_dim
+        if self.critic_use_svec:
+            self.value_head = nn.Sequential(
+                nn.Linear(critic_in, 96),
+                nn.LayerNorm(96),
+                nn.SiLU(),
+                nn.Dropout(p=0.15) if self.dropout_p > 0.0 else nn.Identity(),
+                nn.Linear(96, 1),
+            )
+        else:
+            self.value_head = nn.Sequential(
+                nn.Linear(global_dim, global_dim // 2),
+                nn.SiLU(),
+                nn.Linear(global_dim // 2, 1),
+            )
+        if self.has_prob_head:
+            # Pure s_vec calibrated win-probability Critic [logit_3star, logit_th_taken] (avoids 128-dim joint_z episode memorization!)
+            self.prob_head = nn.Sequential(
+                nn.Linear(in_vec_dim, 48),
+                nn.LayerNorm(48),
+                nn.SiLU(),
+                nn.Dropout(p=0.25) if self.dropout_p > 0.0 else nn.Identity(),
+                nn.Linear(48, 2),
+            )
+        else:
+            self.prob_head = None
+
+    def critic_input(self, joint_z: torch.Tensor, s_vec: torch.Tensor) -> torch.Tensor:
+        return torch.cat([joint_z, s_vec], dim=-1) if self.critic_use_svec else joint_z
+
+    def predict_win_logits(self, joint_z: torch.Tensor, s_vec: torch.Tensor) -> torch.Tensor | None:
+        if self.prob_head is None:
+            return None
+        return self.prob_head(s_vec)
+
+    def predict_win_probs(self, joint_z: torch.Tensor, s_vec: torch.Tensor) -> torch.Tensor | None:
+        logits = self.predict_win_logits(joint_z, s_vec)
+        return torch.sigmoid(logits) if logits is not None else None
 
     def encode(self, s_map: torch.Tensor, s_vec: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode (s_map, s_vec) -> (f_map [B,C,44,44], joint_z [B,D], g_emb [B,D])."""
@@ -158,7 +195,7 @@ class FactorizedBattlePolicy(nn.Module):
         if grid_mask is not None:
             grid_logits = grid_logits.masked_fill(~grid_mask.flatten(1), -1e4)
 
-        value = self.value_head(joint_z).squeeze(-1)
+        value = self.value_head(self.critic_input(joint_z, s_vec)).squeeze(-1)
         return slot_logits, grid_logits, value
 
     @torch.no_grad()
@@ -176,7 +213,13 @@ class FactorizedBattlePolicy(nn.Module):
         self.eval()
         f_map, joint_z, g_emb = self.encode(s_map, s_vec)
         slot_logits = self.slot_head(joint_z).masked_fill(~slot_mask, -1e4)
-        value = float(self.value_head(joint_z).item())
+        c_in = self.critic_input(joint_z, s_vec)
+        value = float(self.value_head(c_in).item())
+        if self.prob_head is not None:
+            wp = torch.sigmoid(self.prob_head(s_vec)[0])
+            self.last_win_probs = (float(wp[0].item()), float(wp[1].item()))
+        else:
+            self.last_win_probs = None
 
         probs = F.softmax(slot_logits / max(temperature, 1e-4), dim=-1) if temperature > 1e-4 else F.softmax(slot_logits, dim=-1)
         if temperature > 1e-4:

@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from battle_grid_state import GRID_SIZE
+from battle_grid_state import BattleLedgerTracker, GRID_SIZE, LEDGER_VEC_DIM
 from potential_fsm import FactorizedAction, HERO_SLOTS, SLOTS, SPELL_SLOTS, compute_action_masks
 from th19_threat_model import guardian_one_hot
 
@@ -49,9 +49,12 @@ class Stage2PolicyAgent:
             hidden_ch=cfg.get("hidden_ch", 64),
             global_dim=cfg.get("global_dim", 128),
             num_slots=cfg.get("num_slots", 18),
+            critic_use_svec=bool(cfg.get("critic_use_svec", False)),
+            has_prob_head=bool(cfg.get("has_prob_head", False)),
         ).to(self.device)
         self.model.load_state_dict(ckpt["model_state"])
         self.model.eval()
+        self._fallback_ledger = BattleLedgerTracker()
         self.temperature = temperature
         self.min_action_prob = min_action_prob
         self.action_cooldown_s = action_cooldown_s
@@ -215,6 +218,19 @@ class Stage2PolicyAgent:
                 dtype=np.float32,
             )
             parts.append(t_vec)
+        if self.model.in_vec_dim >= 34 + LEDGER_VEC_DIM:
+            l_vec = state.get("ledger_vec")
+            if l_vec is None:
+                ds_st = state.get("damage_state") or {}
+                l_vec = self._fallback_ledger.update(
+                    now,
+                    spatial,
+                    float(g_vec[1]),
+                    eff_dps=float(ds_st.get("eff_dps", 0.0)),
+                    under_tome=bool(ds_st.get("under_tome", False)),
+                    under_heal=bool(ds_st.get("under_heal", False)),
+                )
+            parts.append(np.asarray(l_vec, dtype=np.float32))
         s_vec_np = np.concatenate(parts, axis=0)[: self.model.in_vec_dim][None, ...]
         sm_use = slot_mask[: self.model.num_slots + 1]
 

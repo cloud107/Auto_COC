@@ -50,6 +50,8 @@ def evaluate_checkpoint(ckpt_path: Path, val_ds: BattleTrajectoryDataset, device
         hidden_ch=cfg.get("hidden_ch", 64),
         global_dim=cfg.get("global_dim", 128),
         num_slots=cfg.get("num_slots", 18),
+        critic_use_svec=bool(cfg.get("critic_use_svec", False)),
+        has_prob_head=bool(cfg.get("has_prob_head", False)),
     ).to(device)
     model.load_state_dict(ck["model_state"])
     model.eval()
@@ -67,7 +69,7 @@ def evaluate_checkpoint(ckpt_path: Path, val_ds: BattleTrajectoryDataset, device
         for i in range(len(val_ds)):
             item = val_ds[i]
             s_map = item["s_map"].unsqueeze(0).to(device)
-            s_vec = item["s_vec"].unsqueeze(0).to(device)
+            s_vec = item["s_vec"][: model.in_vec_dim].unsqueeze(0).to(device)
             s_msk = item["slot_mask"].unsqueeze(0).to(device)
             g_msk = item["grid_mask"].unsqueeze(0).to(device)
             a_slot = int(item["a_slot"])

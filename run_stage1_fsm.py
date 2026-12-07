@@ -1182,6 +1182,7 @@ def run_stage1(adb, args):
         hero_states[3] = 1  # Royal Champion ready
         for u in ("miner_squad", "hog_squad", "druid"):
             card_counts[SLOTS[u]] = 0
+        encoder.reset_ledger()
 
         unknown_since = None
         warden_zero_since: float | None = None
