@@ -1256,38 +1256,39 @@ def _compute_oof_win_probs(
         yt = torch.from_numpy(y_tr).to(device)
 
         # Model A: Strong L2 Linear LogisticRegression (smooth, rock-solid t15/t30 TH calibration)
-        lin = torch.nn.Linear(len(_OOF_CRITIC_COLS), 2).to(device)
-        opt_l = torch.optim.LBFGS(lin.parameters(), lr=0.8, max_iter=60)
+        with torch.enable_grad():
+            lin = torch.nn.Linear(len(_OOF_CRITIC_COLS), 2).to(device)
+            opt_l = torch.optim.LBFGS(lin.parameters(), lr=0.8, max_iter=60)
 
-        def _closure():
-            opt_l.zero_grad()
-            loss_l = F.binary_cross_entropy_with_logits(lin(xt), yt) + 0.05 * (lin.weight ** 2).mean()
-            loss_l.backward()
-            return loss_l
+            def _closure():
+                opt_l.zero_grad()
+                loss_l = F.binary_cross_entropy_with_logits(lin(xt), yt) + 0.05 * (lin.weight ** 2).mean()
+                loss_l.backward()
+                return loss_l
 
-        opt_l.step(_closure)
-        lin.eval()
+            opt_l.step(_closure)
+            lin.eval()
 
-        # Model B: Compact Regularized MLP (captures non-linear time x spell x core_rem interactions, t45 TH=0.914)
-        torch.manual_seed(seed + f)
-        mlp = torch.nn.Sequential(
-            torch.nn.Linear(len(_OOF_CRITIC_COLS), 48),
-            torch.nn.LayerNorm(48),
-            torch.nn.SiLU(),
-            torch.nn.Dropout(0.30),
-            torch.nn.Linear(48, 2),
-        ).to(device)
-        opt_m = torch.optim.AdamW(mlp.parameters(), lr=3e-3, weight_decay=0.05)
-        for _ in range(30):
-            mlp.train()
-            perm = torch.randperm(len(xt), device=device)
-            for st_i in range(0, len(xt), 256):
-                bi = perm[st_i : st_i + 256]
-                lm = F.binary_cross_entropy_with_logits(mlp(xt[bi]), yt[bi])
-                opt_m.zero_grad()
-                lm.backward()
-                opt_m.step()
-        mlp.eval()
+            # Model B: Compact Regularized MLP (captures non-linear time x spell x core_rem interactions, t45 TH=0.914)
+            torch.manual_seed(seed + f)
+            mlp = torch.nn.Sequential(
+                torch.nn.Linear(len(_OOF_CRITIC_COLS), 48),
+                torch.nn.LayerNorm(48),
+                torch.nn.SiLU(),
+                torch.nn.Dropout(0.30),
+                torch.nn.Linear(48, 2),
+            ).to(device)
+            opt_m = torch.optim.AdamW(mlp.parameters(), lr=3e-3, weight_decay=0.05)
+            for _ in range(30):
+                mlp.train()
+                perm = torch.randperm(len(xt), device=device)
+                for st_i in range(0, len(xt), 256):
+                    bi = perm[st_i : st_i + 256]
+                    lm = F.binary_cross_entropy_with_logits(mlp(xt[bi]), yt[bi])
+                    opt_m.zero_grad()
+                    lm.backward()
+                    opt_m.step()
+            mlp.eval()
         fold_models.append((lin, mlp, mu, sd))
 
         with torch.no_grad():
