@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import random
 import re
 import time
@@ -294,6 +295,68 @@ def _count_blob_peaks(ch: np.ndarray, cx: float, cy: float, radius: float, min_v
     return len(kept)
 
 
+def _friendly_presence_in_circle(
+    t: int,
+    times: np.ndarray,
+    s_map: np.ndarray,
+    gc: int,
+    gr: int,
+    *,
+    radius: float = 5.5,
+    dt_window: float = 1.5,
+) -> float:
+    """Max friendly density (Ch4 + 0.5*Ch5) inside `radius` of (gc, gr) over [t - dt_window, t + dt_window].
+
+    The +/-1.5s window cleanly accommodates brief Miner burrows AND smart 1s forward pre-casts directly
+    in front of advancing troops, while 100% rejecting empty-core buff dumps where troops aren't there!
+    """
+    if not (0 <= gc < GRID_SIZE and 0 <= gr < GRID_SIZE):
+        return 0.0
+    ri = int(math.ceil(radius))
+    r0, r1 = max(0, gr - ri), min(GRID_SIZE, gr + ri + 1)
+    c0, c1 = max(0, gc - ri), min(GRID_SIZE, gc + ri + 1)
+    sub_yy = _GRID_YY[r0:r1, c0:c1] - gr
+    sub_xx = _GRID_XX[r0:r1, c0:c1] - gc
+    circ = (sub_yy * sub_yy + sub_xx * sub_xx) <= (radius * radius)
+    if not circ.any():
+        return 0.0
+    lo = _idx_at_dt(times, t, -dt_window)
+    hi = _idx_at_dt(times, t, +dt_window)
+    best_pk = 0.0
+    for k in range(lo, hi + 1):
+        fr = s_map[k, 4, r0:r1, c0:c1] + 0.5 * s_map[k, 5, r0:r1, c0:c1]
+        pk = float(fr[circ].max())
+        if pk > best_pk:
+            best_pk = pk
+    return best_pk
+
+
+def _friendly_min_dist(
+    t: int,
+    times: np.ndarray,
+    s_map: np.ndarray,
+    gc: int,
+    gr: int,
+    *,
+    dt_window: float = 1.5,
+) -> float:
+    """Minimum distance (tiles) from (gc, gr) to any friendly troop/hero (Ch4 + 0.5*Ch5 >= 0.25) over +/-dt_window."""
+    if not (0 <= gc < GRID_SIZE and 0 <= gr < GRID_SIZE):
+        return 99.0
+    cx, cy = gc + 0.5, gr + 0.5
+    lo = _idx_at_dt(times, t, -dt_window)
+    hi = _idx_at_dt(times, t, +dt_window)
+    best_d = 99.0
+    for k in range(lo, hi + 1):
+        fr = s_map[k, 4] + 0.5 * s_map[k, 5]
+        ys, xs = np.where(fr >= 0.25)
+        if len(xs) > 0:
+            d = float(np.sqrt(((xs.astype(np.float32) + 0.5 - cx) ** 2 + (ys.astype(np.float32) + 0.5 - cy) ** 2).min()))
+            if d < best_d:
+                best_d = d
+    return best_d
+
+
 def _eval_rage_cast_state(
     t: int,
     times: np.ndarray,
@@ -305,12 +368,16 @@ def _eval_rage_cast_state(
 ) -> dict:
     """Pure cast-time state assessment for CC Rage (slot 17) inside its 5.5-tile circle (NO post-cast window, NO d_edge!).
 
-    Respects active 26s Overgrowth suppression: overgrown buildings in Ch 0 / Ch 1 are invisible/untargetable!
+    Requires friendly troops (Ch4 + 0.5*Ch5 >= 0.35 over +/-1.5s) inside the 5.5t Rage circle AND
+    meaningful non-overgrown enemy targets/DPS!
     """
     rc_g = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
     rr_g = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
     if not (0 <= rc_g < GRID_SIZE and 0 <= rr_g < GRID_SIZE):
-        return {"valid": False, "n_core5": 0, "has_th5": False, "has_guard5": False, "n_ehero5": 0, "dps_t": 0.0, "has_dps": False}
+        return {"valid": False, "no_troops": True, "friendly_pk": 0.0, "n_core5": 0, "has_th5": False, "has_guard5": False, "n_ehero5": 0, "dps_t": 0.0, "has_dps": False}
+
+    friendly_pk = _friendly_presence_in_circle(t, times, s_map, rc_g, rr_g, radius=5.5, dt_window=1.5)
+    no_troops = friendly_pk < 0.35
 
     cx, cy = rc_g + 0.5, rr_g + 0.5
     r0, r1 = max(0, rr_g - 6), min(GRID_SIZE, rr_g + 7)
@@ -336,8 +403,8 @@ def _eval_rage_cast_state(
 
     has_dps = incoming_dps is not None and len(incoming_dps) == len(times)
     dps_t = float(incoming_dps[_idx_at_dt(times, t, -0.5) : t + 1, 0].max()) if has_dps else 0.0
-    # Valid when hitting TH/Guardian/>=2 core buildings OR engaging high incoming DPS / enemy heroes under fire
-    valid = (
+    # Valid ONLY when friendly troops are present inside the Rage circle AND hitting core/TH/Guardian/DPS
+    has_targets = (
         has_th5
         or has_guard5
         or (n_core5 >= 2)
@@ -345,8 +412,11 @@ def _eval_rage_cast_state(
         or (n_core5 >= 1 and dps_t >= 450.0)
         or (n_ehero5 >= 1 and dps_t >= 450.0)
     )
+    valid = (not no_troops) and has_targets
     return {
         "valid": valid,
+        "no_troops": no_troops,
+        "friendly_pk": friendly_pk,
         "n_core5": n_core5,
         "has_th5": has_th5,
         "has_guard5": has_guard5,
@@ -622,6 +692,8 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
     og_corridor_flags = np.zeros(t_len, dtype=bool)
     og_empty_flags = np.zeros(t_len, dtype=bool)
     rage_empty_flags = np.zeros(t_len, dtype=bool)
+    heal_no_troop_flags = np.zeros(t_len, dtype=bool)
+    far_unengaged_flags = np.zeros(t_len, dtype=bool)
 
     # Pre-evaluate pure instantaneous cast-time states for Tome (9) & Rage (17) WITH active 26s Overgrowth masking
     # so their +-3.0s sync bonus is STRICTLY mutually gated (prevents edge/overgrown casts from gaming sync!).
@@ -664,11 +736,12 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
         og_c_t = _active_og_centers(t, times, og_casts)
         og_m_t = _og_suppress_mask(og_c_t, radius=7.2)
 
-        if s == 11:  # Healing Spell: DPS + gated damage-load credit + anti-Tome/anti-Heal overlap (masks overgrown Ch 1!)
+        if s == 11:  # Healing Spell: friendly troop presence hard gate + DPS/load credit + anti-Tome/anti-Heal overlap
             lo_a, hi_a = _idx_at_dt(times, t, 1.5), min(t_len, _idx_at_dt(times, t, 5.5) + 1)
             army_alive_after = float(army_mass[lo_a:hi_a].mean()) > 0.5 if hi_a > lo_a else True
             hc = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
             hr = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
+            heal_friendly_pk = _friendly_presence_in_circle(t, times, s_map, hc, hr, radius=5.5, dt_window=1.5)
             if 0 <= hc < GRID_SIZE and 0 <= hr < GRID_SIZE:
                 r0, r1 = max(0, hr - 7), min(GRID_SIZE, hr + 8)
                 c0, c1 = max(0, hc - 7), min(GRID_SIZE, hc + 8)
@@ -684,7 +757,11 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
             overlaps_prev_heal = active_heal_here or any(
                 0.0 < float(times[t] - times[ht]) <= 8.5 for ht in heal_ticks if ht < t
             )
-            if overlaps_tome or overlaps_prev_heal:
+            if heal_friendly_pk < 0.35:
+                # Hard gate: ZERO friendly troops inside Heal circle over +/-1.5s -> empty-ground dump!
+                heal_no_troop_flags[t] = True
+                r_act[t] = -0.22  # Triggers AWR_w=0 + slot UL + grid UL (NO hardcoded Heal cooldown!)
+            elif overlaps_tome or overlaps_prev_heal:
                 r_act[t] = -0.14  # Wasted Heal during Tome invulnerability or stacked onto active Heal
             elif has_dps:
                 dl_now = float(damage_load_curve[_idx_at_dt(times, t, -0.5) : t + 1].max())
@@ -712,11 +789,11 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
         elif s == 9:  # Grand Warden Eternal Tome: PURE instantaneous cast-time threat (NO post-cast window, NO d_edge!)
             r_act[t] = _score_warden_tome(t, times, tome_infos[t], rage_ticks, rage_valid_map)
 
-        elif s == 17:  # CC Rage Spell: PURE instantaneous 5.5t real-footprint target + DPS + mutually-gated Tome sync (NO post-cast window, NO d_edge!)
+        elif s == 17:  # CC Rage Spell: friendly presence hard gate + 5.5t real-footprint target + DPS + Tome sync (NO d_edge!)
             rinfo = rage_infos[t]
             if not rinfo["valid"]:
                 rage_empty_flags[t] = True
-                r_act[t] = -0.18  # Triggers AWR_w=0.0 + slot & grid Unlikelihood (NO d_edge penalty!)
+                r_act[t] = -0.22 if rinfo.get("no_troops", False) else -0.18  # Triggers AWR_w=0.0 + slot & grid UL
             else:
                 core_term = 0.065 * min(int(rinfo["n_core5"]), 4)
                 th_term = 0.14 if rinfo["has_th5"] else 0.0
@@ -733,10 +810,11 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
                 tome_bonus = 0.10 if has_valid_tome_syn else 0.0
                 r_act[t] = float(np.clip(core_term + th_term + guard_term + ehero_term + dps_term + tome_bonus, 0.08, 0.44))
 
-        elif s == 12:  # Freeze Spell: live non-overgrown core defense density within 4t + stagger vs RC!
+        elif s == 12:  # Freeze Spell: engagement range (<=11t) + live non-overgrown core density within 4t + stagger vs RC!
             dt_rc = float(np.min(np.abs(times[rc_ticks] - times[t]))) if len(rc_ticks) > 0 else 99.0
             fc = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
             fr = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
+            frz_min_d = _friendly_min_dist(t, times, s_map, fc, fr, dt_window=1.5)
             if 0 <= fc < GRID_SIZE and 0 <= fr < GRID_SIZE:
                 r0, r1 = max(0, fr - 4), min(GRID_SIZE, fr + 5)
                 c0, c1 = max(0, fc - 4), min(GRID_SIZE, fc + 5)
@@ -768,7 +846,11 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
                 and (frz_ch2_max < 0.45)
                 and (frz_ehero_max < 0.30)
             )
-            if is_empty_freeze:
+            if frz_min_d > 11.0:
+                # Cast > 11 tiles away from any friendly troop/hero -> unengaged distant empty-core Freeze!
+                far_unengaged_flags[t] = True
+                r_act[t] = -0.22
+            elif is_empty_freeze:
                 freeze_empty_flags[t] = True
                 r_act[t] = -0.24 if dt_rc <= 6.5 else -0.22
             elif dt_rc <= 6.5:
@@ -827,8 +909,15 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
             else:
                 r_act[t] = 0.03
 
-        elif s in (13, 15):  # Totem (13) / Poison (15): reward army preservation & push past Guardian
-            if army_ratio_5s >= 0.45 and dest_gain_6s >= 0.04:
+        elif s in (13, 15):  # Totem (13) / Poison (15): engagement range (<=11t) + army preservation & push
+            tc = int(a_grid[t, 0]) if (a_grid is not None and t < len(a_grid)) else -1
+            tr = int(a_grid[t, 1]) if (a_grid is not None and t < len(a_grid)) else -1
+            tp_min_d = _friendly_min_dist(t, times, s_map, tc, tr, dt_window=1.5)
+            if tp_min_d > 11.0:
+                # Far unengaged cast > 11 tiles from friendly army/heroes -> negative + UL!
+                far_unengaged_flags[t] = True
+                r_act[t] = -0.20
+            elif army_ratio_5s >= 0.45 and dest_gain_6s >= 0.04:
                 r_act[t] = float(np.clip(0.06 + 0.6 * dest_gain_6s, 0.05, 0.20))
             elif army_ratio_5s < 0.25:
                 r_act[t] = -0.10
@@ -838,6 +927,8 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
     ep["og_corridor_flags"] = og_corridor_flags
     ep["og_empty_flags"] = og_empty_flags
     ep["rage_empty_flags"] = rage_empty_flags
+    ep["heal_no_troop_flags"] = heal_no_troop_flags
+    ep["far_unengaged_flags"] = far_unengaged_flags
     return r_env, r_act
 
 
@@ -1361,6 +1452,10 @@ def assign_step_credit_and_gae(
     n_og_empty = 0
     n_rage_total = 0
     n_rage_empty = 0
+    n_heal_total = 0
+    n_heal_no_troop = 0
+    n_far_unengaged = 0
+    noop_dv_by_bkt: dict[int, list[float]] = {}
 
     # Compute strictly Out-of-Fold 5-fold Base-Grouped win-prob Critics for zero-memorization Delta-V credit!
     oof_res = _compute_oof_win_probs(ds, device) if ref_model.prob_head is not None else None
@@ -1420,7 +1515,22 @@ def assign_step_credit_and_gae(
             gae[t] = running_gae
 
         ep_times = ep["times"] if ("times" in ep and len(ep["times"]) == t_len) else (ep["s_vec"][:, 0] * 180.0)
-        # Multi-step win-probability shift Delta-V = mean_{k in {4,6,8}s} V_prob(s_{t+k}) - V_prob(s_t)
+        t0_sec = float(ep_times[0]) if t_len > 0 else 0.0
+        # Collect time-bucketed No-Op natural drift E[Delta-V | t_bucket, noop] on non-expert AI episodes
+        # so early 4-10s casts do NOT free-ride on natural outer-row destruction progress!
+        if not ep.get("is_expert", False):
+            a_arr = ep["a_slot"]
+            for ti in range(0, t_len, 5):
+                if int(a_arr[ti]) != 0:
+                    continue
+                lo_n = max(0, ti - 5)
+                hi_n = min(t_len, ti + 6)
+                if (a_arr[lo_n:hi_n] != 0).any():
+                    continue
+                v_after_n = float(np.mean([v_prob[_idx_at_dt(ep_times, ti, dt_k)] for dt_k in (4.0, 6.0, 8.0)]))
+                bkt = min(14, int(max(0.0, float(ep_times[ti]) - t0_sec) // 5.0))
+                noop_dv_by_bkt.setdefault(bkt, []).append(v_after_n - float(v_prob[ti]))
+        # Multi-step win-probability shift raw Delta-V = mean_{k in {4,6,8}s} V_prob(s_{t+k}) - V_prob(s_t)
         dv_prob = np.zeros(t_len, dtype=np.float32)
         act_idx = np.flatnonzero(ep["a_slot"] != 0)
         for ti in act_idx:
@@ -1455,12 +1565,9 @@ def assign_step_credit_and_gae(
         ep["dv_prob"] = dv_prob
         ep["ep_adv"] = ep_adv
 
-        t0_sec = float(ep_times[0]) if t_len > 0 else 0.0
         for ti in act_idx:
             g_val = float(gae[ti])
-            dv_val = float(dv_prob[ti])
             all_act_gae.append(g_val)
-            all_act_dv.append(dv_val)
             all_act_ep_adv.append(float(ep_adv))
             all_act_r.append(float(r_act[ti]))
             dt_sec = float(ep_times[ti]) - t0_sec
@@ -1470,11 +1577,16 @@ def assign_step_credit_and_gae(
                 gae_by_bucket["10-30s"].append(g_val)
             else:
                 gae_by_bucket[">30s"].append(g_val)
-            if int(ep["a_slot"][ti]) == 12:
+            sl_ti = int(ep["a_slot"][ti])
+            if sl_ti == 11:
+                n_heal_total += 1
+                if ep.get("heal_no_troop_flags") is not None and bool(ep["heal_no_troop_flags"][ti]):
+                    n_heal_no_troop += 1
+            elif sl_ti == 12:
                 n_freeze_total += 1
                 if ep.get("freeze_empty_flags") is not None and bool(ep["freeze_empty_flags"][ti]):
                     n_freeze_empty += 1
-            elif int(ep["a_slot"][ti]) == 18:
+            elif sl_ti == 18:
                 n_og_total += 1
                 if ep.get("og_th_seal_flags") is not None and bool(ep["og_th_seal_flags"][ti]):
                     n_og_th_seal += 1
@@ -1482,15 +1594,36 @@ def assign_step_credit_and_gae(
                     n_og_corridor += 1
                 if ep.get("og_empty_flags") is not None and bool(ep["og_empty_flags"][ti]):
                     n_og_empty += 1
-            elif int(ep["a_slot"][ti]) == 17:
+            elif sl_ti == 17:
                 n_rage_total += 1
                 is_empty_r = ep.get("rage_empty_flags") is not None and bool(ep["rage_empty_flags"][ti])
                 if is_empty_r:
                     n_rage_empty += 1
-                    if not ep.get("is_expert", False):
-                        rage_dv_empty.append(dv_val)
-                elif not ep.get("is_expert", False):
-                    rage_dv_valid.append(dv_val)
+            if ep.get("far_unengaged_flags") is not None and bool(ep["far_unengaged_flags"][ti]):
+                n_far_unengaged += 1
+
+    # Subtract time-bucketed No-Op baseline drift E[Delta-V | t_bucket, noop] from every action's dv_prob!
+    all_noop_dvs = [v for vs in noop_dv_by_bkt.values() for v in vs]
+    global_noop_drift = float(np.mean(all_noop_dvs)) if all_noop_dvs else 0.0
+    noop_drift_map: dict[int, float] = {
+        b: (float(np.mean(vs)) if len(vs) >= 10 else global_noop_drift)
+        for b, vs in noop_dv_by_bkt.items()
+    }
+    for ep in ds.episodes:
+        t_len_e = len(ep["a_slot"])
+        ep_ts = ep["times"] if ("times" in ep and len(ep["times"]) == t_len_e) else (ep["s_vec"][:, 0] * 180.0)
+        t0_e = float(ep_ts[0]) if t_len_e > 0 else 0.0
+        dv_arr = ep["dv_prob"]
+        for ti in np.flatnonzero(ep["a_slot"] != 0):
+            bkt = min(14, int(max(0.0, float(ep_ts[ti]) - t0_e) // 5.0))
+            dv_arr[ti] = float(dv_arr[ti]) - noop_drift_map.get(bkt, global_noop_drift)
+            all_act_dv.append(float(dv_arr[ti]))
+            if int(ep["a_slot"][ti]) == 17 and (not ep.get("is_expert", False)):
+                is_empty_r = ep.get("rage_empty_flags") is not None and bool(ep["rage_empty_flags"][ti])
+                if is_empty_r:
+                    rage_dv_empty.append(float(dv_arr[ti]))
+                else:
+                    rage_dv_valid.append(float(dv_arr[ti]))
 
     gae_mean = float(np.mean(all_act_gae)) if all_act_gae else 0.0
     gae_std = max(float(np.std(all_act_gae)), 1e-4) if all_act_gae else 1.0
@@ -1566,9 +1699,9 @@ def assign_step_credit_and_gae(
             w[noop_m_exp] = np.clip(np.maximum(w[noop_m_exp], float(expert_noop_weight)), min_weight, max_weight)
         else:
             bad_mask = (a_slot != 0) & (r_act < 0.0)
-            slot_ul_slots = np.isin(a_slot, [10, 12, 17])
+            slot_ul_slots = np.isin(a_slot, [10, 11, 12, 13, 15, 17])
             severe_slot_bad = (slot_ul_slots & (r_act <= -0.18)) | ((a_slot == 18) & (r_act <= -0.24))
-            spatial_ul_slots = np.isin(a_slot, [12, 17, 18])
+            spatial_ul_slots = np.isin(a_slot, [11, 12, 13, 15, 17, 18])
             severe_grid_bad = spatial_ul_slots & (r_act <= -0.18)
             zero_awr = severe_slot_bad | severe_grid_bad
             if bad_mask.any():
@@ -1595,14 +1728,19 @@ def assign_step_credit_and_gae(
         )
         rv_str = f"{np.mean(rage_dv_valid):+.4f}(n={len(rage_dv_valid)})" if rage_dv_valid else "n=0"
         re_str = f"{np.mean(rage_dv_empty):+.4f}(n={len(rage_dv_empty)})" if rage_dv_empty else "n=0"
+        nd_str = " ".join(
+            f"{b*5}-{(b+1)*5}s:{noop_drift_map.get(b, global_noop_drift):+.4f}" for b in (0, 1, 2, 3, 4)
+        )
         print(
-            f"\n[CREDIT-ASSIGNMENT] Calibrated Delta-V + Short-Horizon Credit (gamma={gamma}, lam={gae_lambda}, "
+            f"\n[CREDIT-ASSIGNMENT] Drift-Subtracted OOF Delta-V + Troop-Gated Credit (gamma={gamma}, lam={gae_lambda}, "
             f"r_act_rms={r_act_scale:.3f}, dv_rms={dv_scale:.4f}, bad_cap<={bad_act_max_weight:.2f}, "
             f"max_w(r<0)={max_bad_w_seen:.2f}, capped={n_bad_capped}, "
+            f"heal_notroop={n_heal_no_troop}/{n_heal_total}, far_uneng={n_far_unengaged}, "
             f"freeze_empty={n_freeze_empty}/{n_freeze_total}, "
             f"og(th={n_og_th_seal},corr={n_og_corridor},empty={n_og_empty})/{n_og_total}, "
             f"rage_empty={n_rage_empty}/{n_rage_total}):"
         )
+        print(f"  [NOOP-DRIFT BASELINE] {nd_str} (global={global_noop_drift:+.4f})")
         print(f"  [DELTA-V RAGE CHECK] valid_core_rage dV={rv_str} vs empty_perim_rage dV={re_str}")
         print(f"  [GAE-BY-TIME] {b_str}")
         print(
@@ -1884,6 +2022,12 @@ def main() -> None:
     parser.add_argument("--critic-warmup-lr", type=float, default=1e-3, help="LR for frozen-policy Critic warm-up")
     parser.add_argument("--prob-coef", type=float, default=0.35, help="BCE loss weight for calibrated (P(3*), P(TH)) prob_head")
     parser.add_argument("--no-win-prob-critic", action="store_true", help="Disable direct s_vec critic skip & dual win-prob head")
+    parser.add_argument(
+        "--policy-vec-dim",
+        type=int,
+        default=0,
+        help="s_vec dims fed to policy global_mlp (0=auto: 34 when 44-dim ledger Critic is active, blocking replay-vs-live shortcut in dims 34..43)",
+    )
     parser.add_argument("--beta", type=float, default=0.80, help="AWR temperature on normalized advantage")
     parser.add_argument("--max-weight", type=float, default=6.0, help="Upper clip on exp(A/beta) advantage weight")
     parser.add_argument("--bad-act-max-weight", type=float, default=BAD_ACT_MAX_WEIGHT, help="Hard AWR_w cap when r_act < 0")
@@ -1993,6 +2137,14 @@ def main() -> None:
     ckpt_vec_dim = int(cfg.get("in_vec_dim", 28))
     target_vec_dim = max(ckpt_vec_dim, data_vec_dim)
     use_win_prob_critic = not args.no_win_prob_critic
+    if args.policy_vec_dim > 0:
+        policy_vec_dim = min(target_vec_dim, int(args.policy_vec_dim))
+    elif use_win_prob_critic and target_vec_dim >= 44:
+        # Decouple policy global_mlp (strictly aligned 34 dims) from full 44-dim Critic/prob_head!
+        # Eliminates replay-vs-live distribution shortcuts in dims 34..43 AND gives exact warm-start on global_mlp.
+        policy_vec_dim = 34
+    else:
+        policy_vec_dim = target_vec_dim
     model = FactorizedBattlePolicy(
         in_map_channels=cfg.get("in_map_channels", 13),
         in_vec_dim=target_vec_dim,
@@ -2002,18 +2154,32 @@ def main() -> None:
         dropout=args.dropout,
         critic_use_svec=use_win_prob_critic,
         has_prob_head=use_win_prob_critic,
+        policy_vec_dim=policy_vec_dim,
     ).to(device)
     st = dict(ckpt["model_state"])
-    if target_vec_dim > ckpt_vec_dim and "global_mlp.0.weight" in st:
+    if "global_mlp.0.weight" in st:
         old_w = st["global_mlp.0.weight"]
-        new_w = torch.zeros((old_w.shape[0], target_vec_dim), dtype=old_w.dtype, device=old_w.device)
-        new_w[:, : old_w.shape[1]] = old_w
-        st["global_mlp.0.weight"] = new_w
-        print(
-            f"[STAGE2-RL-GAE] Expanded global_mlp.0.weight {ckpt_vec_dim} -> {target_vec_dim} "
-            f"(+{target_vec_dim - ckpt_vec_dim} dims, zero-initialized for exact policy warm-start)",
-            flush=True,
-        )
+        if policy_vec_dim > old_w.shape[1]:
+            new_w = torch.zeros((old_w.shape[0], policy_vec_dim), dtype=old_w.dtype, device=old_w.device)
+            new_w[:, : old_w.shape[1]] = old_w
+            st["global_mlp.0.weight"] = new_w
+            print(
+                f"[STAGE2-RL-GAE] Expanded global_mlp.0.weight {old_w.shape[1]} -> {policy_vec_dim} "
+                f"(+{policy_vec_dim - old_w.shape[1]} dims, zero-initialized for exact policy warm-start)",
+                flush=True,
+            )
+        elif policy_vec_dim < old_w.shape[1]:
+            st["global_mlp.0.weight"] = old_w[:, :policy_vec_dim].clone()
+            print(
+                f"[STAGE2-RL-GAE] Sliced global_mlp.0.weight {old_w.shape[1]} -> {policy_vec_dim} "
+                f"(policy strictly on aligned dims, Critic uses full {target_vec_dim} dims)",
+                flush=True,
+            )
+    print(
+        f"[STAGE2-RL-GAE] Feature routing: policy global_mlp={policy_vec_dim}d (shortcut-free) | "
+        f"Critic/prob_head={target_vec_dim}d (full 44d ledger)",
+        flush=True,
+    )
     # Drop mismatched value_head / prob_head shapes when upgrading from legacy critic -> s_vec-connected dual Critic
     cur_sd = model.state_dict()
     dropped_keys = [k for k, v in list(st.items()) if k not in cur_sd or cur_sd[k].shape != v.shape]
@@ -2353,6 +2519,7 @@ def main() -> None:
                     "config": {
                         "in_map_channels": model.in_map_channels,
                         "in_vec_dim": model.in_vec_dim,
+                        "policy_vec_dim": model.policy_vec_dim,
                         "hidden_ch": model.hidden_ch,
                         "global_dim": model.global_dim,
                         "num_slots": model.num_slots,

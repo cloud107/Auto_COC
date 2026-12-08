@@ -1175,6 +1175,11 @@ class BattlefieldGridEncoder:
         self.pre_bgr = cv2.resize(
             cv2.cvtColor(pre_rgb_full, cv2.COLOR_RGB2BGR), VIEWPORT, interpolation=cv2.INTER_AREA
         )
+        self._pre_bgr_half = cv2.resize(
+            self.pre_bgr,
+            (reference_gray.shape[1], reference_gray.shape[0]),
+            interpolation=cv2.INTER_AREA,
+        )
         self._init_buildings(layout, profiles, reference_gray)
 
         # Ch 7: Legal outer-lawn deployment mask from normalized 1000x800 pre-deployment screenshot
@@ -1380,30 +1385,53 @@ class BattlefieldGridEncoder:
             return transform @ pt
         return pt[:2]
 
-    def update_alive_buildings(self, now: float, transform, gray) -> None:
-        """Update alive flags for defenses AND zero-label non-defense buildings using NCC against pre.png."""
+    def update_alive_buildings(self, now: float, transform, gray, frame_bgr: np.ndarray | None = None) -> None:
+        """Update alive flags for defenses AND zero-label non-defense buildings using tightened NCC + color/contrast check."""
         if transform is None or gray is None:
             return
+        fr_half = None
+        if frame_bgr is not None and getattr(self, "_pre_bgr_half", None) is not None:
+            if frame_bgr.shape[1] == gray.shape[1] and frame_bgr.shape[0] == gray.shape[0]:
+                fr_half = frame_bgr
+            else:
+                fr_half = cv2.resize(frame_bgr, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_AREA)
         for b in (*self.buildings, *self.non_defense_buildings):
             if not b.patches:
                 continue
             matched = False
-            for patch_center, patch in b.patches:
-                x, y = np.rint((transform @ np.r_[np.asarray(patch_center) * 2.0, 1.0]) / 2.0).astype(int)
-                if not (12 <= x < gray.shape[1] - 12 and 12 <= y < gray.shape[0] - 12):
+            for (u, v), patch in b.patches:
+                x, y = np.rint((transform @ np.r_[np.asarray((u, v)) * 2.0, 1.0]) / 2.0).astype(int)
+                # Camera is already aligned: tighten search radius from +/-11px to +/-4px half-res (+/-8px full-res)
+                # (13x13 patch inside 21x21 window -> 9x9 NCC map) to stop rubble craters from matching nearby textures.
+                if not (11 <= x < gray.shape[1] - 11 and 11 <= y < gray.shape[0] - 11):
                     continue
-                sim = cv2.matchTemplate(
-                    gray[y - 11:y + 12, x - 11:x + 12], patch, cv2.TM_CCOEFF_NORMED
-                ).max()
-                if sim >= 0.72:
-                    matched = True
-                    b.last_seen = now
-                    break
+                m = cv2.matchTemplate(
+                    gray[y - 10:y + 11, x - 10:x + 11], patch, cv2.TM_CCOEFF_NORMED
+                )
+                _, sim, _, max_loc = cv2.minMaxLoc(m)
+                if sim < 0.72:
+                    continue
+                cx = x + max_loc[0] - 4
+                cy = y + max_loc[1] - 4
+                cur_g = gray[cy - 6:cy + 7, cx - 6:cx + 7]
+                # Reject flat/low-contrast brown rubble craters whose zero-mean NCC randomly spikes
+                std_ratio = float(cur_g.std()) / max(float(patch.std()), 1.0)
+                if not (0.55 <= std_ratio <= 1.65):
+                    continue
+                if fr_half is not None:
+                    cur_bgr = fr_half[cy - 6:cy + 7, cx - 6:cx + 7]
+                    pre_p = self._pre_bgr_half[v - 6:v + 7, u - 6:u + 7]
+                    l1_bgr = float(np.abs(cur_bgr.astype(np.float32) - pre_p.astype(np.float32)).mean())
+                    if l1_bgr > 28.0:
+                        continue
+                matched = True
+                b.last_seen = now
+                break
             # Guard against clock resets (e.g. funnel elapsed_b -> main_wave elapsed_main): never let a future
             # last_seen freeze destroyed buildings alive for 30+ seconds!
             if not matched and b.last_seen > now + 0.5:
                 b.last_seen = -99.0
-            b.alive = matched or ((now - b.last_seen) <= 1.5)
+            b.alive = matched or ((now - b.last_seen) <= 0.9)
             if not b.alive:
                 b.hp_frac = 0.0
 
@@ -1530,7 +1558,7 @@ class BattlefieldGridEncoder:
         """Build S_spatial (8, 44, 44) and S_global (D,) for the current 10Hz decision tick."""
         t_track = float(clock_now) if clock_now is not None else float(now)
         if transform is not None and gray is not None:
-            self.update_alive_buildings(t_track, transform, gray)
+            self.update_alive_buildings(t_track, transform, gray, frame_bgr=frame_bgr)
         inv = cv2.invertAffineTransform(transform) if transform is not None else None
         army_hint_tile = None
         if army_groups:

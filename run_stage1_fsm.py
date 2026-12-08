@@ -675,6 +675,7 @@ def run_stage1(adb, args):
     funnel_log = {"samples": []}
     funnel_extended_logged = False
     max_funnel_extend_s = 3.0
+    dragon_trail_tiles: list[np.ndarray] = []
 
     with closing(healing_frames(adb, templates, viewport, funnel_log)) as fframes:
         for fs in fframes:
@@ -690,7 +691,14 @@ def run_stage1(adb, args):
                 )
                 if can_extend:
                     live_rt = retarget_main_line_to_outer_buildings(
-                        plan, encoder.deployable_mask, encoder.buildings, encoder.non_defense_buildings
+                        plan,
+                        encoder.deployable_mask,
+                        encoder.buildings,
+                        encoder.non_defense_buildings,
+                        dragon_tile=dragon_last_tile,
+                        dragon_trail=dragon_trail_tiles,
+                        queen_tile=np.asarray(plan["queen_flank"], dtype=float) if queen_deployed else None,
+                        dragon_alive=dragon_still_alive,
                     )
                     live_raw_span = float(live_rt.get("raw_rim_span", 0.0))
                     live_n_outer = len(live_rt.get("outer_targets") or [])
@@ -740,7 +748,7 @@ def run_stage1(adb, args):
             # Track Dragon Duke, Guardian & outer non-defense funnel clearance continuously during funnel!
             ftr, fgray = camera.align(fs.frame)
             if ftr is not None and fgray is not None:
-                encoder.update_alive_buildings(elapsed_b, ftr, fgray)
+                encoder.update_alive_buildings(elapsed_b, ftr, fgray, frame_bgr=fs.frame)
             live_g_tile_s1 = None
             if guardian_tracker is not None and ftr is not None:
                 g_px_s1, _ = guardian_tracker.observe(
@@ -764,6 +772,7 @@ def run_stage1(adb, args):
                 if obs is not None:
                     inv_f = cv2.invertAffineTransform(ftr)
                     dragon_last_tile = encoder.viewport_to_tile(inv_f @ np.r_[obs.position, 1.0])
+                    dragon_trail_tiles.append(dragon_last_tile.copy())
 
             confirmed_s1: list[dict] = []
             air_score_s1 = 0.0
@@ -946,7 +955,14 @@ def run_stage1(adb, args):
     # alive tracking from the funnel phase) so Miners clear remaining outer trash in ~1s and push into the core
     # synchronized with Hogs under Grand Warden's aura instead of splitting sideways!
     retarget = retarget_main_line_to_outer_buildings(
-        plan, encoder.deployable_mask, encoder.buildings, encoder.non_defense_buildings
+        plan,
+        encoder.deployable_mask,
+        encoder.buildings,
+        encoder.non_defense_buildings,
+        dragon_tile=dragon_last_tile,
+        dragon_trail=dragon_trail_tiles,
+        queen_tile=np.asarray(plan["queen_flank"], dtype=float) if queen_deployed else None,
+        dragon_alive=dragon_still_alive,
     )
     report["main_wave_retarget"] = {
         "retargeted": retarget["retargeted"],

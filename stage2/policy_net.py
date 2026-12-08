@@ -50,10 +50,12 @@ class FactorizedBattlePolicy(nn.Module):
         dropout: float = 0.0,
         critic_use_svec: bool = False,
         has_prob_head: bool = False,
+        policy_vec_dim: int | None = None,
     ):
         super().__init__()
         self.in_map_channels = in_map_channels
         self.in_vec_dim = in_vec_dim
+        self.policy_vec_dim = int(policy_vec_dim) if policy_vec_dim is not None else int(in_vec_dim)
         self.hidden_ch = hidden_ch
         self.global_dim = global_dim
         self.num_slots = num_slots
@@ -69,7 +71,7 @@ class FactorizedBattlePolicy(nn.Module):
         self.register_buffer("coord_grid", torch.cat([xs, ys], dim=1), persistent=False)
 
         self.global_mlp = nn.Sequential(
-            nn.Linear(in_vec_dim, global_dim),
+            nn.Linear(self.policy_vec_dim, global_dim),
             nn.LayerNorm(global_dim),
             nn.SiLU(),
             nn.Linear(global_dim, global_dim),
@@ -157,7 +159,7 @@ class FactorizedBattlePolicy(nn.Module):
     def encode(self, s_map: torch.Tensor, s_vec: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode (s_map, s_vec) -> (f_map [B,C,44,44], joint_z [B,D], g_emb [B,D])."""
         b = s_map.shape[0]
-        g_emb = self.global_mlp(s_vec)
+        g_emb = self.global_mlp(s_vec[:, : self.policy_vec_dim])
         x = torch.cat([s_map, self.coord_grid.expand(b, -1, -1, -1)], dim=1)
 
         f1 = self.enc1(self.stem(x), g_emb)                       # (B, C, 44, 44)

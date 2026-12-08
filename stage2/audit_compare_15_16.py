@@ -12,10 +12,11 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from potential_fsm import SLOTS, compute_action_masks
 from stage2.dataset import BattleTrajectoryDataset, GRID_SIZE, discover_trajectories
 from stage2.eval_offline import SLOT_NAMES
 from stage2.policy_net import FactorizedBattlePolicy
-from stage2.train_rl import _roc_auc_binary
+from stage2.train_rl import _friendly_min_dist, _friendly_presence_in_circle, _roc_auc_binary
 
 
 def load_model(ckpt_path: pathlib.Path, device: torch.device) -> FactorizedBattlePolicy:
@@ -29,6 +30,7 @@ def load_model(ckpt_path: pathlib.Path, device: torch.device) -> FactorizedBattl
         num_slots=cfg.get("num_slots", 18),
         critic_use_svec=bool(cfg.get("critic_use_svec", False)),
         has_prob_head=bool(cfg.get("has_prob_head", False)),
+        policy_vec_dim=cfg.get("policy_vec_dim", None),
     ).to(device)
     m.load_state_dict(ck["model_state"])
     m.eval()
@@ -55,6 +57,14 @@ def audit_model(name: str, model: FactorizedBattlePolicy, ds: BattleTrajectoryDa
 
     # Counterfactual Rage check on frames where Rage (17) is legal
     rage_p_core, rage_p_perim = [], []
+    # Gate 2 checks: early <8s empty-core Heal/Rage casts & friendly troop coverage inside predicted circles (raw vs live-masked)
+    early_empty_raw = 0
+    early_empty_masked = 0
+    cov_raw = {s: [0, 0] for s in (11, 17, 12, 13, 15)}      # [covered, total]
+    cov_masked = {s: [0, 0] for s in (11, 17, 12, 13, 15)}
+    yy_g, xx_g = np.mgrid[:GRID_SIZE, :GRID_SIZE]
+    gx_g = xx_g.astype(np.float32) + 0.5
+    gy_g = yy_g.astype(np.float32) + 0.5
 
     for ep in ds.episodes:
         s_map = ep["s_map"]
@@ -86,10 +96,72 @@ def audit_model(name: str, model: FactorizedBattlePolicy, ds: BattleTrajectoryDa
                 all_p3[st:en] = wp[:, 0]
                 all_pth[st:en] = wp[:, 1]
 
-            # Spatial L2 on GT action steps in this chunk
+            # Spatial L2 on GT action steps + predicted spell troop-coverage & early empty-core dump check
             for k_local in range(en - st):
                 ti = st + k_local
                 s = int(a_slot[ti])
+                t_rel = float(times[ti] - times[0])
+                pred_s = int(pr[k_local].argmax())
+                pred_p = float(pr[k_local, pred_s])
+                if pred_s in (11, 17, 12, 13, 15) and pred_p >= 0.40:
+                    sl_t = torch.tensor([pred_s], dtype=torch.long, device=device)
+                    gf_p = model.grid_cond(f_map[k_local : k_local + 1], g_emb[k_local : k_local + 1] + model.slot_embed(sl_t))
+                    gl_raw = model.grid_head(gf_p).flatten(1)
+                    # Raw prediction (old unmasked grid)
+                    gm_raw = torch.from_numpy(grid_mask[ti : ti + 1]).to(device).flatten(1)
+                    pg_r = int(gl_raw.masked_fill(~gm_raw, -1e4)[0].argmax().item())
+                    rr_r, rc_r = divmod(pg_r, GRID_SIZE)
+                    # Live-masked prediction (new Stage 2 troop-presence spatial + combat slot guardrail)
+                    fr_map = s_map[ti, 4] + 0.5 * s_map[ti, 5]
+                    has_fr = bool(float(fr_map.max()) >= 0.25)
+                    tot_dps_i = float(ep["s_vec"][ti, 28] * 1200.0) if ep["s_vec"].shape[1] >= 34 else 0.0
+                    dl_i = float(s_map[ti, 8].max())
+                    in_comb = (tot_dps_i >= 120.0) or (dl_i >= 0.12)
+                    if (not in_comb) and has_fr:
+                        fr_rr, fr_cc = np.unravel_index(int(np.argmax(fr_map)), fr_map.shape)
+                        d2_def = (gx_g - (fr_cc + 0.5)) ** 2 + (gy_g - (fr_rr + 0.5)) ** 2
+                        def_m = s_map[ti, 0] + s_map[ti, 1] + s_map[ti, 2]
+                        in_comb = bool((d2_def <= 72.25).any() and float(def_m[d2_def <= 72.25].max()) >= 0.25)
+                    masked_blocked = (not has_fr) or (pred_s in (11, 17) and (not in_comb))
+                    if pred_s in (11, 17):
+                        pk_raw = _friendly_presence_in_circle(ti, times, s_map, rc_r, rr_r, radius=5.5, dt_window=1.5)
+                        cov_raw[pred_s][1] += 1
+                        if pk_raw >= 0.35:
+                            cov_raw[pred_s][0] += 1
+                        elif t_rel < 8.0:
+                            early_empty_raw += 1
+                        if not masked_blocked:
+                            _, gm_live = compute_action_masks(
+                                {pred_s: 1}, [1, 1, 1, 1], s_map[ti, 7], pred_s,
+                                th_channel=s_map[ti, 0], army_channel=s_map[ti, 4], hero_channel=s_map[ti, 5],
+                            )
+                            gm_t = torch.from_numpy(gm_live[None, ...]).to(device).flatten(1)
+                            pg_m = int(gl_raw.masked_fill(~gm_t, -1e4)[0].argmax().item())
+                            rr_m, rc_m = divmod(pg_m, GRID_SIZE)
+                            pk_m = _friendly_presence_in_circle(ti, times, s_map, rc_m, rr_m, radius=5.5, dt_window=1.5)
+                            cov_masked[pred_s][1] += 1
+                            if pk_m >= 0.35:
+                                cov_masked[pred_s][0] += 1
+                            elif t_rel < 8.0:
+                                early_empty_masked += 1
+                    else:
+                        d_raw = _friendly_min_dist(ti, times, s_map, rc_r, rr_r, dt_window=1.5)
+                        cov_raw[pred_s][1] += 1
+                        if d_raw <= 11.0:
+                            cov_raw[pred_s][0] += 1
+                        if not masked_blocked:
+                            _, gm_live = compute_action_masks(
+                                {pred_s: 1}, [1, 1, 1, 1], s_map[ti, 7], pred_s,
+                                th_channel=s_map[ti, 0], army_channel=s_map[ti, 4], hero_channel=s_map[ti, 5],
+                            )
+                            gm_t = torch.from_numpy(gm_live[None, ...]).to(device).flatten(1)
+                            pg_m = int(gl_raw.masked_fill(~gm_t, -1e4)[0].argmax().item())
+                            rr_m, rc_m = divmod(pg_m, GRID_SIZE)
+                            d_m = _friendly_min_dist(ti, times, s_map, rc_m, rr_m, dt_window=1.5)
+                            cov_masked[pred_s][1] += 1
+                            if d_m <= 11.0:
+                                cov_masked[pred_s][0] += 1
+
                 if s in key_slots:
                     gt_hit[s].append(int(int(pr[k_local].argmax()) == s))
                     if s in (11, 12, 13, 15, 17, 18) and a_grid[ti, 0] >= 0 and a_grid[ti, 1] >= 0:
@@ -151,6 +223,22 @@ def audit_model(name: str, model: FactorizedBattlePolicy, ds: BattleTrajectoryDa
         print(f"  {s:<4} {SLOT_NAMES.get(s, '?'):<17} | {ep_fired[s]:>3}/{n_eps:<3} ({100*ep_fired[s]/max(1,n_eps):4.0f}%) | {ft:>10} | {mp:>8} | {gh:>6} | {l2:>9}")
     if rage_p_core and rage_p_perim:
         print(f"  [RAGE DISCIPLINE] Core/HighDPS P(17)={np.mean(rage_p_core):.3f} vs Perim/LowDPS P(17)={np.mean(rage_p_perim):.3f} (ratio={np.mean(rage_p_core)/max(1e-4, np.mean(rage_p_perim)):.2f}x)")
+    # Gate 2 troop-presence & early-dump summary
+    raw_tot = sum(v[1] for v in cov_raw.values())
+    raw_ok = sum(v[0] for v in cov_raw.values())
+    msk_tot = sum(v[1] for v in cov_masked.values())
+    msk_ok = sum(v[0] for v in cov_masked.values())
+    raw_buff_tot = cov_raw[11][1] + cov_raw[17][1]
+    raw_buff_ok = cov_raw[11][0] + cov_raw[17][0]
+    msk_buff_tot = cov_masked[11][1] + cov_masked[17][1]
+    msk_buff_ok = cov_masked[11][0] + cov_masked[17][0]
+    print(
+        f"  [GATE 2 TROOP-COVERAGE] <8s empty Heal/Rage: raw={early_empty_raw}, live_masked={early_empty_masked} | "
+        f"Buff(11/17) cov: raw={raw_buff_ok}/{raw_buff_tot} ({100*raw_buff_ok/max(1,raw_buff_tot):.1f}%), "
+        f"live_masked={msk_buff_ok}/{msk_buff_tot} ({100*msk_buff_ok/max(1,msk_buff_tot):.1f}%) | "
+        f"All(11/12/13/15/17) cov: raw={raw_ok}/{raw_tot} ({100*raw_ok/max(1,raw_tot):.1f}%), "
+        f"live_masked={msk_ok}/{msk_tot} ({100*msk_ok/max(1,msk_tot):.1f}%)"
+    )
     if model.prob_head is not None:
         print("  [LIVE CRITIC CALIBRATION ON HELD-OUT VAL EPS]")
         for aname in ("start", "t15", "t30", "t45", "core_entry"):
@@ -182,9 +270,10 @@ def main() -> None:
     print(f"Loaded {len(val_ds.episodes)} strictly held-out AI validation episodes (seed=42, ZERO train overlap)")
 
     for label, ckpt in [
-        ("iter15 (34-dim baseline)", ROOT / "models" / "stage2-rl-iter15.pt"),
-        ("iter16b (44-dim ai-pos=0.55)", ROOT / "models" / "stage2-rl-iter16b.pt"),
-        ("iter16c (44-dim balanced ai-pos=0.12)", ROOT / "models" / "stage2-rl-iter16c.pt"),
+        ("iter15 (34-dim Dev4 7/9)", ROOT / "models" / "stage2-rl-iter15.pt"),
+        ("iter16c (44-dim ai-pos=0.12 BUGGY)", ROOT / "models" / "stage2-rl-iter16c.pt"),
+        ("iter17 (from iter9, kl=0.08)", ROOT / "models" / "stage2-rl-iter17.pt"),
+        ("iter17d (from iter15, strong grid_ul + gentle slot_ul)", ROOT / "models" / "stage2-rl-iter17d.pt"),
     ]:
         if ckpt.exists():
             m = load_model(ckpt, device)

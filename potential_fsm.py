@@ -65,13 +65,20 @@ def compute_action_masks(
     *,
     th_channel: np.ndarray | None = None,
     overgrowth_th_exclusion_radius: float = 9.0,
+    army_channel: np.ndarray | None = None,
+    hero_channel: np.ndarray | None = None,
+    army_tile: np.ndarray | tuple[float, float] | None = None,
+    army_vel: np.ndarray | tuple[float, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute legal slot mask (19,) and spatial grid mask (44, 44) for BC/RL compatibility.
 
-    TH19 Overgrowth safety rule: when `selected_slot == 18` (overgrowth_spell) and the Town Hall is still
-    alive (`th_channel.max() > 0.25`), mask out all grid cells within `<= 9.0` tiles of the Town Hall center
-    (7-tile Overgrowth radius + 2-tile TH half-width) so Overgrowth can NEVER seal off the TH for 26s and
-    force a 1-star bypass. Automatically lifts once the Town Hall is destroyed!
+    Spatial physical guardrails:
+      - Overgrowth (18): while TH is alive (`th_channel.max() > 0.25`), exclude `<= 9.0t` around TH.
+      - Buff spells (Heal 11, Rage 17): restrict legal placement to within `<= 6.0t` of visible friendly
+        troops/heroes (`Ch4 + 0.5*Ch5 >= 0.25`) or `army_tile` (+1s velocity lead), physically preventing
+        empty-core casts 15 tiles ahead of the army (NO d_edge penalty, NO hardcoded Heal cooldown!).
+      - Disruption spells (Freeze 12, Totem 13, Poison 15): restrict to engagement range `<= 11.0t` of
+        visible friendly troops/heroes or `army_tile`.
     """
     slot_mask = np.zeros(NUM_SLOTS + 1, dtype=bool)
     slot_mask[0] = True  # No-Op is always legal
@@ -97,6 +104,47 @@ def compute_action_masks(
             yy, xx = np.mgrid[:GRID_SIZE, :GRID_SIZE]
             dist_sq = (xx.astype(np.float32) + 0.5 - th_c) ** 2 + (yy.astype(np.float32) + 0.5 - th_r) ** 2
             grid_mask[dist_sq <= (overgrowth_th_exclusion_radius ** 2)] = False
+        elif selected_slot in (
+            SLOTS["healing_spell"],
+            SLOTS["rage_spell"],
+            SLOTS["freeze_spell"],
+            SLOTS["totem_spell"],
+            SLOTS["poison_spell"],
+        ):
+            is_buff = selected_slot in (SLOTS["healing_spell"], SLOTS["rage_spell"])
+            rad = 6.0 if is_buff else 11.0
+            rad_i = int(round(rad))
+            friendly_seed = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.uint8)
+            has_info = False
+            if army_channel is not None or hero_channel is not None:
+                fr = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
+                if army_channel is not None:
+                    fr += army_channel.astype(np.float32)
+                if hero_channel is not None:
+                    fr += 0.5 * hero_channel.astype(np.float32)
+                friendly_seed[fr >= 0.25] = 1
+                has_info = True
+            if army_tile is not None and len(army_tile) >= 2:
+                has_info = True
+                ac = float(army_tile[0])
+                ar = float(army_tile[1])
+                c0 = int(np.clip(round(ac - 0.5), 0, GRID_SIZE - 1))
+                r0 = int(np.clip(round(ar - 0.5), 0, GRID_SIZE - 1))
+                friendly_seed[r0, c0] = 1
+                if army_vel is not None and len(army_vel) >= 2:
+                    vx = float(np.clip(army_vel[0], -2.5, 2.5))
+                    vy = float(np.clip(army_vel[1], -2.5, 2.5))
+                    c1 = int(np.clip(round(ac + vx - 0.5), 0, GRID_SIZE - 1))
+                    r1 = int(np.clip(round(ar + vy - 0.5), 0, GRID_SIZE - 1))
+                    friendly_seed[r1, c1] = 1
+            if has_info and friendly_seed.any():
+                ky, kx = np.mgrid[-rad_i:rad_i + 1, -rad_i:rad_i + 1]
+                kernel = ((kx * kx + ky * ky) <= (rad * rad)).astype(np.uint8)
+                # Pure numpy/scipy-free circular dilation via shifts or OpenCV
+                import cv2
+                troop_env = cv2.dilate(friendly_seed, kernel) > 0
+                if troop_env.any():
+                    grid_mask &= troop_env
     else:
         grid_mask = deployable_mask >= 0.5
     return slot_mask, grid_mask
@@ -237,13 +285,17 @@ def retarget_main_line_to_outer_buildings(
     deployable_mask: np.ndarray,
     buildings: list | None = None,
     non_defense_buildings: list | None = None,
+    *,
+    dragon_tile: np.ndarray | tuple[float, float] | None = None,
+    dragon_trail: list | None = None,
+    queen_tile: np.ndarray | tuple[float, float] | None = None,
+    dragon_alive: bool = False,
 ) -> dict:
     """Dynamically align main-wave deployment onto remaining alive outer buildings along the entry side.
 
-    After the Dragon Duke + Queen/Siege funnel runs, any still-alive outer perimeter buildings along the
-    entry flank cause Miners to peel sideways while Hogs jump straight into core defenses. Aligning the
-    4 Miner squads directly onto those remaining outer buildings (within Grand Warden's ~9-tile aura) lets
-    Miners clear the remaining outer rim in ~1s so Miners, Hogs, and Heroes enter the core together as one pack.
+    Strictly respects cleared flank corners (including perpendicular-wrapped Dragon/Queen flanks from
+    opening_planner) AND live Dragon Duke swept position so main wave enters the uncleared center
+    corridor between Dragon's cleared zone and Queen's cleared zone instead of dropping onto rubble!
     """
     side = plan["side"]
     deploy_rows, deploy_cols = np.where(deployable_mask >= 0.5)
@@ -268,28 +320,89 @@ def retarget_main_line_to_outer_buildings(
     if len(side_cells) < 4:
         return {"main_line": list(plan["main_line"]), "center": tuple(plan["center"]), "retargeted": False, "outer_targets": []}
 
+    map_min = 0.0
+    map_max = float(GRID_SIZE - 1)
+    map_mid = 0.5 * map_max
+    edge_min = float(side_cells[0][axis])
+    edge_max = float(side_cells[-1][axis])
     center_ax = float(plan["center"][axis])
-    # Search across the full open entry corridor between funnel corners (up to +/-14 tiles around center)
-    lo_ax = max(float(side_cells[0][axis]) + 2.0, center_ax - 14.0)
-    hi_ax = min(float(side_cells[-1][axis]) - 2.0, center_ax + 14.0)
 
-    # Stay clear of funnel corners that lie on this same edge so main wave never walks into already-cleared corners
+    # Start across the FULL deployable entry edge (do NOT clamp to center_ax +/- 14 when orig_center is offset to one corner!)
+    lo_ax = max(edge_min, map_min + 2.0)
+    hi_ax = min(edge_max, map_max - 2.0)
+
+    # Stay clear of funnel corners on BOTH the same entry edge AND perpendicular wrapped adjacent edges.
+    # Measure corner exclusions from TRUE map corners [0, 43] (not HUD-clipped side_cells edge_max, which stops ~32 near 6 o'clock!).
+    flank_corners: dict[str, str] = {}
     for fk in ("dragon_flank", "queen_flank"):
         fcell = plan.get(fk)
         if fcell is None:
             continue
-        if abs(float(fcell[1 - axis]) - edge_coord) <= 3.0:
-            fax = float(fcell[axis])
-            if fax > center_ax:
-                hi_ax = min(hi_ax, fax - 3.5)
-            elif fax < center_ax:
-                lo_ax = max(lo_ax, fax + 3.5)
+        is_dragon = fk == "dragon_flank"
+        fax = float(fcell[axis])
+        f_perp = float(fcell[1 - axis])
+        if abs(f_perp - edge_coord) <= 3.0:
+            # Same entry edge: keep clear of this flank's end
+            if fax > map_mid or (abs(fax - map_mid) < 1.0 and fax > center_ax):
+                hi_ax = min(hi_ax, fax - 4.0)
+                flank_corners[fk] = "max"
+            else:
+                lo_ax = max(lo_ax, fax + 4.0)
+                flank_corners[fk] = "min"
+        else:
+            # Perpendicular wrapped flank (e.g. [27, 0] or [32, 43] for east entry):
+            # identify which end (min=0 or max=43) of the entry edge this wrap clears and enforce 10.5..12.0t corner exclusion!
+            excl = 12.0 if is_dragon else 10.5
+            if fax <= map_min + 5.5:
+                lo_ax = max(lo_ax, map_min + excl)
+                flank_corners[fk] = "min"
+            elif fax >= map_max - 5.5:
+                hi_ax = min(hi_ax, map_max - excl)
+                flank_corners[fk] = "max"
 
-    if hi_ax <= lo_ax + 1.0:
-        lo_ax, hi_ax = center_ax - 6.0, center_ax + 6.0
+    # Also incorporate live Dragon Duke swept trail & current position (near the entry side, depth <= 16t)
+    # so main wave NEVER drops onto the corner Dragon is actively clearing!
+    d_pts: list[tuple[float, float]] = []
+    for pt in (dragon_trail or ()):
+        if pt is not None and len(pt) >= 2:
+            d_pts.append((float(pt[0]), float(pt[1])))
+    if dragon_tile is not None and len(dragon_tile) >= 2:
+        d_pts.append((float(dragon_tile[0]), float(dragon_tile[1])))
+    d_near_rim_ax = [
+        pt[axis] for pt in d_pts
+        if 0.0 <= (pt[1 - axis] - edge_coord) * inward_sign <= 16.0
+    ]
+    d_corner = flank_corners.get("dragon_flank")
+    if d_near_rim_ax and d_corner == "min":
+        d_max_ax = max(d_near_rim_ax)
+        lo_ax = max(lo_ax, min(d_max_ax + 7.5, map_mid - 2.0))
+    elif d_near_rim_ax and d_corner == "max":
+        d_min_ax = min(d_near_rim_ax)
+        hi_ax = min(hi_ax, max(d_min_ax - 7.5, map_mid + 2.0))
 
-    # Gather all still-alive outer-rim buildings (prioritizing outer non-defense trash + outer defenses)
+    if queen_tile is not None and len(queen_tile) >= 2:
+        q_depth = (float(queen_tile[1 - axis]) - edge_coord) * inward_sign
+        q_ax = float(queen_tile[axis])
+        q_corner = flank_corners.get("queen_flank")
+        if 0.0 <= q_depth <= 14.0:
+            if q_corner == "min":
+                lo_ax = max(lo_ax, min(q_ax + 6.0, map_mid - 2.0))
+            elif q_corner == "max":
+                hi_ax = min(hi_ax, max(q_ax - 6.0, map_mid + 2.0))
+
+    if hi_ax < lo_ax + 6.0:
+        mid_fb = float(np.clip(0.5 * (lo_ax + hi_ax), max(edge_min + 4.0, 10.0), min(edge_max - 4.0, map_max - 10.0)))
+        lo_ax, hi_ax = mid_fb - 5.0, mid_fb + 5.0
+
+    # Gather ALL still-alive outer-rim buildings along the entire entry edge (for unbiased boundary scoring)
+    # AND the filtered uncleared-corridor candidates inside [lo_ax, hi_ax]
+    all_edge_candidates = []
     candidates = []
+    d_live_xy = (
+        (float(dragon_tile[0]), float(dragon_tile[1]))
+        if (dragon_alive and dragon_tile is not None and len(dragon_tile) >= 2)
+        else None
+    )
     for b in (*(non_defense_buildings or ()), *(buildings or ())):
         if not getattr(b, "alive", True):
             continue
@@ -298,17 +411,30 @@ def retarget_main_line_to_outer_buildings(
             continue
         pos_ax = float(b.tile[axis])
         depth = (float(b.tile[1 - axis]) - edge_coord) * inward_sign
-        if lo_ax <= pos_ax <= hi_ax and 1.0 <= depth <= 11.0:
-            candidates.append((depth, pos_ax, b))
+        if not (1.0 <= depth <= 11.0):
+            continue
+        all_edge_candidates.append((depth, pos_ax, b))
+        if not (lo_ax <= pos_ax <= hi_ax):
+            continue
+        # Do not aim main wave directly at a building live Dragon Duke is already burning right beside
+        if d_live_xy is not None and math.hypot(float(b.tile[0]) - d_live_xy[0], float(b.tile[1]) - d_live_xy[1]) <= 6.5:
+            continue
+        candidates.append((depth, pos_ax, b))
+
+    def _cell_at(ax_target: float) -> tuple[int, int]:
+        clamped = float(np.clip(ax_target, lo_ax, hi_ax))
+        return min(side_cells, key=lambda cell: abs(cell[axis] - clamped))
 
     if not candidates:
+        corridor_mid = 0.5 * (lo_ax + hi_ax)
+        fb_line = [_cell_at(corridor_mid + off) for off in (-3.0, -1.0, 1.0, 3.0)]
         return {
-            "main_line": list(plan["main_line"]),
-            "core_line": list(plan["main_line"][1:3]),
-            "center": tuple(plan["center"]),
-            "retargeted": False,
+            "main_line": fb_line,
+            "core_line": [_cell_at(corridor_mid - 1.5), _cell_at(corridor_mid + 1.5)],
+            "center": _cell_at(corridor_mid),
+            "retargeted": True,
             "raw_rim_span": 0.0,
-            "rim_span": 0.0,
+            "rim_span": 6.0,
             "pinch_mode": False,
             "shoulder_line": [],
             "inner_miner_line": [],
@@ -321,6 +447,7 @@ def retarget_main_line_to_outer_buildings(
     # Focus on the outermost surviving layer (min_depth .. min_depth + 5.0 tiles) that Miners must clear before entering core
     rim = [item for item in candidates if item[0] <= min(min_depth + 5.0, 10.0)]
     rim.sort(key=lambda item: item[1])  # sort along entry edge axis
+    all_edge_rim_axes = [item[1] for item in all_edge_candidates if item[0] <= min(min_depth + 5.5, 10.5)]
 
     # Prefer outer non-defense buildings when choosing Miner sweep points if multiple exist on the rim
     non_def_rim = [item for item in rim if getattr(item[2], "is_non_defense", False)]
@@ -331,22 +458,28 @@ def retarget_main_line_to_outer_buildings(
     raw_rim_span = max(0.0, max(all_rim_axes) - min(all_rim_axes))
 
     # Locate Town Hall along the entry axis so tight entry windows bias toward the Town Hall corridor
+    # ONLY when TH is reasonably aligned with the uncleared front; when TH is offset to the side/corner
+    # (e.g. 12 o'clock TH on east entry), bias cleanly toward the uncleared corridor midpoint!
     th_ax = None
     for b in (buildings or ()):
         if getattr(b, "name", "") == "town_hall" and getattr(b, "alive", True):
             th_ax = float(b.tile[axis])
             break
 
-    def _cell_at(ax_target: float) -> tuple[int, int]:
-        return min(side_cells, key=lambda cell: abs(cell[axis] - ax_target))
+    corridor_mid = 0.5 * (lo_ax + hi_ax)
+    if th_ax is not None:
+        if (lo_ax + 3.0) <= th_ax <= (hi_ax - 3.0):
+            anchor_ax = 0.55 * th_ax + 0.45 * corridor_mid
+        else:
+            anchor_ax = 0.75 * corridor_mid + 0.25 * float(np.clip(th_ax, lo_ax + 4.5, hi_ax - 4.5))
+    else:
+        anchor_ax = corridor_mid
 
     # Strict tight-pack & surgical pinch-drop policy:
     # - Normal/sparse rim (< 5 surviving outer buildings OR raw_rim_span < 16.0t): drop all 4 Miner squads
     #   immediately (capped within <= 13.0t so they stay unified without starving main-push tempo!).
     # - True intact wide outer row (len(rim) >= 5 AND raw_rim_span >= 16.0t): pick the cleanest 9.0t sliding
-    #   window (hugging whichever flank was cleared & aligned toward Town Hall) and execute a Two-Beat
-    #   Pinch-Drop: Beat 1 drops 2 outer-shoulder Miners (+/- 4.5t) + optional pinch Archers 2.0s early to cut
-    #   both shoulders; Beat 2 drops inner 2 Miners + Warden + Druids + Hogs + RC tightly in center +/- 1.8t!
+    #   window inside [lo_ax, hi_ax] (using unclipped all_edge_rim_axes so corners cannot cheat outside_near!)
     pinch_mode = (len(rim) >= 5) and (raw_rim_span >= 16.0)
     shoulder_line: list[tuple[int, int]] = []
     inner_miner_line: list[tuple[int, int]] = []
@@ -364,7 +497,7 @@ def retarget_main_line_to_outer_buildings(
             q_axes = [float(v) for v in np.quantile(clamped_vals, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0])]
             lin_axes = [float(v) for v in np.linspace(raw_lo, raw_hi, 4)]
             target_axes = [0.55 * q + 0.45 * l for q, l in zip(q_axes, lin_axes)]
-        best_c = med_ax
+        best_c = float(np.clip(med_ax, lo_ax + 2.0, hi_ax - 2.0))
         new_main_line = [_cell_at(tax) for tax in target_axes]
         new_center = _cell_at(best_c)
         core_line = [_cell_at(best_c - 2.0), _cell_at(best_c + 2.0)]
@@ -375,23 +508,26 @@ def retarget_main_line_to_outer_buildings(
         search_lo = max(lo_ax + win_half, min(all_rim_axes) + 2.0)
         search_hi = min(hi_ax - win_half, max(all_rim_axes) - 2.0)
         if search_hi < search_lo:
-            cand_centers = [float(np.clip(center_ax, lo_ax + 2.0, hi_ax - 2.0))]
+            cand_centers = [float(np.clip(anchor_ax, lo_ax + win_half, hi_ax - win_half))]
         else:
             n_steps = max(3, int(round(search_hi - search_lo)) + 1)
             cand_centers = [float(v) for v in np.linspace(search_lo, search_hi, n_steps)]
 
-        best_c = center_ax
+        best_c = anchor_ax
         best_score = -1e9
         for wc in cand_centers:
             inside_cnt = sum(1 for v in all_rim_axes if (wc - win_half) <= v <= (wc + win_half))
-            # Count protruding outer buildings just outside the 9t window that could pull Miners sideways
-            outside_near = sum(
-                1 for v in all_rim_axes
-                if ((wc - 9.5) <= v < (wc - win_half)) or ((wc + win_half) < v <= (wc + 9.5))
-            )
-            th_pen = 0.08 * abs(wc - th_ax) if th_ax is not None else 0.0
-            center_pen = 0.04 * abs(wc - center_ax)
-            score_w = -0.45 * outside_near - th_pen - center_pen + 0.12 * min(inside_cnt, 3)
+            # Count protruding outer buildings on BOTH sides using the UNCLIPPED full-edge rim so corners
+            # cannot free-ride on clipped-out buildings or map-edge voids!
+            left_out = sum(1 for v in all_edge_rim_axes if (wc - 9.5) <= v < (wc - win_half))
+            right_out = sum(1 for v in all_edge_rim_axes if (wc + win_half) < v <= (wc + 9.5))
+            outside_near = left_out + right_out
+            # Penalize approaching the true map edge where one lookahead flank overhangs off-map
+            left_overhang = max(0.0, (map_min + 2.0) - (wc - 9.5))
+            right_overhang = max(0.0, (wc + 9.5) - (map_max - 2.0))
+            edge_pen = 0.18 * (left_overhang + right_overhang)
+            anchor_pen = 0.10 * abs(wc - anchor_ax)
+            score_w = -0.40 * outside_near - edge_pen - anchor_pen + 0.16 * min(inside_cnt, 3)
             if score_w > best_score:
                 best_score = score_w
                 best_c = wc
@@ -431,6 +567,7 @@ def retarget_main_line_to_outer_buildings(
         "core_line": core_line,
         "center": new_center,
         "retargeted": True,
+        "corridor_bounds": [round(lo_ax, 1), round(hi_ax, 1)],
         "raw_rim_span": round(raw_rim_span, 1),
         "rim_span": round(deployed_span, 1),
         "pinch_mode": pinch_mode,

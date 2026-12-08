@@ -51,6 +51,7 @@ class Stage2PolicyAgent:
             num_slots=cfg.get("num_slots", 18),
             critic_use_svec=bool(cfg.get("critic_use_svec", False)),
             has_prob_head=bool(cfg.get("has_prob_head", False)),
+            policy_vec_dim=cfg.get("policy_vec_dim", None),
         ).to(self.device)
         self.model.load_state_dict(ckpt["model_state"])
         self.model.eval()
@@ -64,6 +65,8 @@ class Stage2PolicyAgent:
         self.last_rc_ability_at = -99.0
         self.last_freeze_at = -99.0
         self.last_tome_at = -99.0
+        self._last_army_tile: np.ndarray | None = None
+        self._last_army_tile_t: float = -99.0
 
         yy, xx = np.mgrid[:GRID_SIZE, :GRID_SIZE]
         self._gx = xx.astype(np.float32) + 0.5
@@ -120,13 +123,59 @@ class Stage2PolicyAgent:
     ) -> FactorizedAction:
         now = float(state["time"])
         spatial = state["spatial"]
-        slot_mask, _ = compute_action_masks(card_counts, hero_states, spatial[7])
+        raw_at = state.get("army_tile")
+        if raw_at is not None:
+            self._last_army_tile = np.asarray(raw_at, dtype=np.float32)
+            self._last_army_tile_t = now
+        eff_army_tile = (
+            self._last_army_tile
+            if (self._last_army_tile is not None and (now - self._last_army_tile_t) <= 2.5)
+            else None
+        )
+        army_vel = state.get("army_vel_tile")
+
+        slot_mask, _ = compute_action_masks(
+            card_counts,
+            hero_states,
+            spatial[7],
+            army_channel=spatial[4],
+            hero_channel=spatial[5],
+            army_tile=eff_army_tile,
+            army_vel=army_vel,
+        )
         # Never let Stage 2 micro re-cast Ice Block (slot 14) or Queen Ability (slot 8) — both are owned
         # exclusively by FlankHeroMicroNet / flank controller across Stage 1 + Stage 2 to avoid dual-net conflicts!
         slot_mask[SLOTS["ice_block"]] = False
         slot_mask[SLOTS["archer_queen"]] = False
         if fallen_hero_slot is None:
             slot_mask[SLOTS["revive_spell"]] = False
+
+        # Physical troop-presence & combat-engagement hard guardrails (NO hardcoded Heal cooldown, NO d_edge!):
+        # Prevent buff spells (Heal 11 / Rage 17) and tactical disruption spells (Freeze 12 / Totem 13 / Poison 15)
+        # from firing before the main army is actually present or engaged with enemy defenses.
+        friendly_map = spatial[4] + 0.5 * spatial[5]
+        has_friendly = bool(float(friendly_map.max()) >= 0.25 or eff_army_tile is not None)
+        if not has_friendly:
+            for sp_k in ("healing_spell", "rage_spell", "freeze_spell", "totem_spell", "poison_spell"):
+                slot_mask[SLOTS[sp_k]] = False
+        else:
+            inc_d_g = state.get("incoming_dps") or {}
+            tot_dps_g = float(inc_d_g.get("total_dps", 0.0))
+            dmg_load_g = float(state.get("damage_load", 0.0))
+            in_combat = (tot_dps_g >= 120.0) or (dmg_load_g >= 0.12)
+            if not in_combat:
+                # Fallback spatial proximity check: any surviving TH/Core/Normal defense within 8.5t of main army
+                def_map = spatial[0] + spatial[1] + spatial[2]
+                if eff_army_tile is not None:
+                    d2_def = (self._gx - float(eff_army_tile[0])) ** 2 + (self._gy - float(eff_army_tile[1])) ** 2
+                    in_combat = bool(float(def_map[d2_def <= 72.25].max()) >= 0.25) if (d2_def <= 72.25).any() else False
+                elif float(friendly_map.max()) >= 0.25:
+                    fr_r, fr_c = np.unravel_index(int(np.argmax(friendly_map)), friendly_map.shape)
+                    d2_def = (self._gx - (float(fr_c) + 0.5)) ** 2 + (self._gy - (float(fr_r) + 0.5)) ** 2
+                    in_combat = bool(float(def_map[d2_def <= 72.25].max()) >= 0.25) if (d2_def <= 72.25).any() else False
+            if not in_combat:
+                slot_mask[SLOTS["healing_spell"]] = False
+                slot_mask[SLOTS["rage_spell"]] = False
         # Stagger Freeze Spell (slot 12) & RC Frost Flake (slot 10) cleanly past the >7.0s positive chain window:
         # 1) Let RC Frost Flake lead the opening wave (suppress Freeze for first 6.0s while RC ability is unused);
         # 2) Hold Freeze for 7.2s after RC Frost Flake;
@@ -239,7 +288,17 @@ class Stage2PolicyAgent:
         slot_mask_t = torch.from_numpy(sm_use[None, ...]).to(self.device)
 
         def grid_mask_fn(chosen_slot: int) -> torch.Tensor:
-            _, gm = compute_action_masks(card_counts, hero_states, spatial[7], chosen_slot, th_channel=spatial[0])
+            _, gm = compute_action_masks(
+                card_counts,
+                hero_states,
+                spatial[7],
+                chosen_slot,
+                th_channel=spatial[0],
+                army_channel=spatial[4],
+                hero_channel=spatial[5],
+                army_tile=eff_army_tile,
+                army_vel=army_vel,
+            )
             return torch.from_numpy(gm[None, ...]).to(self.device)
 
         slot, grid, prob, val_est = self.model.act(
@@ -284,7 +343,17 @@ class Stage2PolicyAgent:
             )
         if slot in HERO_SLOTS:
             return FactorizedAction(slot, None, "hero_ability", f"stage2_hero_p={prob:.2f}_v={val_est:.2f}", phase, slot_mask, None)
-        _, gmask = compute_action_masks(card_counts, hero_states, spatial[7], slot, th_channel=spatial[0])
+        _, gmask = compute_action_masks(
+            card_counts,
+            hero_states,
+            spatial[7],
+            slot,
+            th_channel=spatial[0],
+            army_channel=spatial[4],
+            hero_channel=spatial[5],
+            army_tile=eff_army_tile,
+            army_vel=army_vel,
+        )
         kind = "spell" if slot in SPELL_SLOTS else "deploy"
         reason = f"stage2_{kind}_p={prob:.2f}_v={val_est:.2f}"
         # Training-collection-only Overgrowth (slot 18) spatial exploration across distinct legal flank clusters
