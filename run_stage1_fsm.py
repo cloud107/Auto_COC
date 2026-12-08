@@ -674,7 +674,11 @@ def run_stage1(adb, args):
 
     funnel_log = {"samples": []}
     funnel_extended_logged = False
-    max_funnel_extend_s = 3.0
+    max_funnel_extend_s = 8.0
+    early_clean_min_s = max(30.5, float(args.main_wave_at) - 3.0)
+    last_edge_rim_cnt: int | None = None
+    last_rim_progress_t: float | None = None
+    funnel_wait_reason = "base_timer"
     dragon_trail_tiles: list[np.ndarray] = []
 
     with closing(healing_frames(adb, templates, viewport, funnel_log)) as fframes:
@@ -682,43 +686,106 @@ def run_stage1(adb, args):
             elapsed_b = time.monotonic() - battle_started_at
             if fs.phase != "battle":
                 break
-            if elapsed_b >= args.main_wave_at:
-                # Dynamic funnel wait: ONLY extend (up to +3.0s) when facing a true wide intact row
-                # (>= 5 surviving outer buildings AND raw_span >= 16.0t) while a flank hero is still alive!
-                can_extend = (
-                    elapsed_b < (args.main_wave_at + max_funnel_extend_s)
-                    and (dragon_still_alive or queen_still_alive)
+            dragon_frozen_now = bool(ice_casts and (elapsed_b - float(ice_casts[-1]["t"])) < 6.8)
+
+            # Fast exit if both flank heroes already fell (waiting burns battle clock with zero clearing)
+            if queen_deployed and elapsed_b >= 27.0 and (not dragon_still_alive) and (not queen_still_alive):
+                funnel_wait_reason = "both_flanks_fallen_early"
+                print(
+                    f"[FUNNEL] Both flank heroes fallen at t={elapsed_b:.1f}s -> launching main_wave early!",
+                    flush=True,
                 )
-                if can_extend:
-                    live_rt = retarget_main_line_to_outer_buildings(
-                        plan,
-                        encoder.deployable_mask,
-                        encoder.buildings,
-                        encoder.non_defense_buildings,
-                        dragon_tile=dragon_last_tile,
-                        dragon_trail=dragon_trail_tiles,
-                        queen_tile=np.asarray(plan["queen_flank"], dtype=float) if queen_deployed else None,
-                        dragon_alive=dragon_still_alive,
+                break
+
+            # Evaluate full-edge connected-chain funnel readiness from early_clean_min_s onward
+            if elapsed_b >= early_clean_min_s:
+                live_rt = retarget_main_line_to_outer_buildings(
+                    plan,
+                    encoder.deployable_mask,
+                    encoder.buildings,
+                    encoder.non_defense_buildings,
+                    dragon_tile=dragon_last_tile,
+                    dragon_trail=dragon_trail_tiles,
+                    queen_tile=np.asarray(plan["queen_flank"], dtype=float) if queen_deployed else None,
+                    dragon_alive=dragon_still_alive,
+                    dragon_frozen=dragon_frozen_now,
+                    queen_alive=queen_still_alive,
+                )
+                cur_edge_cnt = int(live_rt.get("total_edge_rim_cnt", 0))
+                if last_edge_rim_cnt is None or cur_edge_cnt < last_edge_rim_cnt:
+                    last_edge_rim_cnt = cur_edge_cnt
+                    last_rim_progress_t = elapsed_b
+                elif last_rim_progress_t is None:
+                    last_rim_progress_t = elapsed_b
+
+                live_clean = bool(live_rt.get("funnel_clean", False))
+                live_chain_span = float(live_rt.get("full_chain_span", 0.0))
+                live_l_leak = int(live_rt.get("left_leak_cnt", 0))
+                live_r_leak = int(live_rt.get("right_leak_cnt", 0))
+                live_n_outer = len(live_rt.get("outer_targets") or [])
+
+                if elapsed_b < args.main_wave_at:
+                    # Early launch ONLY when BOTH flanks already severed clean >=6.5t gaps & narrow mouth
+                    if live_clean and live_n_outer <= 4 and elapsed_b >= (args.main_wave_at - 3.0):
+                        funnel_wait_reason = "early_clean_funnel"
+                        print(
+                            f"[FUNNEL] Clean bilateral funnel achieved early at t={elapsed_b:.1f}s "
+                            f"(chain={live_chain_span:.1f}t, gaps=L{live_rt.get('left_gap_t')}/R{live_rt.get('right_gap_t')}, "
+                            f"outer={live_n_outer}) -> launching main_wave!",
+                            flush=True,
+                        )
+                        break
+                else:
+                    # Past base main_wave_at (34s): dynamically wait up to +8.0s (42s max) ONLY while
+                    # the entry edge still leaks AND an active flank hero can productively cut a leaking side!
+                    if live_clean:
+                        funnel_wait_reason = "extended_until_clean" if funnel_extended_logged else "clean_at_base"
+                        if funnel_extended_logged:
+                            print(
+                                f"[FUNNEL] Entry funnel cleanly severed at t={elapsed_b:.1f}s "
+                                f"(chain={live_chain_span:.1f}t, gaps=L{live_rt.get('left_gap_t')}/R{live_rt.get('right_gap_t')}) -> launching main_wave!",
+                                flush=True,
+                            )
+                        break
+
+                    within_budget = elapsed_b < (args.main_wave_at + max_funnel_extend_s)
+                    d_help = bool(live_rt.get("dragon_can_help", False))
+                    q_help = bool(live_rt.get("queen_can_help", False))
+                    # If Dragon is temporarily in Ice Block but will unfreeze with >=2.5s left in wait budget
+                    # AND his flank side still leaks, allow waiting if he was clearing that edge.
+                    d_unfreeze_soon = bool(
+                        dragon_still_alive and dragon_frozen_now and ice_casts
+                        and (float(ice_casts[-1]["t"]) + 7.0) <= (args.main_wave_at + max_funnel_extend_s - 2.5)
+                        and (live_l_leak > 0 or live_r_leak > 0)
                     )
-                    live_raw_span = float(live_rt.get("raw_rim_span", 0.0))
-                    live_n_outer = len(live_rt.get("outer_targets") or [])
-                    if bool(live_rt.get("pinch_mode", False)):
+                    hero_can_help = d_help or q_help or d_unfreeze_soon
+                    # Anti-stall: stop waiting if no outer-rim building on the entry edge fell for 6.5s
+                    stalled_s = (elapsed_b - last_rim_progress_t) if last_rim_progress_t is not None else 0.0
+                    is_stalled = (elapsed_b >= args.main_wave_at + 3.0) and (stalled_s >= 6.5)
+
+                    if within_budget and hero_can_help and (not is_stalled):
                         if not funnel_extended_logged:
                             print(
-                                f"[FUNNEL] True wide intact row ({live_n_outer} blds, raw_span={live_raw_span:.1f}t >= 16t) at t={elapsed_b:.1f}s "
-                                f"with flank alive (D={dragon_still_alive}, Q={queen_still_alive}) -> extending up to +{max_funnel_extend_s:.0f}s...",
+                                f"[FUNNEL] Edge still leaking at t={elapsed_b:.1f}s "
+                                f"(mode={live_rt.get('launch_mode')}, chain={live_chain_span:.1f}t, "
+                                f"leak=L{live_l_leak}/R{live_r_leak}, D_help={d_help}, Q_help={q_help}, D_ice={dragon_frozen_now}) "
+                                f"-> extending up to +{max_funnel_extend_s:.0f}s...",
                                 flush=True,
                             )
                             funnel_extended_logged = True
                     else:
-                        if funnel_extended_logged:
-                            print(
-                                f"[FUNNEL] Entry rim cleared to {live_n_outer} blds / {live_raw_span:.1f}t at t={elapsed_b:.1f}s -> launching main_wave!",
-                                flush=True,
-                            )
+                        if not within_budget:
+                            funnel_wait_reason = "max_extend_timeout"
+                        elif is_stalled:
+                            funnel_wait_reason = "rim_stalled_active_cut"
+                        else:
+                            funnel_wait_reason = "no_hero_on_leak_active_cut"
+                        print(
+                            f"[FUNNEL] Launching main_wave at t={elapsed_b:.1f}s ({funnel_wait_reason}: "
+                            f"mode={live_rt.get('launch_mode')}, chain={live_chain_span:.1f}t, leak=L{live_l_leak}/R{live_r_leak})",
+                            flush=True,
+                        )
                         break
-                else:
-                    break
             if time.monotonic() - fs.timestamp > 0.35:
                 continue
 
@@ -950,10 +1017,11 @@ def run_stage1(adb, args):
     th_destroyed_t_s: float | None = None
     army_compact_samples: list[float] = []
 
-    # --- PHASE 2 & 3: MAIN_PUSH (@ t=34s) + DYNAMIC OUTER-BUILDING ALIGNMENT + 10Hz CLOSED_LOOP_MICRO ---
-    # Re-aim main_wave directly at the remaining alive outer buildings on the entry rim (using live 44-class
-    # alive tracking from the funnel phase) so Miners clear remaining outer trash in ~1s and push into the core
-    # synchronized with Hogs under Grand Warden's aura instead of splitting sideways!
+    # --- PHASE 2 & 3: MAIN_PUSH + FULL-EDGE SYNCHRONIZED OUTER-RIM ALIGNMENT + 10Hz CLOSED_LOOP_MICRO ---
+    # Re-aim main_wave directly at the remaining alive outer buildings across the entry rim so all outer
+    # buildings fall synchronously (or leaking shoulders are pre-cut 2.1s early) before Hogs/Warden/RC surge!
+    main_launch_elapsed_b = round(time.monotonic() - battle_started_at, 2)
+    dragon_frozen_at_launch = bool(ice_casts and (main_launch_elapsed_b - float(ice_casts[-1]["t"])) < 6.8)
     retarget = retarget_main_line_to_outer_buildings(
         plan,
         encoder.deployable_mask,
@@ -963,9 +1031,20 @@ def run_stage1(adb, args):
         dragon_trail=dragon_trail_tiles,
         queen_tile=np.asarray(plan["queen_flank"], dtype=float) if queen_deployed else None,
         dragon_alive=dragon_still_alive,
+        dragon_frozen=dragon_frozen_at_launch,
+        queen_alive=queen_still_alive,
     )
     report["main_wave_retarget"] = {
         "retargeted": retarget["retargeted"],
+        "main_wave_elapsed_s": main_launch_elapsed_b,
+        "funnel_wait_reason": funnel_wait_reason,
+        "launch_mode": retarget.get("launch_mode", "clean_sync"),
+        "funnel_clean": bool(retarget.get("funnel_clean", True)),
+        "full_chain_span": float(retarget.get("full_chain_span", 0.0)),
+        "left_leak_cnt": int(retarget.get("left_leak_cnt", 0)),
+        "right_leak_cnt": int(retarget.get("right_leak_cnt", 0)),
+        "left_gap_t": float(retarget.get("left_gap_t", 15.0)),
+        "right_gap_t": float(retarget.get("right_gap_t", 15.0)),
         "orig_main_line": [list(c) for c in plan["main_line"]],
         "new_main_line": [list(c) for c in retarget["main_line"]],
         "orig_center": list(plan["center"]),
@@ -985,12 +1064,12 @@ def run_stage1(adb, args):
         center_now = retarget["center"]
         miner_pause_s = float(retarget.get("miner_headstart_s", 1.35))
         if retarget.get("pinch_mode") and retarget.get("shoulder_line") and retarget.get("inner_miner_line"):
-            # Two-Beat Pinch-Drop: Beat 1 drops 2 outer-shoulder Miners (+/- 4.5t) + optional pinch Archers
-            # 1.65..2.0s early to cut both shoulders cleanly; Beat 2 drops inner 2 Miners + Warden + Druids +
-            # Hogs + RC tightly in center (+/- 1.8t) so the entire army enters the core as ONE pack under Warden aura!
+            # Synchronized Two-Beat Launch (bilateral_pinch OR asym_shoulder_cut):
+            # Beat 1 cuts protruding shoulder outer building(s) + optional edge-snip Archers ~2.1s early;
+            # Beat 2 drops remaining inner Miners + Warden + Druids + Hogs + RC synchronously into the core!
             sh_line = retarget["shoulder_line"]
             in_line = retarget["inner_miner_line"]
-            pinch_pause_s = float(retarget.get("pinch_pause_s", 2.0))
+            pinch_pause_s = float(retarget.get("pinch_pause_s", 2.1))
             p_arch = list(retarget.get("pinch_archers") or [])
             cmds_now = []
             if p_arch and SLOTS["archer"] in available and card_counts.get(SLOTS["archer"], 0) >= 1:
@@ -1025,15 +1104,16 @@ def run_stage1(adb, args):
                     "points": [tile_to_screen(c, deploy=True) for c in cells],
                 })
             main_stage["commands"] = cmds_now
+            mode_tag = str(retarget.get("launch_mode", "pinch")).upper()
             print(
-                f"[MAIN] PINCH-DROP onto wide rim ({len(retarget['outer_targets'])} outer blds, "
-                f"raw_span={retarget.get('raw_rim_span', 0.0)}t -> tight_span={retarget.get('rim_span', 0.0)}t, "
+                f"[MAIN] {mode_tag} ({len(retarget['outer_targets'])} outer blds, "
+                f"chain={retarget.get('full_chain_span', 0.0)}t, leak=L{retarget.get('left_leak_cnt', 0)}/R{retarget.get('right_leak_cnt', 0)}, "
                 f"pinch={pinch_pause_s:.2f}s, archers={pinch_archers_used}, headstart={miner_pause_s:.2f}s): "
                 f"shoulders={sh_line} inner={in_line} core={core_line_now} center={center_now}",
                 flush=True,
             )
         else:
-            # Cleanly funneled rim (<= 10t): tight 4-Miner pack + Warden immediately, then pause before Hogs/Druids/RC
+            # Cleanly funneled rim: tight 4-Miner synchronized sweep + Warden, then HP-weighted headstart before Hogs/Druids/RC
             main_stage["commands"] = [
                 {
                     "unit": u,
@@ -1050,8 +1130,9 @@ def run_stage1(adb, args):
                 )
             ]
             print(
-                f"[MAIN] Retargeted main_wave onto {len(retarget['outer_targets'])} surviving outer buildings "
-                f"(raw_span={retarget.get('raw_rim_span', 0.0)}t, span={retarget.get('rim_span', 0.0)}t, headstart={miner_pause_s:.2f}s): "
+                f"[MAIN] CLEAN_SYNC onto {len(retarget['outer_targets'])} surviving outer buildings "
+                f"(chain={retarget.get('full_chain_span', 0.0)}t, gaps=L{retarget.get('left_gap_t')}/R{retarget.get('right_gap_t')}, "
+                f"span={retarget.get('rim_span', 0.0)}t, headstart={miner_pause_s:.2f}s): "
                 f"miner_line={main_line_now} core_line={core_line_now} center={center_now}",
                 flush=True,
             )

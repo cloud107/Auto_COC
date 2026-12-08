@@ -280,6 +280,27 @@ def score_entry_sides(spatial: np.ndarray, buildings: list | None = None) -> dic
     return min(candidates, key=lambda item: item["score"])
 
 
+HEAVY_OUTER_BUILDINGS = {
+    "gold_storage",
+    "elixir_storage",
+    "dark_elixir_storage",
+    "pet_house",
+    "blacksmith",
+    "workshop",
+    "clan_castle",
+    "hero_hall",
+    "town_hall",
+    "x_bow",
+    "inferno_tower",
+    "scattershot",
+    "monolith",
+    "firespitter",
+    "multi_archer_tower",
+    "ricochet_cannon",
+    "multi_gear_tower_variant",
+}
+
+
 def retarget_main_line_to_outer_buildings(
     plan: dict,
     deployable_mask: np.ndarray,
@@ -290,17 +311,43 @@ def retarget_main_line_to_outer_buildings(
     dragon_trail: list | None = None,
     queen_tile: np.ndarray | tuple[float, float] | None = None,
     dragon_alive: bool = False,
+    dragon_frozen: bool = False,
+    queen_alive: bool = False,
 ) -> dict:
     """Dynamically align main-wave deployment onto remaining alive outer buildings along the entry side.
 
-    Strictly respects cleared flank corners (including perpendicular-wrapped Dragon/Queen flanks from
-    opening_planner) AND live Dragon Duke swept position so main wave enters the uncleared center
-    corridor between Dragon's cleared zone and Queen's cleared zone instead of dropping onto rubble!
+    Analyzes the FULL entry edge (not just the clipped corridor) via connected-chain pathing physics
+    (adjacent outer buildings within <= 6.5 tiles pull Miners/Hogs sideways) to:
+      1. Report exact funnel readiness (`funnel_clean`, `full_chain_span`, `left_leak_cnt`,
+         `right_leak_cnt`, `dragon_can_help`, `queen_can_help`) for Stage 1's dynamic launch gate.
+      2. Select one of 3 synchronized main-wave launch modes so all remaining outer buildings fall
+         together and the entire army enters the core as ONE pack under Grand Warden's aura:
+           - `clean_sync`: bilateral clean funnel gaps; spread 4 Miners evenly across outer mouth +
+             HP-weighted headstart before Druids/Hogs/RC.
+           - `asym_shoulder_cut`: one flank still leaks connected outer buildings; pre-cut leaking
+             shoulder with 1–2 Archers + 1 (or 2) shoulder Miner(s) ~2.1s early, then drop remaining
+             3 (or 2) Miners + Warden + core pack synchronously.
+           - `bilateral_pinch`: both sides leak OR wide connected rim (>= 11.5t); pre-cut both
+             shoulders with up to 2 Archers + 2 shoulder Miners ~2.2s early, then drop 2 inner
+             Miners + Warden + core pack tightly in center.
     """
     side = plan["side"]
     deploy_rows, deploy_cols = np.where(deployable_mask >= 0.5)
     if len(deploy_rows) == 0:
-        return {"main_line": list(plan["main_line"]), "center": tuple(plan["center"]), "retargeted": False, "outer_targets": []}
+        return {
+            "main_line": list(plan["main_line"]),
+            "center": tuple(plan["center"]),
+            "retargeted": False,
+            "outer_targets": [],
+            "funnel_clean": True,
+            "launch_mode": "fallback",
+            "full_chain_span": 0.0,
+            "left_leak_cnt": 0,
+            "right_leak_cnt": 0,
+            "dragon_can_help": False,
+            "queen_can_help": False,
+            "total_edge_rim_cnt": 0,
+        }
 
     min_c, max_c = int(deploy_cols.min()), int(deploy_cols.max())
     min_r, max_r = int(deploy_rows.min()), int(deploy_rows.max())
@@ -318,7 +365,20 @@ def retarget_main_line_to_outer_buildings(
         axis, edge_coord, inward_sign = 1, float(max_c), -1.0
 
     if len(side_cells) < 4:
-        return {"main_line": list(plan["main_line"]), "center": tuple(plan["center"]), "retargeted": False, "outer_targets": []}
+        return {
+            "main_line": list(plan["main_line"]),
+            "center": tuple(plan["center"]),
+            "retargeted": False,
+            "outer_targets": [],
+            "funnel_clean": True,
+            "launch_mode": "fallback",
+            "full_chain_span": 0.0,
+            "left_leak_cnt": 0,
+            "right_leak_cnt": 0,
+            "dragon_can_help": False,
+            "queen_can_help": False,
+            "total_edge_rim_cnt": 0,
+        }
 
     map_min = 0.0
     map_max = float(GRID_SIZE - 1)
@@ -342,7 +402,6 @@ def retarget_main_line_to_outer_buildings(
         fax = float(fcell[axis])
         f_perp = float(fcell[1 - axis])
         if abs(f_perp - edge_coord) <= 3.0:
-            # Same entry edge: keep clear of this flank's end
             if fax > map_mid or (abs(fax - map_mid) < 1.0 and fax > center_ax):
                 hi_ax = min(hi_ax, fax - 4.0)
                 flank_corners[fk] = "max"
@@ -350,8 +409,6 @@ def retarget_main_line_to_outer_buildings(
                 lo_ax = max(lo_ax, fax + 4.0)
                 flank_corners[fk] = "min"
         else:
-            # Perpendicular wrapped flank (e.g. [27, 0] or [32, 43] for east entry):
-            # identify which end (min=0 or max=43) of the entry edge this wrap clears and enforce 10.5..12.0t corner exclusion!
             excl = 12.0 if is_dragon else 10.5
             if fax <= map_min + 5.5:
                 lo_ax = max(lo_ax, map_min + excl)
@@ -360,8 +417,8 @@ def retarget_main_line_to_outer_buildings(
                 hi_ax = min(hi_ax, map_max - excl)
                 flank_corners[fk] = "max"
 
-    # Also incorporate live Dragon Duke swept trail & current position (near the entry side, depth <= 16t)
-    # so main wave NEVER drops onto the corner Dragon is actively clearing!
+    # Incorporate live Dragon Duke swept trail & current position (near the entry side, depth <= 16t)
+    # so main wave NEVER drops onto the corner Dragon already cleared!
     d_pts: list[tuple[float, float]] = []
     for pt in (dragon_trail or ()):
         if pt is not None and len(pt) >= 2:
@@ -373,6 +430,7 @@ def retarget_main_line_to_outer_buildings(
         if 0.0 <= (pt[1 - axis] - edge_coord) * inward_sign <= 16.0
     ]
     d_corner = flank_corners.get("dragon_flank")
+    q_corner = flank_corners.get("queen_flank")
     if d_near_rim_ax and d_corner == "min":
         d_max_ax = max(d_near_rim_ax)
         lo_ax = max(lo_ax, min(d_max_ax + 7.5, map_mid - 2.0))
@@ -383,7 +441,6 @@ def retarget_main_line_to_outer_buildings(
     if queen_tile is not None and len(queen_tile) >= 2:
         q_depth = (float(queen_tile[1 - axis]) - edge_coord) * inward_sign
         q_ax = float(queen_tile[axis])
-        q_corner = flank_corners.get("queen_flank")
         if 0.0 <= q_depth <= 14.0:
             if q_corner == "min":
                 lo_ax = max(lo_ax, min(q_ax + 6.0, map_mid - 2.0))
@@ -394,8 +451,8 @@ def retarget_main_line_to_outer_buildings(
         mid_fb = float(np.clip(0.5 * (lo_ax + hi_ax), max(edge_min + 4.0, 10.0), min(edge_max - 4.0, map_max - 10.0)))
         lo_ax, hi_ax = mid_fb - 5.0, mid_fb + 5.0
 
-    # Gather ALL still-alive outer-rim buildings along the entire entry edge (for unbiased boundary scoring)
-    # AND the filtered uncleared-corridor candidates inside [lo_ax, hi_ax]
+    # Gather ALL still-alive outer-rim buildings along the entire entry edge (for full-edge connected-chain
+    # funnel analysis!) AND the filtered uncleared-corridor candidates inside [lo_ax, hi_ax].
     all_edge_candidates = []
     candidates = []
     d_live_xy = (
@@ -403,6 +460,9 @@ def retarget_main_line_to_outer_buildings(
         if (dragon_alive and dragon_tile is not None and len(dragon_tile) >= 2)
         else None
     )
+    # Only treat Dragon as actively burning nearby rim buildings when he is NOT frozen in an Ice Block!
+    d_burning_xy = d_live_xy if (d_live_xy is not None and not dragon_frozen) else None
+
     for b in (*(non_defense_buildings or ()), *(buildings or ())):
         if not getattr(b, "alive", True):
             continue
@@ -416,40 +476,82 @@ def retarget_main_line_to_outer_buildings(
         all_edge_candidates.append((depth, pos_ax, b))
         if not (lo_ax <= pos_ax <= hi_ax):
             continue
-        # Do not aim main wave directly at a building live Dragon Duke is already burning right beside
-        if d_live_xy is not None and math.hypot(float(b.tile[0]) - d_live_xy[0], float(b.tile[1]) - d_live_xy[1]) <= 6.5:
+        if d_burning_xy is not None and math.hypot(float(b.tile[0]) - d_burning_xy[0], float(b.tile[1]) - d_burning_xy[1]) <= 6.0:
             continue
         candidates.append((depth, pos_ax, b))
 
-    def _cell_at(ax_target: float) -> tuple[int, int]:
-        clamped = float(np.clip(ax_target, lo_ax, hi_ax))
+    def _cell_at(ax_target: float, *, clamp_corridor: bool = True) -> tuple[int, int]:
+        if clamp_corridor:
+            clamped = float(np.clip(ax_target, lo_ax, hi_ax))
+        else:
+            clamped = float(np.clip(ax_target, max(edge_min, map_min + 1.0), min(edge_max, map_max - 1.0)))
         return min(side_cells, key=lambda cell: abs(cell[axis] - clamped))
+
+    def _dedup_cells(cells_in: list[tuple[int, int]], min_gap: int = 1) -> list[tuple[int, int]]:
+        """Prevent multiple Miner taps from collapsing onto a single tile when distinct rim cells exist."""
+        if len(cells_in) <= 1 or len(side_cells) < len(cells_in):
+            return cells_in
+        out_cells: list[tuple[int, int]] = []
+        used: set[tuple[int, int]] = set()
+        for c0 in cells_in:
+            if c0 not in used:
+                out_cells.append(c0)
+                used.add(c0)
+                continue
+            avail = [sc for sc in side_cells if sc not in used and all(abs(sc[axis] - u[axis]) >= min_gap for u in used)]
+            if not avail:
+                avail = [sc for sc in side_cells if sc not in used]
+            if avail:
+                best_alt = min(avail, key=lambda sc: abs(sc[axis] - c0[axis]))
+                out_cells.append(best_alt)
+                used.add(best_alt)
+            else:
+                out_cells.append(c0)
+        return out_cells
 
     if not candidates:
         corridor_mid = 0.5 * (lo_ax + hi_ax)
-        fb_line = [_cell_at(corridor_mid + off) for off in (-3.0, -1.0, 1.0, 3.0)]
+        fb_line = _dedup_cells([_cell_at(corridor_mid + off) for off in (-3.0, -1.0, 1.0, 3.0)])
         return {
             "main_line": fb_line,
             "core_line": [_cell_at(corridor_mid - 1.5), _cell_at(corridor_mid + 1.5)],
             "center": _cell_at(corridor_mid),
             "retargeted": True,
+            "corridor_bounds": [round(lo_ax, 1), round(hi_ax, 1)],
             "raw_rim_span": 0.0,
             "rim_span": 6.0,
+            "full_chain_span": 0.0,
+            "left_leak_cnt": 0,
+            "right_leak_cnt": 0,
+            "left_gap_t": 15.0,
+            "right_gap_t": 15.0,
+            "funnel_clean": True,
+            "dragon_can_help": False,
+            "queen_can_help": False,
+            "total_edge_rim_cnt": len(all_edge_candidates),
+            "launch_mode": "clean_sync",
             "pinch_mode": False,
             "shoulder_line": [],
             "inner_miner_line": [],
             "pinch_archers": [],
             "pinch_pause_s": 0.0,
+            "miner_headstart_s": 1.0,
             "outer_targets": [],
         }
 
     min_depth = min(item[0] for item in candidates)
-    # Focus on the outermost surviving layer (min_depth .. min_depth + 5.0 tiles) that Miners must clear before entering core
-    rim = [item for item in candidates if item[0] <= min(min_depth + 5.0, 10.0)]
-    rim.sort(key=lambda item: item[1])  # sort along entry edge axis
-    all_edge_rim_axes = [item[1] for item in all_edge_candidates if item[0] <= min(min_depth + 5.5, 10.5)]
+    # Outermost surviving layer inside corridor (min_depth .. min_depth + 4.5t)
+    rim = [item for item in candidates if item[0] <= min(min_depth + 4.5, 9.0)]
+    rim.sort(key=lambda item: item[1])
+    # True OUTER RING across the entire entry edge (depth <= min_depth + 3.8, capped at 7.5t) so
+    # second-row behind-wall defenses at depth 8..10.5t NEVER falsely bridge an already-cleared outer gap!
+    outer_depth_cap = min(min_depth + 3.8, 7.5)
+    all_edge_rim = sorted(
+        [item for item in all_edge_candidates if item[0] <= outer_depth_cap],
+        key=lambda item: item[1],
+    )
+    all_edge_rim_axes = [item[1] for item in all_edge_rim]
 
-    # Prefer outer non-defense buildings when choosing Miner sweep points if multiple exist on the rim
     non_def_rim = [item for item in rim if getattr(item[2], "is_non_defense", False)]
     anchor_rim = non_def_rim if len(non_def_rim) >= 2 else rim
     ax_vals = [item[1] for item in anchor_rim]
@@ -457,15 +559,12 @@ def retarget_main_line_to_outer_buildings(
     med_ax = float(np.median(ax_vals))
     raw_rim_span = max(0.0, max(all_rim_axes) - min(all_rim_axes))
 
-    # Locate Town Hall along the entry axis so tight entry windows bias toward the Town Hall corridor
-    # ONLY when TH is reasonably aligned with the uncleared front; when TH is offset to the side/corner
-    # (e.g. 12 o'clock TH on east entry), bias cleanly toward the uncleared corridor midpoint!
+    # Town Hall corridor alignment anchor (stay centered on uncleared corridor when TH is far off-axis)
     th_ax = None
     for b in (buildings or ()):
         if getattr(b, "name", "") == "town_hall" and getattr(b, "alive", True):
             th_ax = float(b.tile[axis])
             break
-
     corridor_mid = 0.5 * (lo_ax + hi_ax)
     if th_ax is not None:
         if (lo_ax + 3.0) <= th_ax <= (hi_ax - 3.0):
@@ -475,36 +574,11 @@ def retarget_main_line_to_outer_buildings(
     else:
         anchor_ax = corridor_mid
 
-    # Strict tight-pack & surgical pinch-drop policy:
-    # - Normal/sparse rim (< 5 surviving outer buildings OR raw_rim_span < 16.0t): drop all 4 Miner squads
-    #   immediately (capped within <= 13.0t so they stay unified without starving main-push tempo!).
-    # - True intact wide outer row (len(rim) >= 5 AND raw_rim_span >= 16.0t): pick the cleanest 9.0t sliding
-    #   window inside [lo_ax, hi_ax] (using unclipped all_edge_rim_axes so corners cannot cheat outside_near!)
-    pinch_mode = (len(rim) >= 5) and (raw_rim_span >= 16.0)
-    shoulder_line: list[tuple[int, int]] = []
-    inner_miner_line: list[tuple[int, int]] = []
-    pinch_archers: list[tuple[int, int]] = []
-    pinch_pause_s = 0.0
-
-    if not pinch_mode:
-        raw_lo = max(lo_ax, min(ax_vals), med_ax - 6.5)
-        raw_hi = min(hi_ax, max(ax_vals), med_ax + 6.5)
-        tight_span = max(0.0, raw_hi - raw_lo)
-        if tight_span < 3.5:
-            target_axes = [med_ax - 2.0, med_ax - 0.7, med_ax + 0.7, med_ax + 2.0]
-        else:
-            clamped_vals = [float(np.clip(v, raw_lo, raw_hi)) for v in ax_vals]
-            q_axes = [float(v) for v in np.quantile(clamped_vals, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0])]
-            lin_axes = [float(v) for v in np.linspace(raw_lo, raw_hi, 4)]
-            target_axes = [0.55 * q + 0.45 * l for q, l in zip(q_axes, lin_axes)]
+    # 1. Pick optimal tight entry center `best_c` inside [lo_ax, hi_ax] using unclipped outer-ring rim
+    win_half = 4.5  # 9.0-tile mouth = 100% inside Grand Warden's aura
+    if raw_rim_span <= 10.0:
         best_c = float(np.clip(med_ax, lo_ax + 2.0, hi_ax - 2.0))
-        new_main_line = [_cell_at(tax) for tax in target_axes]
-        new_center = _cell_at(best_c)
-        core_line = [_cell_at(best_c - 2.0), _cell_at(best_c + 2.0)]
-        deployed_span = max(0.0, max(target_axes) - min(target_axes))
-        miner_headstart_s = round(float(np.clip(0.85 + 0.14 * len(rim) + 0.03 * deployed_span, 0.9, 1.85)), 2)
     else:
-        win_half = 4.5  # strict 9.0-tile max spread (100% inside Grand Warden's aura!)
         search_lo = max(lo_ax + win_half, min(all_rim_axes) + 2.0)
         search_hi = min(hi_ax - win_half, max(all_rim_axes) - 2.0)
         if search_hi < search_lo:
@@ -512,55 +586,197 @@ def retarget_main_line_to_outer_buildings(
         else:
             n_steps = max(3, int(round(search_hi - search_lo)) + 1)
             cand_centers = [float(v) for v in np.linspace(search_lo, search_hi, n_steps)]
-
         best_c = anchor_ax
         best_score = -1e9
         for wc in cand_centers:
             inside_cnt = sum(1 for v in all_rim_axes if (wc - win_half) <= v <= (wc + win_half))
-            # Count protruding outer buildings on BOTH sides using the UNCLIPPED full-edge rim so corners
-            # cannot free-ride on clipped-out buildings or map-edge voids!
-            left_out = sum(1 for v in all_edge_rim_axes if (wc - 9.5) <= v < (wc - win_half))
-            right_out = sum(1 for v in all_edge_rim_axes if (wc + win_half) < v <= (wc + 9.5))
+            left_out = sum(1 for v in all_edge_rim_axes if (wc - 10.5) <= v < (wc - win_half))
+            right_out = sum(1 for v in all_edge_rim_axes if (wc + win_half) < v <= (wc + 10.5))
             outside_near = left_out + right_out
-            # Penalize approaching the true map edge where one lookahead flank overhangs off-map
-            left_overhang = max(0.0, (map_min + 2.0) - (wc - 9.5))
-            right_overhang = max(0.0, (wc + 9.5) - (map_max - 2.0))
+            left_overhang = max(0.0, (map_min + 2.0) - (wc - 10.5))
+            right_overhang = max(0.0, (wc + 10.5) - (map_max - 2.0))
             edge_pen = 0.18 * (left_overhang + right_overhang)
             anchor_pen = 0.10 * abs(wc - anchor_ax)
-            score_w = -0.40 * outside_near - edge_pen - anchor_pen + 0.16 * min(inside_cnt, 3)
+            score_w = -0.42 * outside_near - edge_pen - anchor_pen + 0.18 * min(inside_cnt, 3)
             if score_w > best_score:
                 best_score = score_w
                 best_c = wc
 
-        sh_lo = max(lo_ax, best_c - win_half)
-        sh_hi = min(hi_ax, best_c + win_half)
-        shoulder_line = [_cell_at(sh_lo), _cell_at(sh_hi)]
-        inner_miner_line = [_cell_at(best_c - 1.8), _cell_at(best_c + 1.8)]
+    # 2. Connected-Chain Funnel Physics across the TRUE OUTER RING (`CHAIN_GAP_T = 5.8` tiles):
+    #    Outer-ring buildings NOT currently being burned right under a non-frozen Dragon form sideways-pull
+    #    chains whenever consecutive outer-ring buildings are <= 5.8 tiles apart along the entry edge.
+    CHAIN_GAP_T = 5.8
+    chain_pool = [
+        item for item in all_edge_rim
+        if not (
+            d_burning_xy is not None
+            and math.hypot(float(item[2].tile[0]) - d_burning_xy[0], float(item[2].tile[1]) - d_burning_xy[1]) <= 5.5
+        )
+    ]
+    chain_pool.sort(key=lambda item: item[1])
+    seed_idxs = [i for i, item in enumerate(chain_pool) if (best_c - win_half - 0.5) <= item[1] <= (best_c + win_half + 0.5)]
+    if not seed_idxs and chain_pool:
+        nearest_i = min(range(len(chain_pool)), key=lambda i: abs(chain_pool[i][1] - best_c))
+        if abs(chain_pool[nearest_i][1] - best_c) <= CHAIN_GAP_T:
+            seed_idxs = [nearest_i]
+
+    chain_items: list = []
+    if seed_idxs:
+        lo_i, hi_i = min(seed_idxs), max(seed_idxs)
+        while lo_i > 0 and (chain_pool[lo_i][1] - chain_pool[lo_i - 1][1]) <= CHAIN_GAP_T:
+            lo_i -= 1
+        while hi_i < len(chain_pool) - 1 and (chain_pool[hi_i + 1][1] - chain_pool[hi_i][1]) <= CHAIN_GAP_T:
+            hi_i += 1
+        chain_items = chain_pool[lo_i : hi_i + 1]
+
+    chain_axes = [item[1] for item in chain_items]
+    full_chain_span = max(0.0, max(chain_axes) - min(chain_axes)) if len(chain_axes) >= 2 else 0.0
+
+    mouth_lo = best_c - win_half
+    mouth_hi = best_c + win_half
+    # Protruding connected outer-ring buildings outside the 9t entry mouth that threaten to drag Miners/Hogs sideways
+    left_leak = [item for item in chain_items if (best_c - 12.0) <= item[1] < (mouth_lo - 0.4)]
+    right_leak = [item for item in chain_items if (mouth_hi + 0.4) < item[1] <= (best_c + 12.0)]
+
+    left_out_all = [item[1] for item in chain_pool if item[1] < mouth_lo]
+    right_out_all = [item[1] for item in chain_pool if item[1] > mouth_hi]
+    left_gap_t = round(min(15.0, mouth_lo - max(left_out_all)) if left_out_all else 15.0, 1)
+    right_gap_t = round(min(15.0, min(right_out_all) - mouth_hi) if right_out_all else 15.0, 1)
+
+    funnel_clean = (len(left_leak) == 0) and (len(right_leak) == 0) and (full_chain_span <= 10.8)
+
+    # Determine whether live flank heroes can productively cut the currently leaking side(s)
+    d_side_leaks = left_leak if d_corner == "min" else (right_leak if d_corner == "max" else [])
+    q_side_leaks = left_leak if q_corner == "min" else (right_leak if q_corner == "max" else [])
+    dragon_can_help = False
+    if dragon_alive and (not dragon_frozen) and d_side_leaks and d_live_xy is not None:
+        min_d_to_leak = min(
+            math.hypot(float(item[2].tile[0]) - d_live_xy[0], float(item[2].tile[1]) - d_live_xy[1])
+            for item in d_side_leaks
+        )
+        d_depth_now = (d_live_xy[1 - axis] - edge_coord) * inward_sign
+        if min_d_to_leak <= 16.5 and -2.0 <= d_depth_now <= 18.0:
+            dragon_can_help = True
+    queen_can_help = bool(queen_alive and len(q_side_leaks) >= 1)
+
+    # Helper to compute HP-weighted headstart so heavy storages/pet house finish before Hogs/RC jump in
+    def _hp_weighted_headstart(target_items: list, span_val: float, base: float = 0.90, cap: float = 1.85) -> float:
+        eff_cnt = sum(1.45 if getattr(it[2], "name", "") in HEAVY_OUTER_BUILDINGS else 1.0 for it in target_items)
+        return round(float(np.clip(base + 0.13 * eff_cnt + 0.025 * span_val, 0.95, cap)), 2)
+
+    # 3. Select Synchronized 3-Mode Main-Wave Deployment:
+    #    - bilateral_pinch: BOTH shoulders leak (true bilateral wide rim)
+    #    - asym_shoulder_cut: EXACTLY ONE shoulder leaks (surgical 1-or-2 Miner pre-cut ONLY on leaking side!)
+    #    - clean_sync: funnel is cleanly severed on both sides (all 4 Miners sweep mouth simultaneously)
+    has_left_leak = len(left_leak) >= 1
+    has_right_leak = len(right_leak) >= 1
+    bilateral = (has_left_leak and has_right_leak)
+    asymmetric = (not bilateral) and (has_left_leak or has_right_leak)
+
+    shoulder_line: list[tuple[int, int]] = []
+    inner_miner_line: list[tuple[int, int]] = []
+    pinch_archers: list[tuple[int, int]] = []
+    pinch_pause_s = 0.0
+
+    mouth_items = [it for it in rim if (mouth_lo - 1.0) <= it[1] <= (mouth_hi + 1.0)] or rim
+
+    if bilateral:
+        launch_mode = "bilateral_pinch"
+        pinch_mode = True
+        # Aim shoulder Miners directly onto the closest leaking shoulder buildings (clamped within +/- 5.8t of best_c)
+        sh_lo = max(left_leak, key=lambda x: x[1])[1] if left_leak else max(lo_ax, best_c - win_half)
+        sh_hi = min(right_leak, key=lambda x: x[1])[1] if right_leak else min(hi_ax, best_c + win_half)
+        sh_lo = float(np.clip(sh_lo, max(edge_min + 1.0, best_c - 5.8), best_c - 3.5))
+        sh_hi = float(np.clip(sh_hi, best_c + 3.5, min(edge_max - 1.0, best_c + 5.8)))
+        shoulder_line = _dedup_cells([_cell_at(sh_lo, clamp_corridor=False), _cell_at(sh_hi, clamp_corridor=False)])
+        inner_miner_line = _dedup_cells([_cell_at(best_c - 1.8), _cell_at(best_c + 1.8)])
         new_main_line = [shoulder_line[0], inner_miner_line[0], inner_miner_line[1], shoulder_line[1]]
         new_center = _cell_at(best_c)
-        core_line = [_cell_at(best_c - 1.8), _cell_at(best_c + 1.8)]
+        core_line = _dedup_cells([_cell_at(best_c - 1.8), _cell_at(best_c + 1.8)])
         deployed_span = max(0.0, sh_hi - sh_lo)
-        pinch_pause_s = 2.0 if raw_rim_span >= 13.5 else 1.65
-        miner_headstart_s = 1.05
+        heavy_sh = any(getattr(it[2], "name", "") in HEAVY_OUTER_BUILDINGS for it in (left_leak[-1:] + right_leak[:1]))
+        pinch_pause_s = 2.35 if (full_chain_span >= 16.0 or heavy_sh) else 2.05
+        miner_headstart_s = _hp_weighted_headstart(mouth_items, 3.6, base=1.05, cap=1.55)
 
-        # When facing a severely intact wide row (>= 13.5t), deploy up to 2 Archers on protruding outer
-        # non-defense trash buildings just outside the two shoulders to help pinch the funnel shut!
-        if raw_rim_span >= 13.5:
-            left_trash = [
-                item for item in non_def_rim
-                if (best_c - 9.2) <= item[1] < (best_c - win_half - 0.3)
-            ]
-            right_trash = [
-                item for item in non_def_rim
-                if (best_c + win_half + 0.3) < item[1] <= (best_c + 9.2)
-            ]
-            if left_trash:
-                # Pick the trash building closest to the left shoulder so it severs the sideways chain
-                lt = max(left_trash, key=lambda x: x[1])
-                pinch_archers.append(_cell_at(lt[1]))
-            if right_trash:
-                rt_b = min(right_trash, key=lambda x: x[1])
-                pinch_archers.append(_cell_at(rt_b[1]))
+        # Deploy up to 2 Archers on protruding non-defense outer trash just outside BOTH shoulders
+        left_trash = [
+            it for it in all_edge_rim
+            if getattr(it[2], "is_non_defense", False) and (best_c - 10.5) <= it[1] < (sh_lo - 0.8)
+        ]
+        right_trash = [
+            it for it in all_edge_rim
+            if getattr(it[2], "is_non_defense", False) and (sh_hi + 0.8) < it[1] <= (best_c + 10.5)
+        ]
+        if left_trash:
+            lt = max(left_trash, key=lambda x: x[1])
+            pinch_archers.append(_cell_at(lt[1], clamp_corridor=False))
+        if right_trash:
+            rt_b = min(right_trash, key=lambda x: x[1])
+            pinch_archers.append(_cell_at(rt_b[1], clamp_corridor=False))
+
+    elif asymmetric:
+        launch_mode = "asym_shoulder_cut"
+        pinch_mode = True
+        leak_items = left_leak if has_left_leak else right_leak
+        # Closest leaking building to our entry mouth severs the sideways chain immediately!
+        near_leak = max(leak_items, key=lambda x: x[1]) if has_left_leak else min(leak_items, key=lambda x: x[1])
+        leak_span = (max(it[1] for it in leak_items) - min(it[1] for it in leak_items)) if len(leak_items) >= 2 else 0.0
+        use_two_sh = (len(leak_items) >= 3) and (leak_span >= 5.5)
+
+        if use_two_sh:
+            # 2 shoulder Miners on the long leaking side + 2 inner Miners across the center mouth
+            far_leak_ax = min(it[1] for it in leak_items) if has_left_leak else max(it[1] for it in leak_items)
+            sh_a = float(np.clip(near_leak[1], max(edge_min + 1.0, best_c - 6.5), min(edge_max - 1.0, best_c + 6.5)))
+            sh_b = float(np.clip(0.5 * (sh_a + far_leak_ax), max(edge_min + 1.0, best_c - 8.5), min(edge_max - 1.0, best_c + 8.5)))
+            shoulder_line = _dedup_cells([_cell_at(sh_a, clamp_corridor=False), _cell_at(sh_b, clamp_corridor=False)])
+            inner_axes = [best_c - 1.8, best_c + 1.8]
+            inner_miner_line = _dedup_cells([_cell_at(ax) for ax in inner_axes])
+        else:
+            # 1 surgical shoulder Miner directly on the leaking shoulder + 3 inner Miners evenly sweeping the mouth!
+            sh_a = float(np.clip(near_leak[1], max(edge_min + 1.0, best_c - 6.8), min(edge_max - 1.0, best_c + 6.8)))
+            shoulder_line = [_cell_at(sh_a, clamp_corridor=False)]
+            inner_lo = max(lo_ax, min(ax_vals), best_c - 3.8)
+            inner_hi = min(hi_ax, max(ax_vals), best_c + 3.8)
+            if inner_hi - inner_lo < 2.5:
+                inner_axes = [best_c - 2.0, best_c, best_c + 2.0]
+            else:
+                inner_axes = [float(v) for v in np.linspace(inner_lo, inner_hi, 3)]
+            inner_miner_line = _dedup_cells([_cell_at(ax) for ax in inner_axes])
+
+        new_main_line = shoulder_line + inner_miner_line
+        new_center = _cell_at(best_c)
+        core_line = _dedup_cells([_cell_at(best_c - 1.8), _cell_at(best_c + 1.8)])
+        all_drop_ax = [c[axis] for c in new_main_line]
+        deployed_span = max(0.0, float(max(all_drop_ax) - min(all_drop_ax)))
+        heavy_sh = getattr(near_leak[2], "name", "") in HEAVY_OUTER_BUILDINGS
+        pinch_pause_s = 2.25 if (heavy_sh or use_two_sh) else 2.00
+        miner_headstart_s = _hp_weighted_headstart(mouth_items, 4.5, base=1.05, cap=1.60)
+
+        # Use 1 Archer on protruding non-defense trash on the leaking flank (leaving 1 Archer for endgame cleanup!)
+        leak_trash = [it for it in leak_items if getattr(it[2], "is_non_defense", False)]
+        if leak_trash:
+            # Prefer a trash building just past the shoulder Miner to sever the outer chain cleanly
+            outer_t = min(leak_trash, key=lambda x: x[1]) if has_left_leak else max(leak_trash, key=lambda x: x[1])
+            pinch_archers.append(_cell_at(outer_t[1], clamp_corridor=False))
+
+    else:
+        launch_mode = "clean_sync"
+        pinch_mode = False
+        raw_lo = max(lo_ax, min(ax_vals), best_c - 5.5)
+        raw_hi = min(hi_ax, max(ax_vals), best_c + 5.5)
+        tight_span = max(0.0, raw_hi - raw_lo)
+        if tight_span < 3.5:
+            target_axes = [best_c - 2.2, best_c - 0.7, best_c + 0.7, best_c + 2.2]
+        else:
+            clamped_vals = [float(np.clip(v, raw_lo, raw_hi)) for v in ax_vals]
+            q_axes = [float(v) for v in np.quantile(clamped_vals, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0])]
+            lin_axes = [float(v) for v in np.linspace(raw_lo, raw_hi, 4)]
+            target_axes = [0.55 * q + 0.45 * l for q, l in zip(q_axes, lin_axes)]
+        new_main_line = _dedup_cells([_cell_at(tax) for tax in target_axes])
+        new_center = _cell_at(best_c)
+        core_line = _dedup_cells([_cell_at(best_c - 1.8), _cell_at(best_c + 1.8)])
+        deployed_span = max(0.0, float(max(c[axis] for c in new_main_line) - min(c[axis] for c in new_main_line)))
+        miner_headstart_s = _hp_weighted_headstart(mouth_items, deployed_span, base=0.90, cap=1.80)
 
     return {
         "main_line": new_main_line,
@@ -570,6 +786,16 @@ def retarget_main_line_to_outer_buildings(
         "corridor_bounds": [round(lo_ax, 1), round(hi_ax, 1)],
         "raw_rim_span": round(raw_rim_span, 1),
         "rim_span": round(deployed_span, 1),
+        "full_chain_span": round(full_chain_span, 1),
+        "left_leak_cnt": len(left_leak),
+        "right_leak_cnt": len(right_leak),
+        "left_gap_t": left_gap_t,
+        "right_gap_t": right_gap_t,
+        "funnel_clean": bool(funnel_clean),
+        "dragon_can_help": bool(dragon_can_help),
+        "queen_can_help": bool(queen_can_help),
+        "total_edge_rim_cnt": len(all_edge_rim),
+        "launch_mode": launch_mode,
         "pinch_mode": pinch_mode,
         "shoulder_line": shoulder_line,
         "inner_miner_line": inner_miner_line,

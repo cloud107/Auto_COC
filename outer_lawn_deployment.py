@@ -84,6 +84,13 @@ def outer_lawn_cells(image, projection, *, padding=0):
                 fallback_cells.append((column, row))
                 if grass[y-5:y+6, x-5:x+6].mean() >= .85:
                     cells.append((column, row))
+    # calibration.json's [0, 44]x[0, 44] perimeter band IS the exact legal outer deployment rim on all
+    # Clash of Clans sceneries (already returned unconditionally on War Base / non-green sceneries).
+    # Requiring strict green-grass HSV on Home Village scenery caused tree/bush/building shadows along
+    # the edge to punch 10..16-tile holes (e.g., Dev4 L03 west edge missing y=5..20), collapsing all 4
+    # Miner drops onto a single tile. Return the complete in-viewport calibrated perimeter cleanly.
+    if len(fallback_cells) >= 80:
+        return fallback_cells, boundary
     if len(cells) < 120:
         return fallback_cells, boundary
     return cells, boundary
