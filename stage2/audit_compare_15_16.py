@@ -15,8 +15,16 @@ if str(ROOT) not in sys.path:
 from potential_fsm import SLOTS, compute_action_masks
 from stage2.dataset import BattleTrajectoryDataset, GRID_SIZE, discover_trajectories
 from stage2.eval_offline import SLOT_NAMES
+from stage2.policy_adapter import Stage2PolicyAgent
 from stage2.policy_net import FactorizedBattlePolicy
 from stage2.train_rl import _friendly_min_dist, _friendly_presence_in_circle, _roc_auc_binary
+
+
+def _slice_svec_for_model(sv_full: np.ndarray, in_vec_dim: int) -> np.ndarray:
+    """Route 46-dim dataset s_vec cleanly to 34d (base), 44d (legacy 34+10 ledger), or 46d (34+2 guard+10 ledger)."""
+    if sv_full.shape[1] >= 46 and in_vec_dim == 44:
+        return np.concatenate([sv_full[:, :34], sv_full[:, 36:46]], axis=1)
+    return sv_full[:, :in_vec_dim]
 
 
 def load_model(ckpt_path: pathlib.Path, device: torch.device) -> FactorizedBattlePolicy:
@@ -68,7 +76,7 @@ def audit_model(name: str, model: FactorizedBattlePolicy, ds: BattleTrajectoryDa
 
     for ep in ds.episodes:
         s_map = ep["s_map"]
-        s_vec = ep["s_vec"][:, : model.in_vec_dim]
+        s_vec = _slice_svec_for_model(ep["s_vec"], model.in_vec_dim)
         slot_mask = ep["slot_mask"]
         grid_mask = ep["grid_mask"]
         a_slot = ep["a_slot"]
@@ -185,11 +193,12 @@ def audit_model(name: str, model: FactorizedBattlePolicy, ds: BattleTrajectoryDa
                 ep_fired[s] += 1
                 ep_first_t[s].append(float(ts[int(hits[0])]))
 
-        # Core vs Perimeter Rage probability check (using army_th_dist dim 39 & total_dps dim 28)
-        if ep["s_vec"].shape[1] >= 44:
+        # Core vs Perimeter Rage probability check (using army_th_dist & total_dps dim 28)
+        th_dist_col = 41 if ep["s_vec"].shape[1] >= 46 else 39
+        if ep["s_vec"].shape[1] > th_dist_col:
             leg_r = slot_mask[:, 17]
             if leg_r.any():
-                d_th = ep["s_vec"][:, 39] * 44.0
+                d_th = ep["s_vec"][:, th_dist_col] * 44.0
                 dps = ep["s_vec"][:, 28] * 1200.0
                 core_m = leg_r & ((d_th <= 9.0) | (dps >= 750.0))
                 perim_m = leg_r & (d_th >= 14.0) & (dps <= 350.0)
@@ -205,7 +214,7 @@ def audit_model(name: str, model: FactorizedBattlePolicy, ds: BattleTrajectoryDa
                     if idx >= t_len:
                         continue
                 else:
-                    hits = np.flatnonzero(ep["s_vec"][:, 39] <= 9.0 / 44.0)
+                    hits = np.flatnonzero(ep["s_vec"][:, th_dist_col] <= 9.0 / 44.0)
                     if len(hits) == 0:
                         continue
                     idx = int(hits[0])
@@ -250,9 +259,117 @@ def audit_model(name: str, model: FactorizedBattlePolicy, ds: BattleTrajectoryDa
                 print(f"    {aname:10s} (n={len(anc_y3[aname]):2d}) | AUC3*={a3:.3f} (Brier={b3:.3f}) | AUCTH={ath:.3f} (Brier={bth:.3f})")
 
 
+@torch.no_grad()
+def audit_tome_guardian_closed_loop(label: str, ckpt_path: pathlib.Path, ds: BattleTrajectoryDataset, device: torch.device) -> None:
+    """Dedicated Gate-3 Closed-Loop Tome-Guardian & Troop-Coverage audit across held-out validation episodes."""
+    agent = Stage2PolicyAgent(ckpt_path, device=str(device), temperature=0.0, min_action_prob=0.40)
+    yy, xx = np.mgrid[:GRID_SIZE, :GRID_SIZE]
+    gx = xx.astype(np.float32) + 0.5
+    gy = yy.astype(np.float32) + 0.5
+
+    n_eps = len(ds.episodes)
+    tome_fired = 0
+    tome_dgs_alive: list[float] = []
+    tome_hit_g_or_th = 0
+    tome_early_far = 0
+    tome_times: list[float] = []
+    early_empty_buff = 0
+    tot_casts, tot_cov = 0, 0
+    buff_casts, buff_cov = 0, 0
+
+    for ep in ds.episodes:
+        sm = ep["s_map"]
+        sv = ep["s_vec"]
+        ts = ep["times"]
+        t0 = float(ts[0])
+        agent.last_action_at = -99.0
+        agent.last_rc_ability_at = -99.0
+        agent.last_freeze_at = -99.0
+        agent.last_tome_at = -99.0
+        agent._last_army_tile = None
+        agent._last_army_tile_t = -99.0
+        card_counts = {11: 2, 12: 1, 13: 1, 15: 1, 16: 1, 17: 1, 18: 1}
+        hero_states = [1, 2, 1, 1]
+        for ti in range(len(ts)):
+            t_rel = float(ts[ti] - t0)
+            ch4 = sm[ti, 4]
+            asum = float(ch4.sum())
+            at = None
+            if asum > 1e-3:
+                at = np.array([float((ch4 * gx).sum() / asum), float((ch4 * gy).sum() / asum)], dtype=np.float32)
+            # Live Guardian tile from Ch 9 (extra[1])
+            g_tile = None
+            if float(sm[ti, 9].max()) >= 0.25:
+                gr, gc = np.unravel_index(int(np.argmax(sm[ti, 9])), (GRID_SIZE, GRID_SIZE))
+                g_tile = np.array([float(gc) + 0.5, float(gr) + 0.5], dtype=np.float32)
+            l_start = 36 if sv.shape[1] >= 46 else 34
+            state = {
+                "time": t_rel,
+                "spatial": sm[ti, :8],
+                "global": sv[ti, :24],
+                "army_tile": at,
+                "army_vel_tile": np.zeros(2, dtype=np.float32),
+                "incoming_dps": {
+                    "total_dps": float(sv[ti, 28] * 1200.0),
+                    "splash_dps": float(sv[ti, 29] * 1000.0),
+                    "guardian_dps": float(sv[ti, 30] * 500.0),
+                },
+                "damage_load": float(sm[ti, 8].max()),
+                "ledger_vec": sv[ti, l_start : l_start + 10],
+            }
+            hps = {7: float(sv[ti, 24]), 8: float(sv[ti, 25]), 9: float(sv[ti, 26]), 10: float(sv[ti, 27])}
+            act = agent.step(state, card_counts, hero_states, live_guardian_tile=g_tile, hero_hps=hps)
+            if act.slot == 0:
+                continue
+            if act.slot in card_counts:
+                card_counts[act.slot] = max(0, card_counts[act.slot] - 1)
+            elif act.slot in (9, 10):
+                hero_states[act.slot - 7] = 2
+
+            if act.slot == 9:
+                tome_fired += 1
+                tome_times.append(t_rel)
+                ac_x = float(at[0]) if at is not None else 22.0
+                ac_y = float(at[1]) if at is not None else 22.0
+                g_al = g_tile is not None
+                dg = float(np.hypot(ac_x - float(g_tile[0]), ac_y - float(g_tile[1]))) if g_al else 99.0
+                th_al = float(sm[ti, 0].max()) >= 0.25
+                if th_al:
+                    tr, tc = np.unravel_index(int(np.argmax(sm[ti, 0])), (GRID_SIZE, GRID_SIZE))
+                    dth = float(np.hypot(ac_x - (tc + 0.5), ac_y - (tr + 0.5)))
+                else:
+                    dth = 99.0
+                if g_al:
+                    tome_dgs_alive.append(dg)
+                if (g_al and dg <= 9.0) or (th_al and dth <= 8.0):
+                    tome_hit_g_or_th += 1
+                if g_al and dg > 11.0 and dth > 8.0:
+                    tome_early_far += 1
+            elif act.slot in (11, 17) and act.grid is not None:
+                pk = _friendly_presence_in_circle(ti, ts, sm, act.grid[0], act.grid[1], radius=5.5, dt_window=1.5)
+                tot_casts += 1; buff_casts += 1
+                if pk >= 0.35: tot_cov += 1; buff_cov += 1
+                elif t_rel < 8.0: early_empty_buff += 1
+            elif act.slot in (12, 13, 15) and act.grid is not None:
+                md = _friendly_min_dist(ti, ts, sm, act.grid[0], act.grid[1], dt_window=1.5)
+                tot_casts += 1
+                if md <= 11.0: tot_cov += 1
+
+    med_dg = float(np.median(tome_dgs_alive)) if tome_dgs_alive else 99.0
+    med_t = float(np.median(tome_times)) if tome_times else -1.0
+    print(
+        f"  [GATE 3 TOME-GUARDIAN CLOSED-LOOP] {label}\n"
+        f"    Tome fired={tome_fired}/{n_eps} (med_t={med_t:.1f}s) | med_dist_g(alive)={med_dg:.1f}t | "
+        f"Hit(G<=9t or TH<=8t)={tome_hit_g_or_th}/{max(1,tome_fired)} ({100*tome_hit_g_or_th/max(1,tome_fired):.1f}%) | "
+        f"EarlyFar(G_alive & dg>11 & noTH)={tome_early_far}/{max(1,tome_fired)}\n"
+        f"    <8s_empty_buff={early_empty_buff} | BuffCov={buff_cov}/{buff_casts} ({100*buff_cov/max(1,buff_casts):.1f}%) | "
+        f"AllCov={tot_cov}/{tot_casts} ({100*tot_cov/max(1,tot_casts):.1f}%)"
+    )
+
+
 def main() -> None:
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    # Reconstruct exact held-out 15% val split (seed=42) of the 5 modern TH19 + paid pro dirs (ZERO train overlap for iter15/16b/16c!)
+    # Reconstruct exact held-out 15% val split (seed=42) of the 5 modern TH19 + paid pro dirs (ZERO train overlap!)
     rl_dirs = [
         ROOT / "runs" / d
         for d in [
@@ -271,13 +388,13 @@ def main() -> None:
 
     for label, ckpt in [
         ("iter15 (34-dim Dev4 7/9)", ROOT / "models" / "stage2-rl-iter15.pt"),
-        ("iter16c (44-dim ai-pos=0.12 BUGGY)", ROOT / "models" / "stage2-rl-iter16c.pt"),
-        ("iter17 (from iter9, kl=0.08)", ROOT / "models" / "stage2-rl-iter17.pt"),
-        ("iter17d (from iter15, strong grid_ul + gentle slot_ul)", ROOT / "models" / "stage2-rl-iter17d.pt"),
+        ("iter17d (34d-pol+44d-crit)", ROOT / "models" / "stage2-rl-iter17d.pt"),
+        ("iter18c (36d-pol+46d-crit Guardian-Contrast)", ROOT / "models" / "stage2-rl-iter18c.pt"),
     ]:
         if ckpt.exists():
             m = load_model(ckpt, device)
             audit_model(label, m, val_ds, device)
+            audit_tome_guardian_closed_loop(label, ckpt, val_ds, device)
 
 
 if __name__ == "__main__":

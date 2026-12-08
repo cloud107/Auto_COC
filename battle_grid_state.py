@@ -898,7 +898,9 @@ def estimate_army_incoming_dps(
     if guardian_alive and live_guardian_tile is not None and guardian_name in GUARDIAN_CLASSES:
         gx, gy = float(live_guardian_tile[0]), float(live_guardian_tile[1])
         tracked_g_pos = (gx, gy)
-        g_rng = 11.0 if guardian_name == "guardian_longshot" else (8.5 if guardian_name == "guardian_log_thrower" else 4.5)
+        # Widened Smasher chase-threat engagement radius (4.5 -> 6.5) so incoming_dps / guardian_dps
+        # register Smasher before the first lethal slam lands!
+        g_rng = 11.0 if guardian_name == "guardian_longshot" else (9.0 if guardian_name == "guardian_log_thrower" else 6.5)
         best_pi, best_dist = -1, 1e9
         for pi, (ax, ay) in enumerate(packs):
             gd = math.hypot(ax - gx, ay - gy)

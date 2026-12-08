@@ -112,11 +112,14 @@ def building_swarm_threat(
     if nm == "air_defense" or nm == "air_sweeper":
         return 0.0, False, 0.0
     if nm == "guardian_smasher":
-        return 420.0 * rage_mult, True, 1.35
+        # Boss-tier melee splash + chase + high HP: clearly above ordinary T0 defenses!
+        return 620.0 * rage_mult, True, 1.85
     if nm == "guardian_log_thrower":
-        return 360.0 * rage_mult, True, 1.20
+        # Boss-tier piercing AoE + knockback stun: clearly above ordinary T0 defenses!
+        return 540.0 * rage_mult, True, 1.65
     if nm == "guardian_longshot":
-        return 310.0 * rage_mult, True, 1.05
+        # Boss-tier long-range splash + lethal death bomb: clearly above ordinary T0 defenses!
+        return 460.0 * rage_mult, True, 1.45
     if nm == "super_wizard_tower":
         return 360.0 * rage_mult, True, 1.25
     if nm == "firespitter":

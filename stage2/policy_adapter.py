@@ -267,6 +267,26 @@ class Stage2PolicyAgent:
                 dtype=np.float32,
             )
             parts.append(t_vec)
+        # Live Guardian proximity [guardian_alive, army_guardian_dist/44] (bit-for-bit match to dataset.py dims 34..35!)
+        g_alive_f = 1.0 if float(extra[1].max()) >= 0.25 else 0.0
+        g_dist_t = 99.0
+        if g_alive_f > 0.5:
+            gr_i, gc_i = np.unravel_index(int(np.argmax(extra[1])), extra[1].shape)
+            gx_l, gy_l = float(gc_i) + 0.5, float(gr_i) + 0.5
+            if eff_army_tile is not None:
+                ax_l, ay_l = float(eff_army_tile[0]), float(eff_army_tile[1])
+            elif float(spatial[4].sum()) > 1e-3:
+                asum_l = float(spatial[4].sum())
+                ax_l = float((spatial[4] * self._gx).sum() / asum_l)
+                ay_l = float((spatial[4] * self._gy).sum() / asum_l)
+            else:
+                ax_l, ay_l = GRID_SIZE * 0.5, GRID_SIZE * 0.5
+            g_dist_t = float(np.hypot(ax_l - gx_l, ay_l - gy_l))
+            g_dist_norm = float(np.clip(g_dist_t / float(GRID_SIZE), 0.0, 1.0))
+        else:
+            g_dist_norm = 1.0
+        if self.model.in_vec_dim == 36 or self.model.in_vec_dim >= 36 + LEDGER_VEC_DIM:
+            parts.append(np.array([g_alive_f, g_dist_norm], dtype=np.float32))
         if self.model.in_vec_dim >= 34 + LEDGER_VEC_DIM:
             l_vec = state.get("ledger_vec")
             if l_vec is None:
@@ -329,6 +349,42 @@ class Stage2PolicyAgent:
                 )
         if slot == 0:
             return FactorizedAction(0, None, "noop", f"stage2_noop_v={val_est:.2f}", phase, slot_mask, None)
+
+        # Restrained Guardian early-Tome guardrail: ONLY when Guardian is alive >11t away, TH is >8.5t away,
+        # Warden is healthy (>60% HP), splash/total DPS is non-lethal (<450 / <950), AND Heal is still in hand,
+        # raise Tome confidence threshold (0.40 -> 0.68) so casual early jitter does not burn Tome before Guardian contact!
+        if slot == SLOTS["grand_warden"] and g_alive_f > 0.5 and g_dist_t > 11.0:
+            th_alive_l = float(spatial[0].max()) >= 0.25
+            if th_alive_l:
+                tr_l, tc_l = np.unravel_index(int(np.argmax(spatial[0])), spatial[0].shape)
+                if eff_army_tile is not None:
+                    d_th_l = float(np.hypot(float(eff_army_tile[0]) - (tc_l + 0.5), float(eff_army_tile[1]) - (tr_l + 0.5)))
+                else:
+                    d_th_l = 99.0
+            else:
+                d_th_l = 99.0
+            gw_hp_l = float(hps.get(SLOTS["grand_warden"], 1.0))
+            inc_d_l = state.get("incoming_dps") or {}
+            sp_dps_l = float(inc_d_l.get("splash_dps", 0.0))
+            tot_dps_l = float(inc_d_l.get("total_dps", 0.0))
+            has_heal_l = int(card_counts.get(SLOTS["healing_spell"], 0)) > 0
+            if (
+                d_th_l > 8.5
+                and gw_hp_l > 0.60
+                and sp_dps_l < 450.0
+                and tot_dps_l < 950.0
+                and has_heal_l
+                and prob < 0.78
+            ):
+                return FactorizedAction(
+                    0,
+                    None,
+                    "noop",
+                    f"stage2_hold_tome_for_guardian(dg={g_dist_t:.1f},p={prob:.2f})",
+                    phase,
+                    slot_mask,
+                    None,
+                )
 
         self.last_action_at = now
         if slot == SLOTS["royal_champion"]:

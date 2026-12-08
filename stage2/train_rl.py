@@ -432,11 +432,16 @@ def _eval_tome_cast_state(
     s_map: np.ndarray,
     incoming_dps: np.ndarray | None,
     *,
+    hero_hps_t: np.ndarray | None = None,
+    has_heal_left: bool = True,
     og_centers: list[tuple[float, float]] | None = None,
 ) -> dict:
     """Pure cast-time state assessment for Grand Warden Tome (slot 9) around main army (NO post-cast window, NO d_edge!).
 
-    Respects active 26s Overgrowth suppression: overgrown buildings in Ch 0 / Ch 1 deal 0 DPS and are untargetable!
+    Respects active 26s Overgrowth suppression AND Guardian opportunity-cost:
+    if the Guardian is still alive far ahead (`dist_g > 9.5`) and Town Hall is not beside the army,
+    burning Eternal Tome on ordinary non-lethal defenses (while Warden is healthy / Heal is available)
+    is flagged as an early-Tome blunder (`early_far_guardian=True`, `valid=False`).
     """
     am = s_map[t, 4]
     asum = float(am.sum())
@@ -472,8 +477,8 @@ def _eval_tome_cast_state(
         dist_g = float(np.hypot(ac - (g_c + 0.5), ar - (g_r + 0.5)))
     else:
         dist_g = 99.0
-    guard_close = bool(g_alive_t and dist_g <= 7.0)
-    guard_near = bool(g_alive_t and dist_g <= 9.0)
+    guard_close = bool(g_alive_t and dist_g <= 7.5)
+    guard_near = bool(g_alive_t and dist_g <= 9.5)
 
     n_ehero7 = _count_blob_peaks(s_map[t, 10], ac, ar, 7.0) if s_map.shape[1] > 10 else 0
 
@@ -485,17 +490,34 @@ def _eval_tome_cast_state(
     else:
         dps_peak_1s, splash_peak_1s = 0.0, 0.0
 
-    # High-threat gate: close core/TH/Guardian OR intense long-range TH19 splash crossfire (>=800 DPS & >=300 splash)
-    valid = (
+    gw_hp = float(hero_hps_t[2]) if (hero_hps_t is not None and len(hero_hps_t) >= 3) else 0.85
+
+    # Guardian opportunity-cost check: if Guardian is still alive >9.5t away and TH is not within 8t,
+    # require extreme lethal emergency (not just 2 ordinary defenses while Warden is healthy & Heal available!)
+    extreme_emergency = (
+        (dps_peak_1s >= 1100.0 and splash_peak_1s >= 500.0)
+        or (n_core7 >= 3 and splash_peak_1s >= 380.0)
+        or (gw_hp < 0.45 and dps_peak_1s >= 600.0)
+        or ((not has_heal_left) and n_core7 >= 2 and splash_peak_1s >= 350.0)
+    )
+    early_far_guardian = bool(g_alive_t and (dist_g > 9.5) and (not has_th7) and (not extreme_emergency))
+
+    # High-threat gate: close Guardian/TH OR intense core fire (subject to Guardian opportunity-cost!)
+    base_valid = (
         has_th7
         or guard_close
+        or (guard_near and (n_core7 >= 1 or n_ehero7 >= 1 or splash_peak_1s >= 280.0))
         or (n_core7 >= 2)
         or (dps_peak_1s >= 800.0 and splash_peak_1s >= 300.0)
-        or (guard_near and (n_core7 >= 1 or n_ehero7 >= 1) and splash_peak_1s >= 350.0)
         or (n_core7 >= 1 and n_ehero7 >= 1 and splash_peak_1s >= 650.0)
     )
+    valid = base_valid and (not early_far_guardian)
     return {
         "valid": valid,
+        "early_far_guardian": early_far_guardian,
+        "g_alive_t": g_alive_t,
+        "dist_g": dist_g,
+        "dist_th": dist_th,
         "n_core7": n_core7,
         "has_th7": has_th7,
         "guard_close": guard_close,
@@ -516,34 +538,36 @@ def _score_warden_tome(
 ) -> float:
     """Pure instantaneous cast-time threat score for Grand Warden Eternal Tome (slot == 9).
 
-    Evaluates ONLY live threats on the main army at cast time (NO post-cast window, NO d_edge):
-      - Incoming total_dps & splash_dps
-      - Close-range (7.5t) surviving core defense footprints (Ch 1 range-disk bleed stripped!)
-      - Live Town Hall (Ch 0), live Enemy Guardian (Ch 9, highest weight), Defending Enemy Heroes (Ch 10)
-      - Tome + Rage (+-3.0s) sync bonus STRICTLY gated on BOTH Tome & Rage hitting real high-value targets.
+    Prioritizes covering live Guardian contact (Smasher / Log Thrower / Longshot) & Town Hall / Core bursts,
+    and penalizes burning Tome early while Guardian is still alive >9.5t away (`r_act <= -0.20` -> UL!).
     """
+    if tome_info.get("early_far_guardian", False):
+        # Burned Eternal Tome while Guardian is still alive >9.5t away (no TH, non-lethal fire) -> triggers bad_act=1!
+        return -0.20
     if not tome_info["valid"]:
-        # Outer-wall / low close-threat cast (not engaging TH, Guardian, >=2 core buildings, or lethal splash+core)
-        return -0.14 if (tome_info["n_core7"] == 1 and tome_info["n_ehero7"] >= 1) else -0.17
+        # Outer-wall / low close-threat cast
+        return -0.18 if (tome_info["n_core7"] == 0) else -0.15
 
-    core_term = 0.055 * min(int(tome_info["n_core7"]), 4)
-    th_term = 0.13 if tome_info["has_th7"] else 0.0
-    guard_term = 0.16 if tome_info["guard_close"] else (0.10 if tome_info["guard_near"] else 0.0)
+    core_term = 0.05 * min(int(tome_info["n_core7"]), 4)
+    th_term = 0.14 if tome_info["has_th7"] else 0.0
+    # Elevated boss-tier reward for covering live Guardian contact (prevents Smasher/Log/Longshot squad wipes!)
+    guard_term = 0.28 if tome_info["guard_close"] else (0.18 if tome_info["guard_near"] else 0.0)
     ehero_term = 0.04 * min(int(tome_info["n_ehero7"]), 2)
     if tome_info["has_dps"]:
         dps_term = (
-            0.08 * float(np.clip((tome_info["dps_peak_1s"] - 350.0) / 650.0, 0.0, 1.0))
-            + 0.10 * float(np.clip((tome_info["splash_peak_1s"] - 180.0) / 480.0, 0.0, 1.0))
+            0.07 * float(np.clip((tome_info["dps_peak_1s"] - 350.0) / 650.0, 0.0, 1.0))
+            + 0.09 * float(np.clip((tome_info["splash_peak_1s"] - 180.0) / 480.0, 0.0, 1.0))
         )
     else:
-        dps_term = 0.05
+        dps_term = 0.04
 
     has_valid_rage_syn = any(
         abs(float(times[rt] - times[t])) <= 3.0 and rage_valid_map.get(int(rt), False)
         for rt in rage_ticks
     )
     sync_bonus = 0.10 if has_valid_rage_syn else 0.0
-    return float(np.clip(core_term + th_term + guard_term + ehero_term + dps_term + sync_bonus, 0.06, 0.46))
+    guard_burst_bonus = 0.06 if (tome_info["guard_near"] and (has_valid_rage_syn or tome_info["n_core7"] >= 1 or tome_info["has_th7"])) else 0.0
+    return float(np.clip(core_term + th_term + guard_term + ehero_term + dps_term + sync_bonus + guard_burst_bonus, 0.06, 0.55))
 
 
 def _eval_overgrowth_cast_state(
@@ -694,6 +718,7 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
     rage_empty_flags = np.zeros(t_len, dtype=bool)
     heal_no_troop_flags = np.zeros(t_len, dtype=bool)
     far_unengaged_flags = np.zeros(t_len, dtype=bool)
+    tome_early_guard_flags = np.zeros(t_len, dtype=bool)
 
     # Pre-evaluate pure instantaneous cast-time states for Tome (9) & Rage (17) WITH active 26s Overgrowth masking
     # so their +-3.0s sync bonus is STRICTLY mutually gated (prevents edge/overgrown casts from gaming sync!).
@@ -707,6 +732,8 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
     tome_infos = {
         int(wt): _eval_tome_cast_state(
             int(wt), times, s_map, inc_dps,
+            hero_hps_t=hero_hps[int(wt)] if len(hero_hps) > int(wt) else None,
+            has_heal_left=(float(s_vec[int(wt), 12]) > 0.05) if s_vec.shape[1] > 12 else True,
             og_centers=_active_og_centers(int(wt), times, og_casts),
         )
         for wt in tome_ticks
@@ -786,7 +813,9 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
                 else:
                     r_act[t] = float(np.clip(0.03 + 0.30 * dest_gain_6s, 0.02, 0.12))
 
-        elif s == 9:  # Grand Warden Eternal Tome: PURE instantaneous cast-time threat (NO post-cast window, NO d_edge!)
+        elif s == 9:  # Grand Warden Eternal Tome: Guardian-priority + opportunity-cost judge (NO d_edge!)
+            if tome_infos[t].get("early_far_guardian", False):
+                tome_early_guard_flags[t] = True
             r_act[t] = _score_warden_tome(t, times, tome_infos[t], rage_ticks, rage_valid_map)
 
         elif s == 17:  # CC Rage Spell: friendly presence hard gate + 5.5t real-footprint target + DPS + Tome sync (NO d_edge!)
@@ -929,6 +958,7 @@ def compute_dense_step_rewards(ep: dict, *, apply_og_mask: bool = True) -> tuple
     ep["rage_empty_flags"] = rage_empty_flags
     ep["heal_no_troop_flags"] = heal_no_troop_flags
     ep["far_unengaged_flags"] = far_unengaged_flags
+    ep["tome_early_guard_flags"] = tome_early_guard_flags
     return r_env, r_act
 
 
@@ -1081,9 +1111,10 @@ def _extract_episode_latents(
             idx_local = int(np.searchsorted(times, float(times[0]) + dt_s, side="left"))
             if idx_local < t_len:
                 ep_anc[f"t{dt_s}"] = offset + idx_local
-        # core_entry: first frame where army_th_dist (dim 39) <= 9/44 (or fallback from S_spatial)
-        if s_vec_np.shape[1] >= 40:
-            ce_hits = np.flatnonzero(s_vec_np[:, 39] <= (9.0 / 44.0))
+        # core_entry: first frame where army_th_dist (dim 41 on 46d, dim 39 on 44d) <= 9/44
+        th_dist_col = 41 if s_vec_np.shape[1] >= 46 else 39
+        if s_vec_np.shape[1] > th_dist_col:
+            ce_hits = np.flatnonzero(s_vec_np[:, th_dist_col] <= (9.0 / 44.0))
             if len(ce_hits) > 0:
                 ep_anc["core_entry"] = offset + int(ce_hits[0])
         anchors.append(ep_anc)
@@ -1297,7 +1328,8 @@ _OOF_CRITIC_COLS = [
     20, 21, 22, 23,
     24, 25, 26, 27,
     28, 29, 30, 31, 32, 33,
-    34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+    34, 35,
+    36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
 ]
 
 
@@ -1312,7 +1344,7 @@ def _compute_oof_win_probs(
 
     Strictly eliminates in-sample episode memorization when computing multi-step Delta-V_prob for training credit!
     """
-    ai_indices = [i for i, ep in enumerate(ds.episodes) if not ep.get("is_expert", False) and ep["s_vec"].shape[1] >= 44]
+    ai_indices = [i for i, ep in enumerate(ds.episodes) if not ep.get("is_expert", False) and ep["s_vec"].shape[1] >= 46]
     if len(ai_indices) < 25:
         return None
     bases = [(_layout_key(ds.episodes[i]["path"]) or f"ep{i}") for i in ai_indices]
@@ -1394,7 +1426,7 @@ def _compute_oof_win_probs(
     if fold_models:
         with torch.no_grad():
             for i, ep in enumerate(ds.episodes):
-                if not ep.get("is_expert", False) or ep["s_vec"].shape[1] < 44:
+                if not ep.get("is_expert", False) or ep["s_vec"].shape[1] < 46:
                     continue
                 p_acc = np.zeros((len(ep["a_slot"]), 2), dtype=np.float32)
                 for lin, mlp, mu, sd in fold_models:
@@ -1455,6 +1487,8 @@ def assign_step_credit_and_gae(
     n_heal_total = 0
     n_heal_no_troop = 0
     n_far_unengaged = 0
+    n_tome_total = 0
+    n_tome_early_guard = 0
     noop_dv_by_bkt: dict[int, list[float]] = {}
 
     # Compute strictly Out-of-Fold 5-fold Base-Grouped win-prob Critics for zero-memorization Delta-V credit!
@@ -1578,7 +1612,11 @@ def assign_step_credit_and_gae(
             else:
                 gae_by_bucket[">30s"].append(g_val)
             sl_ti = int(ep["a_slot"][ti])
-            if sl_ti == 11:
+            if sl_ti == 9:
+                n_tome_total += 1
+                if ep.get("tome_early_guard_flags") is not None and bool(ep["tome_early_guard_flags"][ti]):
+                    n_tome_early_guard += 1
+            elif sl_ti == 11:
                 n_heal_total += 1
                 if ep.get("heal_no_troop_flags") is not None and bool(ep["heal_no_troop_flags"][ti]):
                     n_heal_no_troop += 1
@@ -1699,7 +1737,8 @@ def assign_step_credit_and_gae(
             w[noop_m_exp] = np.clip(np.maximum(w[noop_m_exp], float(expert_noop_weight)), min_weight, max_weight)
         else:
             bad_mask = (a_slot != 0) & (r_act < 0.0)
-            slot_ul_slots = np.isin(a_slot, [10, 11, 12, 13, 15, 17])
+            # Include Grand Warden Tome (slot 9) so early-far Guardian blunders (r_act <= -0.18) trigger UL + AWR_w=0!
+            slot_ul_slots = np.isin(a_slot, [9, 10, 11, 12, 13, 15, 17])
             severe_slot_bad = (slot_ul_slots & (r_act <= -0.18)) | ((a_slot == 18) & (r_act <= -0.24))
             spatial_ul_slots = np.isin(a_slot, [11, 12, 13, 15, 17, 18])
             severe_grid_bad = spatial_ul_slots & (r_act <= -0.18)
@@ -1735,6 +1774,7 @@ def assign_step_credit_and_gae(
             f"\n[CREDIT-ASSIGNMENT] Drift-Subtracted OOF Delta-V + Troop-Gated Credit (gamma={gamma}, lam={gae_lambda}, "
             f"r_act_rms={r_act_scale:.3f}, dv_rms={dv_scale:.4f}, bad_cap<={bad_act_max_weight:.2f}, "
             f"max_w(r<0)={max_bad_w_seen:.2f}, capped={n_bad_capped}, "
+            f"tome_early_g={n_tome_early_guard}/{n_tome_total}, "
             f"heal_notroop={n_heal_no_troop}/{n_heal_total}, far_uneng={n_far_unengaged}, "
             f"freeze_empty={n_freeze_empty}/{n_freeze_total}, "
             f"og(th={n_og_th_seal},corr={n_og_corridor},empty={n_og_empty})/{n_og_total}, "
@@ -2005,6 +2045,12 @@ def main() -> None:
         help="Under --expert-slot-anchor, weight on AI steps with strong positive credit (awr_w>=1.15 & non-bad) so Delta-V AI wins also refine slot_head",
     )
     parser.add_argument(
+        "--tome-guard-pos-coef",
+        type=float,
+        default=0.40,
+        help="Under --expert-slot-anchor, targeted positive slot_head reinforcement STRICTLY for confirmed high-value Guardian/TH Warden Tome (slot 9, awr_w>=2.0 & non-bad) so slot 9 learns sharp contrast against early-far Guardian UL without polluting any spells",
+    )
+    parser.add_argument(
         "--expert-val-count",
         type=int,
         default=0,
@@ -2139,9 +2185,11 @@ def main() -> None:
     use_win_prob_critic = not args.no_win_prob_critic
     if args.policy_vec_dim > 0:
         policy_vec_dim = min(target_vec_dim, int(args.policy_vec_dim))
+    elif use_win_prob_critic and target_vec_dim >= 46:
+        # Policy global_mlp uses strictly aligned 36 dims (34 base + 2 Guardian alive/dist);
+        # Critic/prob_head use full 46 dims (including 10d Remaining-Building Ledger)!
+        policy_vec_dim = 36
     elif use_win_prob_critic and target_vec_dim >= 44:
-        # Decouple policy global_mlp (strictly aligned 34 dims) from full 44-dim Critic/prob_head!
-        # Eliminates replay-vs-live distribution shortcuts in dims 34..43 AND gives exact warm-start on global_mlp.
         policy_vec_dim = 34
     else:
         policy_vec_dim = target_vec_dim
@@ -2370,7 +2418,9 @@ def main() -> None:
                 if args.expert_slot_anchor and s_vec_in.shape[1] >= 28:
                     # Jitter hero HP proxy dims & ledger dims so slot_head never memorizes replay-vs-live numeric quirks
                     s_vec_in[:, 24:28] = (s_vec_in[:, 24:28] + torch.randn_like(s_vec_in[:, 24:28]) * 0.10).clamp(0.0, 1.0)
-                    if s_vec_in.shape[1] >= 44:
+                    if s_vec_in.shape[1] >= 46:
+                        s_vec_in[:, 36:46] = (s_vec_in[:, 36:46] + torch.randn_like(s_vec_in[:, 36:46]) * 0.05).clamp_min(0.0)
+                    elif s_vec_in.shape[1] >= 44:
                         s_vec_in[:, 34:44] = (s_vec_in[:, 34:44] + torch.randn_like(s_vec_in[:, 34:44]) * 0.05).clamp_min(0.0)
             else:
                 s_map_in = s_map
@@ -2410,6 +2460,21 @@ def main() -> None:
                         l_slot = l_slot_exp + float(args.ai_pos_slot_coef) * l_slot_ai
                     else:
                         l_slot = l_slot_exp
+                    if args.tome_guard_pos_coef > 0.0:
+                        # Strictly reinforce ONLY Tome casts that actually hit close Guardian (dim 35 <= 9.5/44)
+                        # OR close Town Hall (dim 41 <= 8.0/44) so slot 9 learns a sharp distance boundary!
+                        if s_vec.shape[1] >= 46:
+                            g_close_t = (s_vec[:, 34] > 0.5) & (s_vec[:, 35] <= (9.5 / 44.0))
+                            th_close_t = s_vec[:, 41] <= (8.0 / 44.0)
+                            tome_hit_m = g_close_t | th_close_t
+                        else:
+                            tome_hit_m = torch.ones_like(a_slot, dtype=torch.bool)
+                        tome_pos_m = (~exp_slot_m) & (a_slot == 9) & (bad_act < 0.5) & (raw_awr_w >= 2.0) & tome_hit_m
+                        if tome_pos_m.any():
+                            w_tm = raw_awr_w[tome_pos_m]
+                            w_tm = w_tm / w_tm.mean().clamp_min(1e-6)
+                            l_slot_tome = (masked_slot_loss(slot_logits[tome_pos_m], a_slot[tome_pos_m], slot_mask[tome_pos_m], smoothing=0.02) * w_tm).mean()
+                            l_slot = l_slot + float(args.tome_guard_pos_coef) * l_slot_tome
                 else:
                     l_slot = (masked_slot_loss(slot_logits, a_slot, slot_mask, smoothing=0.02) * awr_w).mean()
 
