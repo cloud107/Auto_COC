@@ -19,7 +19,7 @@ HERO_CLASSES: Tuple[str, ...] = (
 )
 HERO_TO_ID = {name: i for i, name in enumerate(HERO_CLASSES)}
 
-# Unseen-battle validation holdout (14 frames across 4 distinct battles: 2 hA/hB + 1 hB + 1 liveG)
+# Unseen-battle validation holdout (4 Green battles = 14 frames, plus optional LAVA battle lavaR2_03 = 10 frames)
 DEFAULT_VAL_BATTLES = ("hA04", "hB03", "hB07", "liveG04")
 
 
@@ -39,10 +39,14 @@ class BattleFrameSample:
 
 
 def battle_id_from_stem(stem: str) -> str:
-    if stem.startswith("lavaS1_") or stem.startswith("lavaS2_"):
+    if stem.startswith(("lavaS1_", "lavaS2_", "lavaR2_")):
         parts = stem.split("_")
         return "_".join(parts[:2]) if len(parts) >= 2 else stem
     return stem.split("_")[0]
+
+
+def is_lava_stem(stem: str) -> bool:
+    return stem.startswith(("lavaS1_", "lavaS2_", "lavaR2_"))
 
 
 def _points_to_xyxy(pts: Sequence[Sequence[float]], w: int, h: int) -> Tuple[float, float, float, float]:
@@ -128,6 +132,21 @@ def load_battle_dataset(
             )
         )
     return samples
+
+
+def load_battle_datasets(
+    dataset_roots: Sequence[Path],
+    require_pre: bool = True,
+) -> List[BattleFrameSample]:
+    """Load and merge multiple X-AnyLabeling dataset roots (deduplicating by stem if repeated)."""
+    merged: List[BattleFrameSample] = []
+    seen = set()
+    for root in dataset_roots:
+        for s in load_battle_dataset(Path(root), require_pre=require_pre):
+            if s.stem not in seen:
+                seen.add(s.stem)
+                merged.append(s)
+    return merged
 
 
 def split_by_battle(

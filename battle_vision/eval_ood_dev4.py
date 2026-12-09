@@ -11,17 +11,17 @@ import cv2
 import numpy as np
 
 from dragon_ice_block import BattleCamera
-from .data_utils import DEFAULT_VAL_BATTLES, load_battle_dataset, split_by_battle
+from .data_utils import DEFAULT_VAL_BATTLES, load_battle_datasets, split_by_battle
 from .perception import BattleUnitPerception, draw_perception_overlay
 
 
 def render_unseen_val_combined(
     perc: BattleUnitPerception,
-    dataset_root: Path,
+    dataset_roots: List[Path],
     val_battles: List[str],
     out_path: Path,
 ) -> None:
-    samples = load_battle_dataset(dataset_root, require_pre=True)
+    samples = load_battle_datasets(dataset_roots, require_pre=True)
     _, val_s = split_by_battle(samples, val_battles)
     tiles: List[np.ndarray] = []
     for s in val_s:
@@ -83,7 +83,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--hero-weights", type=Path, default=Path("models/battle-hero4-yolo26s-r1.pt"))
     ap.add_argument("--army-weights", type=Path, default=Path("models/main-army-heatmap-r1.pt"))
-    ap.add_argument("--dataset", type=Path, default=Path("datasets/battle-units-r1"))
+    ap.add_argument("--datasets", type=Path, nargs="+", default=[Path("datasets/battle-units-r1")])
+    ap.add_argument("--val-battles", nargs="+", default=list(DEFAULT_VAL_BATTLES))
     ap.add_argument("--out-dir", type=Path, default=Path("runs/battle_vision/eval_r1"))
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
@@ -96,7 +97,7 @@ def main() -> None:
         army_thresh=0.45,
     )
 
-    render_unseen_val_combined(perc, args.dataset, list(DEFAULT_VAL_BATTLES), args.out_dir / "unseen_val_combined.jpg")
+    render_unseen_val_combined(perc, args.datasets, list(args.val_battles), args.out_dir / "unseen_val_combined.jpg")
 
     # Test on real unseen Dev4 L01 & L06 blind-test runs (the exact Ice#1 & Heal#1 failure battles!)
     dev4_root = Path("runs/val-dev4-v3b-rl18c-icefix2-16")

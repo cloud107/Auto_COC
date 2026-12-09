@@ -1,4 +1,4 @@
-"""Train Siamese-Diff FPN main_army spatial heatmap net with crop regularization & FrozenBN."""
+"""Train full-frame 4-stage Siamese-Diff FPN main_army spatial heatmap net (Green + War Base LAVA)."""
 
 from __future__ import annotations
 
@@ -27,9 +27,14 @@ from .army_heatmap_net import (
     heatmap_centroid_and_mass,
     heatmap_to_polygons,
 )
-from .data_utils import DEFAULT_VAL_BATTLES, BattleFrameSample, load_battle_dataset, rasterize_army_mask, split_by_battle
-
-CROP_SIZE = 384  # divisible by 16; breaks global village memorization during training
+from .data_utils import (
+    DEFAULT_VAL_BATTLES,
+    BattleFrameSample,
+    is_lava_stem,
+    load_battle_datasets,
+    rasterize_army_mask,
+    split_by_battle,
+)
 
 
 def _seed_everything(seed: int = 42) -> None:
@@ -40,13 +45,11 @@ def _seed_everything(seed: int = 42) -> None:
 
 
 class PairedArmyHeatmapDataset(Dataset):
-    """Loads (cur_rgb, pre_rgb, army_mask) pairs with crop-based paired augmentations."""
+    """Full-frame (640x512) paired (cur_rgb, pre_rgb, army_mask) dataset with paired augmentations."""
 
-    def __init__(self, samples: List[BattleFrameSample], augment: bool = False, crop_size: int = CROP_SIZE, repeats: int = 1):
+    def __init__(self, samples: List[BattleFrameSample], augment: bool = False):
         self.samples = samples
         self.augment = augment
-        self.crop_size = crop_size
-        self.repeats = max(1, int(repeats))
         self.cache: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         hud_px = int(round(INPUT_H * HUD_BOTTOM_Y_FRAC))
         for s in samples:
@@ -62,66 +65,51 @@ class PairedArmyHeatmapDataset(Dataset):
         self.std = np.array(IMAGENET_STD, dtype=np.float32).reshape(1, 1, 3)
 
     def __len__(self) -> int:
-        return len(self.samples) * self.repeats
+        return len(self.samples)
 
     def _augment_pair(
         self, cur: np.ndarray, pre: np.ndarray, mask: np.ndarray
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         hud_px = int(round(INPUT_H * HUD_BOTTOM_Y_FRAC))
-        valid_full = np.ones((INPUT_H, INPUT_W), dtype=np.float32)
-        valid_full[hud_px:, :] = 0.0
+        valid = np.ones((INPUT_H, INPUT_W), dtype=np.float32)
+        valid[hud_px:, :] = 0.0
 
         # 1. Synchronized horizontal flip
         if random.random() < 0.5:
             cur = np.ascontiguousarray(cur[:, ::-1])
             pre = np.ascontiguousarray(pre[:, ::-1])
             mask = np.ascontiguousarray(mask[:, ::-1])
-            valid_full = np.ascontiguousarray(valid_full[:, ::-1])
+            valid = np.ascontiguousarray(valid[:, ::-1])
 
-        # 2. Synchronized scale jitter (0.82..1.18) around center
-        if random.random() < 0.75:
+        # 2. Synchronized scale + translation (preserves global battlefield context!)
+        if random.random() < 0.85:
             scale = random.uniform(0.82, 1.18)
+            tx = random.uniform(-0.10, 0.10) * INPUT_W
+            ty = random.uniform(-0.08, 0.08) * INPUT_H
             cx, cy = INPUT_W * 0.5, INPUT_H * 0.5
-            M = np.array([[scale, 0.0, (1.0 - scale) * cx], [0.0, scale, (1.0 - scale) * cy]], dtype=np.float32)
+            M = np.array(
+                [[scale, 0.0, (1.0 - scale) * cx + tx], [0.0, scale, (1.0 - scale) * cy + ty]],
+                dtype=np.float32,
+            )
             cur = cv2.warpAffine(cur, M, (INPUT_W, INPUT_H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
             pre = cv2.warpAffine(pre, M, (INPUT_W, INPUT_H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
             mask = cv2.warpAffine(mask, M, (INPUT_W, INPUT_H), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-            valid_full = cv2.warpAffine(valid_full, M, (INPUT_W, INPUT_H), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+            valid = cv2.warpAffine(valid, M, (INPUT_W, INPUT_H), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
 
-        # 3. Random CROP (384x384) to break global village layout memorization!
-        cs = self.crop_size
-        pos_ys, pos_xs = np.where(mask > 0.5)
-        if len(pos_ys) > 0 and random.random() < 0.70:
-            # Focus near a random positive army pixel with generous random offset
-            k = random.randrange(len(pos_ys))
-            cy_c = int(pos_ys[k]) + random.randint(-cs // 3, cs // 3)
-            cx_c = int(pos_xs[k]) + random.randint(-cs // 3, cs // 3)
-            x0 = int(np.clip(cx_c - cs // 2, 0, INPUT_W - cs))
-            y0 = int(np.clip(cy_c - cs // 2, 0, max(0, hud_px - cs + 32)))
-            y0 = int(np.clip(y0, 0, INPUT_H - cs))
-        else:
-            x0 = random.randint(0, INPUT_W - cs)
-            y0 = random.randint(0, INPUT_H - cs)
-
-        cur = cur[y0 : y0 + cs, x0 : x0 + cs]
-        pre = pre[y0 : y0 + cs, x0 : x0 + cs]
-        mask = mask[y0 : y0 + cs, x0 : x0 + cs]
-        valid_full = valid_full[y0 : y0 + cs, x0 : x0 + cs]
-
-        # 4. Slight pre-image alignment jitter (+-2 px)
+        # 3. Slight pre-image alignment jitter (+-2 px) so model tolerates live camera registration error
         if random.random() < 0.40:
             dx = random.uniform(-2.0, 2.0)
             dy = random.uniform(-2.0, 2.0)
             Mp = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
-            pre = cv2.warpAffine(pre, Mp, (cs, cs), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+            pre = cv2.warpAffine(pre, Mp, (INPUT_W, INPUT_H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
 
         cur_f = cur.astype(np.float32) / 255.0
         pre_f = pre.astype(np.float32) / 255.0
 
-        # 5. Synchronized brightness/contrast + RGB temperature shift (simulates LAVA <-> GREEN tone)
+        # 4. Synchronized brightness/contrast + mild RGB tone shift
         if random.random() < 0.75:
             gain = np.array(
-                [random.uniform(0.86, 1.14), random.uniform(0.88, 1.12), random.uniform(0.86, 1.14)],
+                [random.uniform(0.88, 1.12), random.uniform(0.90, 1.10), random.uniform(0.88, 1.12)],
                 dtype=np.float32,
             ).reshape(1, 1, 3)
             bias = random.uniform(-0.05, 0.05)
@@ -131,25 +119,23 @@ class PairedArmyHeatmapDataset(Dataset):
         if random.random() < 0.45:
             cur_f = np.clip(cur_f * random.uniform(0.95, 1.05) + random.uniform(-0.025, 0.025), 0.0, 1.0)
 
-        return cur_f, pre_f, mask, valid_full
+        return cur_f, pre_f, mask, valid
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        cur, pre, mask = self.cache[idx % len(self.samples)]
+        cur, pre, mask = self.cache[idx]
         if self.augment:
             cur_f, pre_f, mask_f, valid_f = self._augment_pair(cur.copy(), pre.copy(), mask.copy())
-            oh, ow = self.crop_size // 4, self.crop_size // 4
         else:
             cur_f = cur.astype(np.float32) / 255.0
             pre_f = pre.astype(np.float32) / 255.0
             mask_f = mask.copy()
             valid_f = np.ones((INPUT_H, INPUT_W), dtype=np.float32)
             valid_f[int(round(INPUT_H * HUD_BOTTOM_Y_FRAC)) :, :] = 0.0
-            oh, ow = OUT_H, OUT_W
 
         diff_mag = np.abs(cur_f - pre_f).mean(axis=2)
-        diff_small = cv2.resize(diff_mag, (ow, oh), interpolation=cv2.INTER_AREA)
-        mask_small = (cv2.resize(mask_f, (ow, oh), interpolation=cv2.INTER_AREA) >= 0.35).astype(np.float32)
-        valid_small = (cv2.resize(valid_f, (ow, oh), interpolation=cv2.INTER_NEAREST) >= 0.5).astype(np.float32)
+        diff_small = cv2.resize(diff_mag, (OUT_W, OUT_H), interpolation=cv2.INTER_AREA)
+        mask_small = (cv2.resize(mask_f, (OUT_W, OUT_H), interpolation=cv2.INTER_AREA) >= 0.35).astype(np.float32)
+        valid_small = (cv2.resize(valid_f, (OUT_W, OUT_H), interpolation=cv2.INTER_NEAREST) >= 0.5).astype(np.float32)
         mask_small *= valid_small
 
         cur_n = (cur_f - self.mean) / self.std
@@ -171,18 +157,16 @@ def compute_loss(
     valid: torch.Tensor,
 ) -> torch.Tensor:
     hard_neg = (diff > 0.08).float() * (1.0 - target)
-    weights = (1.0 + 2.5 * hard_neg + 5.0 * target) * valid
+    weights = (1.0 + 3.5 * hard_neg + 4.5 * target) * valid
     bce_map = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
     wbce = (bce_map * weights).sum() / weights.sum().clamp_min(1.0)
 
-    # Batch-level Tversky (slightly favors recall so small-data masks don't collapse)
     probs = torch.sigmoid(logits) * valid
     tgt = target * valid
-    tp = (probs * tgt).sum()
-    fp = (probs * (1.0 - tgt)).sum()
-    fn = ((1.0 - probs) * tgt).sum()
-    tversky = 1.0 - (tp + 1.0) / (tp + 0.42 * fp + 0.58 * fn + 1.0)
-    return 0.50 * wbce + 0.50 * tversky
+    inter = (probs * tgt).sum()
+    denom = probs.sum() + tgt.sum()
+    dice_loss = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
+    return 0.50 * wbce + 0.50 * dice_loss
 
 
 @torch.no_grad()
@@ -196,13 +180,9 @@ def evaluate_heatmap(
     model.eval()
     ds = PairedArmyHeatmapDataset(val_samples, augment=False)
 
-    tot_inter = 0.0
-    tot_union = 0.0
-    tot_p = 0.0
-    tot_t = 0.0
+    tot_inter = tot_union = tot_p = tot_t = 0.0
     pos_centroid_errs_px: List[float] = []
-    pos_hits = 0
-    pos_total = 0
+    pos_hits = pos_total = 0
     neg_max_probs: List[float] = []
     neg_act_fracs: List[float] = []
     latencies_ms: List[float] = []
@@ -274,7 +254,7 @@ def evaluate_heatmap(
             tile = cv2.resize(canvas, (480, 384))
             tag = f"{s.stem} pmax={max_p:.2f}"
             cv2.rectangle(tile, (2, 2), (310, 30), (0, 0, 0), -1)
-            cv2.putText(tile, tag, (6, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 255, 255), 2)
+            cv2.putText(tile, tag, (6, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (0, 255, 255), 2)
             vis_tiles.append(tile)
 
     if vis_out is not None and vis_tiles:
@@ -305,46 +285,58 @@ def evaluate_heatmap(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dataset", type=Path, default=Path("datasets/battle-units-r1"))
-    ap.add_argument("--out-weights", type=Path, default=Path("models/main-army-heatmap-r1.pt"))
+    ap.add_argument("--datasets", type=Path, nargs="+", default=[Path("datasets/battle-units-r1")])
+    ap.add_argument("--out-weights", type=Path, default=Path("models/main-army-heatmap-r2.pt"))
+    ap.add_argument("--run-name", default="army_heatmap_r2")
     ap.add_argument("--epochs", type=int, default=80)
-    ap.add_argument("--batch", type=int, default=6)
+    ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--fpn-dim", type=int, default=64)
-    ap.add_argument("--repeats", type=int, default=2)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--val-battles", nargs="+", default=list(DEFAULT_VAL_BATTLES))
     args = ap.parse_args()
 
     _seed_everything(42)
-    samples = load_battle_dataset(args.dataset, require_pre=True)
+    samples = load_battle_datasets(args.datasets, require_pre=True)
     train_s, val_s = split_by_battle(samples, args.val_battles)
-    print(f"[army-heatmap] Loaded {len(samples)} paired frames -> train={len(train_s)}, val={len(val_s)}")
+    val_green = [s for s in val_s if not is_lava_stem(s.stem)]
+    val_lava = [s for s in val_s if is_lava_stem(s.stem)]
+    n_tr_lava = sum(1 for s in train_s if is_lava_stem(s.stem))
+    print(
+        f"[army-heatmap] Loaded {len(samples)} paired frames -> "
+        f"train={len(train_s)} (green={len(train_s)-n_tr_lava}, lava={n_tr_lava}), "
+        f"val={len(val_s)} (green={len(val_green)}, lava={len(val_lava)})"
+    )
 
-    train_ds = PairedArmyHeatmapDataset(train_s, augment=True, crop_size=CROP_SIZE, repeats=args.repeats)
+    train_ds = PairedArmyHeatmapDataset(train_s, augment=True)
     train_loader = DataLoader(train_ds, batch_size=args.batch, shuffle=True, num_workers=0, drop_last=False, pin_memory=True)
 
     device = args.device if torch.cuda.is_available() else "cpu"
+    # Full 4-stage ResNet18 FPN (keeps global battlefield context!) + FrozenBN (no small-batch drift!)
     model = SiameseArmyHeatmapNet(
         fpn_dim=args.fpn_dim,
         pretrained=True,
         dropout=0.20,
-        use_layer4=False,
+        use_layer4=True,
         freeze_bn=True,
     ).to(device)
 
-    # Freeze stem + layer1 (preserve low-level ImageNet edges/colors); gently fine-tune layer2+layer3
+    # Keep stem + layer1 frozen (preserve crisp low-level ImageNet edges/colors); gently fine-tune layer2..4
     for mod in (model.stem, model.layer1):
         for p in mod.parameters():
             p.requires_grad_(False)
 
-    enc_params = [p for p in list(model.layer2.parameters()) + list(model.layer3.parameters()) if p.requires_grad]
+    enc_params = [
+        p
+        for p in list(model.layer2.parameters()) + list(model.layer3.parameters()) + list(model.layer4.parameters())
+        if p.requires_grad
+    ]
     enc_ids = {id(p) for p in enc_params}
     head_params = [p for p in model.parameters() if p.requires_grad and id(p) not in enc_ids]
 
     opt = torch.optim.AdamW(
         [
-            {"params": enc_params, "lr": 8.0e-5, "weight_decay": 1.0e-2},
-            {"params": head_params, "lr": 6.0e-4, "weight_decay": 1.0e-3},
+            {"params": enc_params, "lr": 1.0e-4, "weight_decay": 1.0e-2},
+            {"params": head_params, "lr": 7.0e-4, "weight_decay": 1.0e-3},
         ]
     )
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=1e-5)
@@ -377,10 +369,10 @@ def main() -> None:
             n_b += 1
         sched.step()
 
-        if ep % 4 == 0 or ep == args.epochs:
+        if ep % 3 == 0 or ep == args.epochs:
             ev = evaluate_heatmap(model, val_s, device=device, thresh=0.45, vis_out=None)
-            neg_pen = 0.15 * float(ev["neg_max_prob_max"] or 0.0)
-            score = float(ev["val_dice"]) - neg_pen
+            neg_area = float(ev["neg_active_area_pct_max"] or 0.0)
+            score = float(ev["val_dice"]) - 0.05 * neg_area
             if score > best_score:
                 best_score = score
                 best_ep = ep
@@ -390,13 +382,14 @@ def main() -> None:
                     f"  ep {ep:3d}/{args.epochs} loss={ep_loss/max(1,n_b):.4f} "
                     f"val_dice={ev['val_dice']:.4f} val_iou={ev['val_iou']:.4f} "
                     f"hit={ev['pos_detected']} ctr_med={ev['pos_centroid_err_px_median']}px "
-                    f"neg_pmax={ev['neg_max_prob_max']}"
+                    f"neg_area={ev['neg_active_area_pct_max']}%",
+                    flush=True,
                 )
 
     assert best_state is not None
     model.load_state_dict(best_state)
     args.out_weights.parent.mkdir(parents=True, exist_ok=True)
-    save_dir = Path("runs/battle_vision/army_heatmap_r1")
+    save_dir = Path("runs/battle_vision") / args.run_name
     save_dir.mkdir(parents=True, exist_ok=True)
 
     sweep = {}
@@ -408,13 +401,16 @@ def main() -> None:
         if th == 0.45:
             best_th_eval = ev
 
+    green_eval = evaluate_heatmap(model, val_green, device=device, thresh=0.45) if val_green else None
+    lava_eval = evaluate_heatmap(model, val_lava, device=device, thresh=0.45) if val_lava else None
+
     ckpt = {
         "model_state": best_state,
         "best_epoch": best_ep,
         "config": {
-            "arch": "SiameseArmyHeatmapNet-ResNet18S3-FrozenBN-FPN",
+            "arch": "SiameseArmyHeatmapNet-ResNet18-FrozenBN-FPN",
             "fpn_dim": args.fpn_dim,
-            "use_layer4": False,
+            "use_layer4": True,
             "freeze_bn": True,
             "input_w": INPUT_W,
             "input_h": INPUT_H,
@@ -425,6 +421,8 @@ def main() -> None:
         },
         "val_battles": list(args.val_battles),
         "val_metrics": best_th_eval,
+        "val_green_metrics": green_eval,
+        "val_lava_metrics": lava_eval,
     }
     torch.save(ckpt, str(args.out_weights))
     out_json = args.out_weights.with_suffix(".metrics.json")
@@ -433,7 +431,9 @@ def main() -> None:
         "train_frames": len(train_s),
         "val_frames": len(val_s),
         "val_battles": list(args.val_battles),
-        "eval_th045": best_th_eval,
+        "eval_all_th045": best_th_eval,
+        "eval_green_th045": green_eval,
+        "eval_lava_th045": lava_eval,
         "thresh_sweep": sweep,
     }
     out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")

@@ -12,7 +12,14 @@ from typing import Dict, List, Tuple
 import cv2
 import numpy as np
 
-from .data_utils import DEFAULT_VAL_BATTLES, HERO_CLASSES, BattleFrameSample, load_battle_dataset, split_by_battle
+from .data_utils import (
+    DEFAULT_VAL_BATTLES,
+    HERO_CLASSES,
+    BattleFrameSample,
+    is_lava_stem,
+    load_battle_datasets,
+    split_by_battle,
+)
 
 HERO_COLORS = {
     0: (255, 220, 0),    # dragon_duke: cyan-yellow
@@ -193,20 +200,27 @@ def evaluate_hero_detector(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dataset", type=Path, default=Path("datasets/battle-units-r1"))
+    ap.add_argument("--datasets", type=Path, nargs="+", default=[Path("datasets/battle-units-r1")])
     ap.add_argument("--export-dir", type=Path, default=Path("datasets/battle-hero4-yolo-r1"))
     ap.add_argument("--init-weights", type=Path, default=Path("models/hero-guardian9-yolo26s-20261129.pt"))
     ap.add_argument("--out-weights", type=Path, default=Path("models/battle-hero4-yolo26s-r1.pt"))
+    ap.add_argument("--run-name", default="hero4_r1")
     ap.add_argument("--epochs", type=int, default=120)
-    ap.add_argument("--imgsz", type=int, default=960)
-    ap.add_argument("--batch", type=int, default=8)
+    ap.add_argument("--imgsz", type=int, default=832)
+    ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--device", default="0")
     ap.add_argument("--val-battles", nargs="+", default=list(DEFAULT_VAL_BATTLES))
     args = ap.parse_args()
 
-    samples = load_battle_dataset(args.dataset, require_pre=False)
+    samples = load_battle_datasets(args.datasets, require_pre=False)
     train_s, val_s = split_by_battle(samples, args.val_battles)
-    print(f"[hero-yolo] Loaded {len(samples)} labeled frames -> train={len(train_s)}, val={len(val_s)} (val_battles={args.val_battles})")
+    n_tr_lava = sum(1 for s in train_s if is_lava_stem(s.stem))
+    n_va_lava = sum(1 for s in val_s if is_lava_stem(s.stem))
+    print(
+        f"[hero-yolo] Loaded {len(samples)} labeled frames -> "
+        f"train={len(train_s)} (green={len(train_s)-n_tr_lava}, lava={n_tr_lava}), "
+        f"val={len(val_s)} (green={len(val_s)-n_va_lava}, lava={n_va_lava}) val_battles={args.val_battles}"
+    )
 
     yaml_path = export_yolo_dataset(train_s, val_s, args.export_dir)
 
@@ -223,7 +237,7 @@ def main() -> None:
         batch=args.batch,
         device=args.device,
         project="runs/battle_vision",
-        name="hero4_r1",
+        name=args.run_name,
         exist_ok=True,
         workers=0,
         cache="ram",
@@ -267,6 +281,11 @@ def main() -> None:
         if cf == 0.30:
             best_eval = ev
 
+    val_green = [s for s in val_s if not is_lava_stem(s.stem)]
+    val_lava = [s for s in val_s if is_lava_stem(s.stem)]
+    green_eval = evaluate_hero_detector(args.out_weights, val_green, imgsz=args.imgsz, conf_thresh=0.30, device=args.device) if val_green else None
+    lava_eval = evaluate_hero_detector(args.out_weights, val_lava, imgsz=args.imgsz, conf_thresh=0.30, device=args.device) if val_lava else None
+
     # Official ultralytics val mAP50 / mAP50-95
     eval_model = YOLO(str(args.out_weights))
     val_metrics = eval_model.val(data=str(yaml_path), imgsz=args.imgsz, device=args.device, plots=False, verbose=False)
@@ -281,6 +300,8 @@ def main() -> None:
             HERO_CLASSES[i]: round(float(val_metrics.box.ap50[i]), 4) for i in range(len(HERO_CLASSES))
         },
         "top1_unseen_eval_conf030": best_eval,
+        "top1_green_val_conf030": green_eval,
+        "top1_lava_val_conf030": lava_eval,
         "conf_sweep": sweep,
     }
     out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
