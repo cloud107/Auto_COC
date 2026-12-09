@@ -1,9 +1,9 @@
 """Siamese-Diff FPN network for real-time main_army spatial heatmap prediction.
 
-Takes paired (current_frame_rgb, pre_aligned_rgb) at 640x512, extracts shared
-ResNet18 multi-scale features, fuses [cur, cur - pre, |cur - pre|] across
-strides 4/8/16/32 via a lightweight FPN decoder, and outputs a 128x160
-probability heatmap of Miner + Hog + Druid main_army density.
+Uses a lightweight 3-stage ResNet18 encoder (stem + layer1..3, strides 4/8/16,
+2.8M params, FrozenBN to avoid small-batch shift and village memorization),
+fuses [cur, cur - pre, |cur - pre|] across strides 4/8/16 via a compact FPN
+decoder, and outputs a 128x160 probability heatmap of Miner + Hog + Druid density.
 """
 
 from __future__ import annotations
@@ -50,23 +50,32 @@ class _ConvGNAct(nn.Module):
 
 
 class SiameseArmyHeatmapNet(nn.Module):
-    """Shared ResNet18 encoder on (cur, pre) + change-aware FPN decoder -> (B, 1, H/4, W/4) logits."""
+    """Shared 3-stage ResNet18 encoder (strides 4/8/16, FrozenBN) + change-aware FPN."""
 
-    def __init__(self, fpn_dim: int = 64, pretrained: bool = True, dropout: float = 0.15):
+    def __init__(
+        self,
+        fpn_dim: int = 64,
+        pretrained: bool = True,
+        dropout: float = 0.20,
+        use_layer4: bool = False,
+        freeze_bn: bool = True,
+    ):
         super().__init__()
+        self.use_layer4 = bool(use_layer4)
+        self.freeze_bn = bool(freeze_bn)
         weights = tvm.ResNet18_Weights.DEFAULT if pretrained else None
         enc = tvm.resnet18(weights=weights)
         self.stem = nn.Sequential(enc.conv1, enc.bn1, enc.relu, enc.maxpool)
         self.layer1 = enc.layer1  # 64,  stride 4
         self.layer2 = enc.layer2  # 128, stride 8
         self.layer3 = enc.layer3  # 256, stride 16
-        self.layer4 = enc.layer4  # 512, stride 32
+        self.layer4 = enc.layer4 if self.use_layer4 else None
 
         # Fuse [cur, cur - pre, |cur - pre|] -> 3*C -> fpn_dim at each pyramid level
         self.lat2 = _ConvGNAct(64 * 3, fpn_dim, k=1)
         self.lat3 = _ConvGNAct(128 * 3, fpn_dim, k=1)
         self.lat4 = _ConvGNAct(256 * 3, fpn_dim, k=1)
-        self.lat5 = _ConvGNAct(512 * 3, fpn_dim, k=1)
+        self.lat5 = _ConvGNAct(512 * 3, fpn_dim, k=1) if self.use_layer4 else None
 
         self.smooth4 = _ConvGNAct(fpn_dim, fpn_dim, k=3, dropout=dropout)
         self.smooth3 = _ConvGNAct(fpn_dim, fpn_dim, k=3, dropout=dropout)
@@ -76,15 +85,33 @@ class SiameseArmyHeatmapNet(nn.Module):
             _ConvGNAct(fpn_dim, fpn_dim // 2, k=3, dropout=0.0),
             nn.Conv2d(fpn_dim // 2, 1, kernel_size=1),
         )
-        # Initialize bias to slightly negative since army covers ~2-6% of frame
         nn.init.constant_(self.head[-1].bias, -2.5)
+        if self.freeze_bn:
+            self._freeze_backbone_bn()
 
-    def _encode_single(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _freeze_backbone_bn(self) -> None:
+        mods = [self.stem, self.layer1, self.layer2, self.layer3]
+        if self.layer4 is not None:
+            mods.append(self.layer4)
+        for mod in mods:
+            for m in mod.modules():
+                if isinstance(m, nn.BatchNorm2d):
+                    m.eval()
+                    for p in m.parameters():
+                        p.requires_grad_(False)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if mode and self.freeze_bn:
+            self._freeze_backbone_bn()
+        return self
+
+    def _encode_single(self, x: torch.Tensor):
         s = self.stem(x)
         c2 = self.layer1(s)
         c3 = self.layer2(c2)
         c4 = self.layer3(c3)
-        c5 = self.layer4(c4)
+        c5 = self.layer4(c4) if self.layer4 is not None else None
         return c2, c3, c4, c5
 
     def forward(self, cur: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
@@ -97,8 +124,12 @@ class SiameseArmyHeatmapNet(nn.Module):
             diff = f_cur - f_pre
             return proj(torch.cat([f_cur, diff, diff.abs()], dim=1))
 
-        p5 = _fuse(c5, self.lat5)
-        p4 = self.smooth4(_fuse(c4, self.lat4) + F.interpolate(p5, size=c4.shape[-2:], mode="bilinear", align_corners=False))
+        if self.use_layer4 and c5 is not None and self.lat5 is not None:
+            p5 = _fuse(c5, self.lat5)
+            p4 = self.smooth4(_fuse(c4, self.lat4) + F.interpolate(p5, size=c4.shape[-2:], mode="bilinear", align_corners=False))
+        else:
+            p4 = self.smooth4(_fuse(c4, self.lat4))
+
         p3 = self.smooth3(_fuse(c3, self.lat3) + F.interpolate(p4, size=c3.shape[-2:], mode="bilinear", align_corners=False))
         p2 = self.smooth2(_fuse(c2, self.lat2) + F.interpolate(p3, size=c2.shape[-2:], mode="bilinear", align_corners=False))
         return self.head(p2)
@@ -110,7 +141,6 @@ def preprocess_bgr_pair(
     in_w: int = INPUT_W,
     in_h: int = INPUT_H,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Convert BGR uint8 images to normalized (1, 3, H, W) float32 tensors."""
     cur = cv2.resize(frame_bgr, (in_w, in_h), interpolation=cv2.INTER_AREA)
     pre = cv2.resize(pre_bgr, (in_w, in_h), interpolation=cv2.INTER_AREA)
     cur = cv2.cvtColor(cur, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
@@ -134,6 +164,8 @@ def load_army_heatmap_model(
         fpn_dim=int(cfg.get("fpn_dim", 64)),
         pretrained=False,
         dropout=0.0,
+        use_layer4=bool(cfg.get("use_layer4", True)),
+        freeze_bn=bool(cfg.get("freeze_bn", False)),
     )
     model.load_state_dict(ckpt["model_state"])
     model.to(device).eval()
@@ -148,7 +180,6 @@ def predict_army_heatmap(
     device: str = "cuda",
     use_amp: bool = True,
 ) -> np.ndarray:
-    """Return (128, 160) float32 main_army probability map in [0, 1], bottom HUD zeroed."""
     cur_t, pre_t = preprocess_bgr_pair(frame_bgr, pre_bgr)
     cur_t = cur_t.to(device, non_blocking=True)
     pre_t = pre_t.to(device, non_blocking=True)
@@ -167,7 +198,6 @@ def heatmap_centroid_and_mass(
     orig_w: int = 1200,
     orig_h: int = 960,
 ) -> Tuple[Optional[Tuple[float, float]], float, float]:
-    """Return (weighted_centroid_xy_in_orig_px, active_area_frac, max_prob)."""
     max_p = float(prob_map.max())
     active = prob_map >= thresh
     n_act = int(active.sum())
@@ -188,7 +218,6 @@ def heatmap_to_polygons(
     orig_w: int = 1200,
     orig_h: int = 960,
 ) -> List[np.ndarray]:
-    """Extract clean simplified polygons in original pixel coords (for visualization / Round-2 auto-prelabel)."""
     mask_u8 = (prob_map >= thresh).astype(np.uint8) * 255
     contours, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     sx = float(orig_w) / float(prob_map.shape[1])
