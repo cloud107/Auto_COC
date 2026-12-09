@@ -147,11 +147,16 @@ def draw_opening_yolo(pre_bgr: np.ndarray, layout: dict, plan: dict, encoder, gu
 class AnnotatedBattleRecorder:
     """Write a 1200x960 MP4 with opening YOLO summary, live tracking overlays, and decision callouts."""
 
-    def __init__(self, output_path: Path, fps: float = 10.0):
+    def __init__(self, output_path: Path, fps: float = 10.0, raw_output_path: Path | None = None):
         self.output_path = Path(output_path)
         self.fps = fps
         self.writer = cv2.VideoWriter(
             str(self.output_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, VIEWPORT
+        )
+        self.raw_output_path = Path(raw_output_path) if raw_output_path is not None else None
+        self.raw_writer = (
+            cv2.VideoWriter(str(self.raw_output_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, VIEWPORT)
+            if self.raw_output_path is not None else None
         )
         self.recent_callouts: list[dict] = []  # {"until": t, "text": str, "px": (x,y)|None, "color": bgr}
 
@@ -171,6 +176,8 @@ class AnnotatedBattleRecorder:
         vis = image_bgr.copy()
         if vis.shape[:2] != VIEWPORT[::-1]:
             vis = cv2.resize(vis, VIEWPORT, interpolation=cv2.INTER_AREA)
+        if self.raw_writer is not None and self.raw_writer.isOpened():
+            self.raw_writer.write(vis)
         font = cv2.FONT_HERSHEY_SIMPLEX
         box_h = 104 if subline else 72
         cv2.rectangle(vis, (12, 38), (880, box_h), (20, 20, 20), -1)
@@ -207,6 +214,8 @@ class AnnotatedBattleRecorder:
         vis = frame_bgr.copy()
         if vis.shape[:2] != VIEWPORT[::-1]:
             vis = cv2.resize(vis, VIEWPORT, interpolation=cv2.INTER_AREA)
+        if self.raw_writer is not None and self.raw_writer.isOpened():
+            self.raw_writer.write(vis)
         font = cv2.FONT_HERSHEY_SIMPLEX
 
         # 1. Draw live tracked Guardian (or shrine anchor) only while Guardian is alive
@@ -273,3 +282,5 @@ class AnnotatedBattleRecorder:
     def close(self):
         if self.writer.isOpened():
             self.writer.release()
+        if self.raw_writer is not None and self.raw_writer.isOpened():
+            self.raw_writer.release()

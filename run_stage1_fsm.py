@@ -370,8 +370,9 @@ def run_stage1(adb, args):
     # Save opening YOLO + 44x44 entry plan preview image
     opening_vis = draw_opening_yolo(pre_bgr, layout, plan, encoder, encoder.guardian)
     cv2.imwrite(str(args.output / "pre_yolo.jpg"), opening_vis)
+    raw_vid_path = (args.output / "battle_raw.mp4") if (args.save_raw_video or args.save_clean_frames) else None
     video_recorder = (
-        AnnotatedBattleRecorder(args.output / "battle_annotated.mp4", fps=10.0)
+        AnnotatedBattleRecorder(args.output / "battle_annotated.mp4", fps=10.0, raw_output_path=raw_vid_path)
         if not args.no_record_video else None
     )
     if video_recorder is not None:
@@ -1967,7 +1968,8 @@ def main():
     parser.add_argument("--enable-cleanup", action="store_true")
     parser.add_argument("--enable-revive", action="store_true")
     parser.add_argument("--record-bc", action="store_true", help="Save 10Hz Stage 2 dataset to bc-trajectory.npz")
-    parser.add_argument("--save-clean-frames", action="store_true", help="Save clean unannotated frames every 1.5s for dynamic battle YOLO")
+    parser.add_argument("--save-clean-frames", action="store_true", help="Save clean unannotated frames every 1.5s and clean battle_raw.mp4 for battle vision")
+    parser.add_argument("--save-raw-video", action="store_true", help="Save clean unannotated battle_raw.mp4 alongside battle_annotated.mp4")
     parser.add_argument("--no-record-video", action="store_true", help="Disable battle_annotated.mp4 recording")
     parser.add_argument("--zoom-result", type=Path, default=ROOT / "mumu-zoom-result.txt")
     parser.add_argument("--adb", default=default_adb, help="Path to MuMu adb executable")
