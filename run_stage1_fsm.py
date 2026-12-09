@@ -522,6 +522,40 @@ def run_stage1(adb, args):
     qsx, qsy = tile_to_screen(plan["queen_flank"], deploy=True)
     queen_seed_vp = (qsx * VIEWPORT[0] / viewport[0], qsy * VIEWPORT[1] / viewport[1])
     dragon_tracker = DragonTracker(dragon_seed, pre_bgr=pre_bgr, exclude_point=queen_seed_vp)
+
+    battle_perc = None
+    if not args.no_battle_vision:
+        hw_p = args.hero_vision_weights
+        aw_p = args.army_vision_weights
+        if (hw_p is not None and hw_p.exists()) or (aw_p is not None and aw_p.exists()):
+            try:
+                import torch as _bv_torch
+                from battle_vision.perception import BattleUnitPerception
+
+                bv_dev = "cuda" if (_bv_torch.cuda.is_available() and str(args.device) != "cpu") else "cpu"
+                battle_perc = BattleUnitPerception(
+                    hero_weights=(hw_p if (hw_p is not None and hw_p.exists()) else None),
+                    army_weights=(aw_p if (aw_p is not None and aw_p.exists()) else None),
+                    device=bv_dev,
+                    hero_imgsz=832,
+                    hero_conf=0.22,
+                    army_thresh=0.42,
+                )
+                battle_perc.predict(pre_bgr, pre_bgr)  # warmup GPU kernels before live loop
+                report["battle_vision"] = {
+                    "hero_weights": str(hw_p) if (hw_p is not None and hw_p.exists()) else None,
+                    "army_weights": str(aw_p) if (aw_p is not None and aw_p.exists()) else None,
+                    "device": bv_dev,
+                }
+                print(
+                    f"[BATTLE-VISION] Active on {bv_dev}: hero={hw_p.name if hw_p else None}, "
+                    f"army={aw_p.name if aw_p else None}",
+                    flush=True,
+                )
+            except Exception as bv_exc:
+                print(f"[BATTLE-VISION] Warning: fallback to legacy HSV trackers ({bv_exc})", flush=True)
+                battle_perc = None
+    queen_last_tile = np.asarray(plan["queen_flank"], dtype=float)
     ice_policy = IceBlockPolicy(args.ice_block_cooldown)
     flank_tracker = FlankFeatureTracker()
     flank_ctrl = FlankHeroController(
@@ -838,15 +872,33 @@ def run_stage1(adb, args):
             queen_hud_hp_s1 = hero_hp_fraction(fs.image, SLOTS["archer_queen"]) if queen_deployed else 0.0
             obs = None
             dragon_pos_for_ice = None
+            v_res_s1 = (
+                battle_perc.predict(fs.frame, pre_aligned_bgr=None)
+                if (battle_perc is not None and battle_perc.hero_model is not None)
+                else None
+            )
+            if v_res_s1 is not None and ftr is not None and queen_deployed and "archer_queen" in v_res_s1.heroes:
+                q_det = v_res_s1.heroes["archer_queen"]
+                inv_q = cv2.invertAffineTransform(ftr)
+                q_cand = np.asarray(encoder.viewport_to_tile(inv_q @ np.r_[q_det.xy[0], q_det.xy[1], 1.0]), dtype=float)
+                if float(np.linalg.norm(q_cand - queen_last_tile)) <= 14.0 or q_det.conf >= 0.55:
+                    queen_last_tile = q_cand
             if dragon_still_alive and ftr is not None:
-                obs = dragon_tracker.observe(fs.frame, ftr, fs.timestamp, hud_hp_frac=dragon_hud_hp)
+                obs = dragon_tracker.observe(
+                    fs.frame,
+                    ftr,
+                    fs.timestamp,
+                    hud_hp_frac=dragon_hud_hp,
+                    vision_det=(v_res_s1.heroes.get("dragon_duke") if v_res_s1 is not None else None),
+                    vision_enabled=(v_res_s1 is not None),
+                )
                 if obs is not None:
                     dragon_pos_for_ice = obs.position
                     inv_f = cv2.invertAffineTransform(ftr)
                     dragon_last_tile = encoder.viewport_to_tile(inv_f @ np.r_[obs.position, 1.0])
                     dragon_trail_tiles.append(dragon_last_tile.copy())
                 else:
-                    # Brief VFX / overlapping enemy-hero holdover (up to 1.8s, strictly after >=2-frame confirmed lock!)
+                    # Brief VFX / overlapping enemy-hero holdover (up to 1.8s, strictly after confirmed lock!)
                     dragon_pos_for_ice = dragon_tracker.recent_position(ftr, fs.timestamp, max_age=1.8)
 
             confirmed_s1: list[dict] = []
@@ -878,7 +930,7 @@ def run_stage1(adb, args):
                 float(np.linalg.norm(dragon_last_tile - live_g_tile_s1))
                 if (live_g_tile_s1 is not None) else None
             )
-            q_tile_approx = np.asarray(plan["queen_flank"], dtype=float)
+            q_tile_approx = queen_last_tile.copy()
             q_dist_g_s1 = (
                 float(np.linalg.norm(q_tile_approx - live_g_tile_s1))
                 if (queen_deployed and live_g_tile_s1 is not None) else None
@@ -1365,7 +1417,26 @@ def run_stage1(adb, args):
                     rc_zero_since = elapsed_main
                 if (elapsed_main - rc_zero_since) >= 1.8 and hero_states[3] == 1:
                     hero_states[3] = 2
-            groups = tracker.observe(frame, ts, transform=tr, warden_alive=warden_alive)
+            v_res_s2 = None
+            if battle_perc is not None:
+                if tr is not None and not np.allclose(tr, [[1, 0, 0], [0, 1, 0]], atol=0.5):
+                    pre_al_s2 = cv2.warpAffine(pre_bgr, tr, VIEWPORT, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                else:
+                    pre_al_s2 = pre_bgr
+                v_res_s2 = battle_perc.predict(frame, pre_aligned_bgr=pre_al_s2)
+                if tr is not None and queen_deployed and "archer_queen" in v_res_s2.heroes:
+                    q_det2 = v_res_s2.heroes["archer_queen"]
+                    inv_q2 = cv2.invertAffineTransform(tr)
+                    q_cand2 = np.asarray(encoder.viewport_to_tile(inv_q2 @ np.r_[q_det2.xy[0], q_det2.xy[1], 1.0]), dtype=float)
+                    if float(np.linalg.norm(q_cand2 - queen_last_tile)) <= 16.0 or q_det2.conf >= 0.55:
+                        queen_last_tile = q_cand2
+            groups = tracker.observe(
+                frame,
+                ts,
+                transform=tr,
+                warden_alive=warden_alive,
+                vision_res=(v_res_s2 if (v_res_s2 is not None and battle_perc.army_model is not None) else None),
+            )
             if 1.5 <= elapsed_main <= 15.0 and groups:
                 n_g = len(groups)
                 army_compact_samples.append(1.0 if n_g == 1 else (0.55 if n_g == 2 else 0.25))
@@ -1419,7 +1490,14 @@ def run_stage1(adb, args):
             confirmed_d: list[dict] = []
             air_score_s2 = 0.0
             if dragon_still_alive and tr is not None:
-                d_obs = dragon_tracker.observe(frame, tr, ts, hud_hp_frac=dragon_hud_hp_main)
+                d_obs = dragon_tracker.observe(
+                    frame,
+                    tr,
+                    ts,
+                    hud_hp_frac=dragon_hud_hp_main,
+                    vision_det=(v_res_s2.heroes.get("dragon_duke") if v_res_s2 is not None else None),
+                    vision_enabled=(v_res_s2 is not None and battle_perc is not None and battle_perc.hero_model is not None),
+                )
                 if d_obs is not None:
                     inv_d = cv2.invertAffineTransform(tr)
                     dragon_last_tile = encoder.viewport_to_tile(inv_d @ np.r_[d_obs.position, 1.0])
@@ -1436,7 +1514,7 @@ def run_stage1(adb, args):
                 live_g_tile_s2 = np.asarray(encoder.guardian.tile, dtype=float)
             d_dist_g_s2 = float(np.linalg.norm(dragon_last_tile - live_g_tile_s2)) if live_g_tile_s2 is not None else None
             d_dist_eh_s2 = min((float(np.linalg.norm(dragon_last_tile - et)) for et in enemy_tiles), default=None)
-            q_tile_s2 = np.asarray(plan["queen_flank"], dtype=float)
+            q_tile_s2 = queen_last_tile.copy()
             q_dist_g_s2 = float(np.linalg.norm(q_tile_s2 - live_g_tile_s2)) if (queen_deployed and live_g_tile_s2 is not None) else None
             q_dist_eh_s2 = min((float(np.linalg.norm(q_tile_s2 - et)) for et in enemy_tiles), default=None) if queen_deployed else None
 
@@ -1968,6 +2046,15 @@ def main():
     parser.add_argument("--enable-cleanup", action="store_true")
     parser.add_argument("--enable-revive", action="store_true")
     parser.add_argument("--record-bc", action="store_true", help="Save 10Hz Stage 2 dataset to bc-trajectory.npz")
+    _bv_hero_r2 = ROOT / "models" / "battle-hero4-yolo26s-r2.pt"
+    _bv_hero_r1 = ROOT / "models" / "battle-hero4-yolo26s-r1.pt"
+    default_bv_hero = _bv_hero_r2 if _bv_hero_r2.exists() else (_bv_hero_r1 if _bv_hero_r1.exists() else None)
+    _bv_army_r2 = ROOT / "models" / "main-army-heatmap-r2.pt"
+    _bv_army_r1 = ROOT / "models" / "main-army-heatmap-r1.pt"
+    default_bv_army = _bv_army_r2 if _bv_army_r2.exists() else (_bv_army_r1 if _bv_army_r1.exists() else None)
+    parser.add_argument("--hero-vision-weights", type=Path, default=default_bv_hero, help="GPU 4-hero battle YOLO26s weights")
+    parser.add_argument("--army-vision-weights", type=Path, default=default_bv_army, help="GPU Siamese-Diff main_army heatmap weights")
+    parser.add_argument("--no-battle-vision", action="store_true", help="Disable GPU battle perception and use legacy HSV trackers")
     parser.add_argument("--save-clean-frames", action="store_true", help="Save clean unannotated frames every 1.5s and clean battle_raw.mp4 for battle vision")
     parser.add_argument("--save-raw-video", action="store_true", help="Save clean unannotated battle_raw.mp4 alongside battle_annotated.mp4")
     parser.add_argument("--no-record-video", action="store_true", help="Disable battle_annotated.mp4 recording")

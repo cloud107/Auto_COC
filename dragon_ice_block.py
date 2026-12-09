@@ -171,6 +171,7 @@ class DragonTracker:
         self.born_at = None
         self.consecutive = 0
         self.badge_template = None
+        self.vision_locked = False
 
     def match_badge(self, frame, expected, radius):
         if self.badge_template is None:
@@ -210,16 +211,50 @@ class DragonTracker:
         return float(cv2.matchTemplate(patch_g, self.badge_template, cv2.TM_CCOEFF_NORMED).max())
 
     def recent_position(self, transform, now, max_age=1.8):
-        """Return warped last-CONFIRMED Dragon position ONLY after >=2-frame lock (never 1-frame noise!)."""
-        if self.badge_template is None or self.confirmed_pos_ref is None or self.confirmed_seen is None or transform is None:
+        """Return warped last-CONFIRMED Dragon position ONLY after >=2-frame lock (or GPU YOLO lock)."""
+        if (self.badge_template is None and not self.vision_locked) or self.confirmed_pos_ref is None or self.confirmed_seen is None or transform is None:
             return None
         if (now - self.confirmed_seen) > max_age:
             return None
         return transform @ np.r_[self.confirmed_pos_ref, 1.0]
 
-    def observe(self, frame, transform, now, hud_hp_frac=None):
+    def observe(self, frame, transform, now, hud_hp_frac=None, vision_det=None, vision_enabled: bool = False):
         if self.born_at is None:
             self.born_at = now
+        if vision_enabled:
+            if transform is None or vision_det is None:
+                return None
+            pos = np.asarray(vision_det.xy, dtype=float)
+            conf = float(vision_det.conf)
+            if self.confirmed_pos_ref is not None and self.confirmed_seen is not None:
+                gap = max(0.0, float(now - self.confirmed_seen))
+                expected = transform @ np.r_[self.confirmed_pos_ref, 1.0]
+                max_jump = min(300.0, 105.0 + 60.0 * gap)
+                if float(np.linalg.norm(pos - expected)) > max_jump and conf < 0.72:
+                    return None
+            else:
+                gap = max(0.0, float(now - self.born_at))
+                expected = transform @ np.r_[self.seed, 1.0]
+                max_init = max(250.0, 150.0 + 45.0 * gap)
+                if float(np.linalg.norm(pos - expected)) > max_init and conf < 0.65:
+                    return None
+                if self.exclude_point is not None and conf < 0.65:
+                    excl_cur = transform @ np.r_[self.exclude_point, 1.0]
+                    if float(np.linalg.norm(pos - excl_cur)) < 75.0:
+                        return None
+            inverse = cv2.invertAffineTransform(transform)
+            self.confirmed_pos_ref = inverse @ np.r_[pos, 1.0]
+            self.confirmed_seen = now
+            self.last_seen = now
+            self.vision_locked = True
+            self.consecutive += 1
+            hp_w = int(round(35.0 * float(hud_hp_frac))) if hud_hp_frac is not None else 35
+            hp_w = max(1, min(35, hp_w))
+            return HeroObservation(
+                badge=np.array([pos[0], max(0.0, pos[1] - FLIGHT_OFFSET)], dtype=float),
+                position=pos,
+                health_width=hp_w,
+            )
         # Auto-reset if tracker goes blind for > 3.5s (prevents a stray lock or brief occlusion drift
         # from permanently blinding Ice Block for the rest of the battle!).
         if self.last_badge is not None and self.last_seen is not None:

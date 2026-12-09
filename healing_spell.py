@@ -529,11 +529,183 @@ class HealingWaveTracker:
             return None
         return np.array([mx * 2.0, my * 2.0])
 
-    def observe(self, frame, now, transform=None, warden_alive=True):
+    def _extract_vision_clusters(self, prob_map, army_pred, elapsed_dep, thresh: float = 0.42, min_cells: int = 12):
+        """Extract clean Miner+Hog+Druid main_army clusters directly from GPU Siamese-Diff heatmap."""
+        hm_h, hm_w = prob_map.shape[:2]
+        sx = float(VIEWPORT[0]) / float(hm_w)
+        sy = float(VIEWPORT[1]) / float(hm_h)
+        mask = (prob_map >= thresh).astype(np.uint8)
+        n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        clusters = []
+        for i in range(1, n_lbl):
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            if area < min_cells:
+                continue
+            ys, xs = np.where(labels == i)
+            probs = prob_map[ys, xs].astype(np.float64)
+            mass = float(probs.sum())
+            if mass < 6.0:
+                continue
+            cx = float(((xs + 0.5) * probs).sum() / mass) * sx
+            cy = float(((ys + 0.5) * probs).sum() / mass) * sy
+            center = np.array([cx, cy], dtype=float)
+            # Opening 5s reachability guard against freak distant activation right after deploy
+            if elapsed_dep < 5.0 and float(np.linalg.norm(center - self.army_seed)) > (175.0 + 70.0 * elapsed_dep):
+                continue
+            rad_px = float(np.clip(math.sqrt(area * sx * sy / math.pi), 28.0, 76.0))
+            # Sample up to 6 spread high-prob interior points so elongated Miner/Hog lines keep true shape in Ch4
+            pts_px = np.column_stack(((xs + 0.5) * sx, (ys + 0.5) * sy))
+            hi_idx = np.argsort(-probs)
+            anchors = []
+            for k in hi_idx:
+                cand = pts_px[k]
+                if all(float(np.linalg.norm(cand - a)) >= 28.0 for a in anchors):
+                    anchors.append(cand)
+                    if len(anchors) >= 6:
+                        break
+            d_pred = float(np.linalg.norm(center - army_pred))
+            score = mass * (1.0 + 0.35 * math.exp(-d_pred / 160.0))
+            clusters.append({
+                "center": center,
+                "radius": rad_px,
+                "mass": mass,
+                "score": score,
+                "anchors": anchors,
+                "area": area,
+            })
+        clusters.sort(key=lambda c: c["score"], reverse=True)
+        return clusters
+
+    def _observe_vision(self, now, vision_res, warden_alive: bool = True):
+        """GPU BattleUnitPerception path: main_army heatmap + Kalman burrow bridge, fully decoupled from Warden."""
+        # 1. Independent Grand Warden tracking (feeds Ch 5 & Tome only; NEVER pulls or constrains main_army!)
+        warden_pos = None
+        warden_active = False
+        if warden_alive:
+            w_pred = self.warden_kf.predict(now, q_pos=10.0, q_vel=30.0)
+            w_det = vision_res.heroes.get("grand_warden") if vision_res is not None else None
+            if w_det is not None and float(w_det.conf) >= 0.22:
+                meas_w = np.asarray(w_det.xy, dtype=float)
+                if self.warden_seen is None or float(np.linalg.norm(meas_w - w_pred)) <= 220.0 or float(w_det.conf) >= 0.55:
+                    self.warden_kf.update(meas_w, sigma=8.0, max_speed=75.0)
+                    self.warden_seen = now
+                    self.warden_psr = float(w_det.conf) * 10.0
+                    warden_pos = self.warden_kf.state[:2].copy()
+                    warden_active = True
+            if not warden_active and self.warden_seen is not None and (now - self.warden_seen) <= 1.2:
+                warden_pos = w_pred.copy()
+                warden_active = True
+
+        # 2. Main army cluster tracking strictly from GPU main_army heatmap + Kalman burrow bridge
+        army_pred = self.army_kf.predict(now, q_pos=14.0, q_vel=45.0)
+        elapsed_dep = max(0.0, float(now - self.deployed_at))
+        clusters = (
+            self._extract_vision_clusters(vision_res.army_prob, army_pred, elapsed_dep)
+            if (vision_res is not None and vision_res.army_prob is not None)
+            else []
+        )
+
+        selected_bars = []
+        sub_clusters = []
+        if clusters:
+            primary = clusters[0]
+            # Smooth Kalman update (reject impossible single-frame >280px teleport unless burrow gap >= 1.5s)
+            bar_gap = (now - self.army_bar_seen) if self.army_bar_seen is not None else elapsed_dep
+            d_prim = float(np.linalg.norm(primary["center"] - army_pred))
+            if self.army_bar_seen is None or d_prim <= min(320.0, 145.0 + 75.0 * bar_gap) or primary["mass"] >= 22.0:
+                self.army_kf.update(primary["center"], sigma=10.0, max_speed=95.0)
+                self.army_radius = 0.65 * self.army_radius + 0.35 * primary["radius"]
+                self.army_bar_seen = now
+                selected_bars = [(pt, "green") for pt in primary["anchors"]]
+                source = "vision_heatmap"
+                # Collect up to 2 genuine split secondary Miner/Hog packs
+                for sec in clusters[1:]:
+                    if sec["mass"] >= 0.25 * primary["mass"] and float(np.linalg.norm(sec["center"] - self.army_kf.state[:2])) >= 65.0:
+                        sub_clusters.append((sec["center"], sec["radius"], [(pt, "green") for pt in sec["anchors"]]))
+                        if len(sub_clusters) >= 2:
+                            break
+            else:
+                source = "vision_kalman_bridge"
+        else:
+            age_tmp = (now - self.army_bar_seen) if self.army_bar_seen is not None else elapsed_dep
+            source = "vision_kalman_bridge" if age_tmp <= 2.5 else "vision_lost"
+
+        age = (now - self.army_bar_seen) if self.army_bar_seen is not None else elapsed_dep
+        uncertainty = float(2 * np.sqrt(np.linalg.eigvalsh(self.army_kf.cov[:2, :2])[-1]))
+        n_loc = len(selected_bars)
+        hp_mass = {
+            "green_mass": float(n_loc) * 65.0,
+            "yellow_mass": 0.0,
+            "red_mass": 0.0,
+            "hurt_mass": 0.0,
+            "hurt_ratio": 0.0,
+            "bar_counts": {"green": n_loc, "yellow": 0, "red": 0},
+            "loc_bars": n_loc,
+        }
+        group = {
+            "id": 1,
+            "center": self.army_kf.state[:2].tolist(),
+            "velocity": self.army_kf.state[2:].tolist(),
+            "radius": float(self.army_radius),
+            "source": source,
+            "uncertainty_px": round(uncertainty, 2),
+            "age_seconds": round(age, 3),
+            "indicators": n_loc,
+            "bars": [
+                {"point": p.tolist(), "yellow": False, "color": cname}
+                for p, cname in selected_bars
+            ],
+            "hp_mass": hp_mass,
+            "warden": warden_pos.tolist() if warden_active else None,
+            "warden_psr": round(self.warden_psr, 2),
+        }
+        out_groups = [group]
+        if sub_clusters:
+            self._sub_packs = [
+                {"center": sc.copy(), "radius": sr, "bars": sbars, "seen": float(now)}
+                for sc, sr, sbars in sub_clusters
+            ]
+        else:
+            self._sub_packs = [
+                sp for sp in self._sub_packs
+                if (now - sp["seen"]) <= 0.8 and float(np.linalg.norm(sp["center"] - self.army_kf.state[:2])) >= 60.0
+            ]
+        for idx_s, sp in enumerate(self._sub_packs, start=2):
+            sbars = sp["bars"] if (now - sp["seen"]) < 0.05 else []
+            out_groups.append({
+                "id": idx_s,
+                "center": sp["center"].tolist(),
+                "velocity": [0.0, 0.0],
+                "radius": float(sp["radius"]),
+                "source": "vision_sub" if sbars else "vision_sub_hold",
+                "uncertainty_px": 22.0,
+                "age_seconds": round(max(0.0, float(now) - sp["seen"]), 3),
+                "indicators": len(sbars),
+                "bars": [
+                    {"point": p.tolist(), "yellow": False, "color": cname}
+                    for p, cname in sbars
+                ],
+                "hp_mass": {
+                    "green_mass": float(len(sbars)) * 65.0,
+                    "yellow_mass": 0.0,
+                    "red_mass": 0.0,
+                    "hurt_mass": 0.0,
+                    "hurt_ratio": 0.0,
+                    "bar_counts": {"green": len(sbars), "yellow": 0, "red": 0},
+                    "loc_bars": len(sbars),
+                },
+                "warden": None,
+                "warden_psr": 0.0,
+            })
+        return out_groups
+
+    def observe(self, frame, now, transform=None, warden_alive=True, vision_res=None):
         if self.pre_bgr is None:
             return self._observe_legacy(frame, now)
         if now < self.deployed_at:
             return []
+        if vision_res is not None:
+            return self._observe_vision(now, vision_res, warden_alive=warden_alive)
 
         if transform is not None and not np.allclose(transform, [[1, 0, 0], [0, 1, 0]], atol=0.5):
             pre_aligned = cv2.warpAffine(self.pre_bgr, transform, VIEWPORT)

@@ -27,6 +27,11 @@ SLOT_LABELS = {
 }
 
 TRACK_COLORS = {
+    "vision_heatmap": (0, 255, 255),
+    "vision_sub": (0, 200, 255),
+    "vision_sub_hold": (80, 180, 220),
+    "vision_kalman_bridge": (170, 220, 255),
+    "vision_lost": (150, 150, 150),
     "health_bars": (90, 255, 110),
     "single_bar": (70, 230, 255),
     "motion_only": (255, 130, 240),
