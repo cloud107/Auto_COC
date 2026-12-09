@@ -553,8 +553,10 @@ def retarget_main_line_to_outer_buildings(
         }
 
     min_depth = min(item[0] for item in candidates)
-    # Outermost surviving layer inside corridor (min_depth .. min_depth + 4.5t)
+    # Outermost surviving layer inside corridor (min_depth .. min_depth + 4.5t; fallback if min_depth > 9.0t)
     rim = [item for item in candidates if item[0] <= min(min_depth + 4.5, 9.0)]
+    if not rim:
+        rim = [item for item in candidates if item[0] <= min_depth + 4.5]
     rim.sort(key=lambda item: item[1])
     # True OUTER RING across the entire entry edge (depth <= min_depth + 3.8, capped at 7.5t) so
     # second-row behind-wall defenses at depth 8..10.5t NEVER falsely bridge an already-cleared outer gap!
