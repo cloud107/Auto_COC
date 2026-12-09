@@ -66,9 +66,20 @@ class HeroObservation:
 
 
 def hero_health(green, mid, starts_at):
-    strip = green[max(0, mid-3):mid+3, starts_at:starts_at+37]
+    """Measure contiguous filled HP bar width (px), searching +/-4px vertically so badge jitter never clips the 4px bar."""
+    y_lo = max(0, mid - 5)
+    y_hi = min(green.shape[0], mid + 6)
+    band = green[y_lo:y_hi, starts_at:starts_at+37]
+    if band.shape[0] < 2 or band.shape[1] < 3:
+        return None
+    # Pick the best 4-row horizontal slice inside the 11px band (handles +/-3px badge height shift from VFX)
+    if band.shape[0] > 4:
+        best_r = max(range(band.shape[0] - 3), key=lambda r: int(band[r:r+4].sum()))
+        strip = band[best_r:best_r+4]
+    else:
+        strip = band
     columns = np.flatnonzero(strip.sum(axis=0) >= 2)
-    if len(columns) < 3 or columns[0] > 4:
+    if len(columns) < 3 or columns[0] > 5:
         return None
     # A small visual effect can momentarily darken the middle of the bar.
     limit = np.flatnonzero(np.diff(columns) > 6)
@@ -78,18 +89,18 @@ def hero_health(green, mid, starts_at):
 
 
 def _hero_bar_mask(hue, saturation, value):
-    """Match green, yellow, and orange/red friendly hero health bar fills (excluding grass and enemy purple bars)."""
-    green = (hue >= 44) & (hue <= 72) & (saturation >= 135) & (value >= 135)
-    yellow = (hue >= 19) & (hue <= 36) & (saturation >= 145) & (value >= 160)
-    # Keep red strictly hue <= 15 so defending heroes' magenta/purple bars (hue ~150..175) never match.
-    red = (hue <= 15) & (saturation >= 150) & (value >= 135)
-    return green | yellow | red
+    """Match green -> yellow-green -> orange -> red friendly hero HP bars (strictly rejecting grass & enemy purple)."""
+    green = (hue >= 37) & (hue <= 74) & (saturation >= 135) & (value >= 145)
+    yellow_orange = (hue >= 14) & (hue <= 36) & (saturation >= 135) & (value >= 150)
+    # Cover both red hue wrap-around ends (0..13 and 172..179), staying strictly clear of enemy purple (132..168).
+    red = ((hue <= 13) | (hue >= 172)) & (saturation >= 130) & (value >= 135)
+    return green | yellow_orange | red
 
 
-def duke_candidates(frame, expected, radius, pre_bgr=None):
-    """Read purple level badges with an attached horizontal health bar (green/yellow/red)."""
+def duke_candidates(frame, expected, radius, pre_bgr=None, *, transform=None, exclude_point=None, exclude_radius=120.0):
+    """Read purple level badges with an attached horizontal health bar (green/yellow/orange/red)."""
     x, y = map(round, expected)
-    left, top = max(x-radius, 0), max(y-radius, 55)
+    left, top = max(x-radius, 0), max(y-radius, 38)
     right, bottom = min(x+radius, 1200), min(y+radius, 810)
     if right-left < 25 or bottom-top < 14:
         return []
@@ -98,39 +109,64 @@ def duke_candidates(frame, expected, radius, pre_bgr=None):
     purple = (hue >= 125) & (hue <= 178) & (saturation >= 35) & (value >= 58)
     bar_fill = _hero_bar_mask(hue, saturation, value)
     white = (saturation <= 115) & (value >= 165)
-    diff_pre = (np.abs(reg.astype(np.int16) - pre_bgr[top:bottom, left:right].astype(np.int16)).mean(axis=2)
-                if pre_bgr is not None else None)
+    # Camera-shift-aligned pre_bgr difference so slight camera pan never turns static buildings into false positives!
+    diff_pre = None
+    if pre_bgr is not None:
+        if transform is not None:
+            dx = int(round(float(transform[0, 2])))
+            dy = int(round(float(transform[1, 2])))
+        else:
+            dx, dy = 0, 0
+        pl, pt = left - dx, top - dy
+        pr, pb = right - dx, bottom - dy
+        if pl >= 0 and pt >= 0 and pr <= pre_bgr.shape[1] and pb <= pre_bgr.shape[0]:
+            diff_pre = np.abs(reg.astype(np.int16) - pre_bgr[pt:pb, pl:pr].astype(np.int16)).mean(axis=2)
+        else:
+            diff_pre = np.abs(reg.astype(np.int16) - pre_bgr[top:bottom, left:right].astype(np.int16)).mean(axis=2)
     _, _, stats, _ = cv2.connectedComponentsWithStats(purple.astype(np.uint8))
     observations = []
     for u, v, w, h, area in stats[1:]:
-        if not (8 <= w <= 21 and 6 <= h <= 17 and area >= 24
-                and np.count_nonzero(white[v:v+h, u:u+w]) >= 10):
+        if not (8 <= w <= 22 and 6 <= h <= 18 and area >= 22
+                and np.count_nonzero(white[v:v+h, u:u+w]) >= 9):
             continue
-        if diff_pre is not None and diff_pre[v:v+h, u:u+w].mean() < 16.0:
+        if diff_pre is not None and diff_pre[v:v+h, u:u+w].mean() < 20.0:
             continue
         mid = v+h//2
         starts_at = u+w-1
-        # Reject defending enemy heroes / Guardians whose HP bar to the right of the badge is magenta/purple
+        # Verify the HP bar region itself also differs from static pre-battle background
+        if diff_pre is not None:
+            bar_diff = diff_pre[max(0, mid-3):mid+3, starts_at:min(reg.shape[1], starts_at+24)]
+            if bar_diff.size > 0 and float(bar_diff.mean()) < 16.0:
+                continue
+        # Reject defending enemy heroes / Guardians whose HP bar is magenta/purple ONLY when there is
+        # no friendly green/yellow/orange/red bar fill present (prevents overlapping enemy hero bars from hiding Dragon!).
         enemy_bar_h = hue[max(0, mid-3):mid+3, starts_at:starts_at+28]
         enemy_bar_s = saturation[max(0, mid-3):mid+3, starts_at:starts_at+28]
         enemy_bar_v = value[max(0, mid-3):mid+3, starts_at:starts_at+28]
-        if int(np.count_nonzero((enemy_bar_h >= 132) & (enemy_bar_h <= 168) & (enemy_bar_s >= 100) & (enemy_bar_v >= 90))) >= 8:
+        friendly_px = int(np.count_nonzero(bar_fill[max(0, mid-3):mid+3, starts_at:starts_at+32]))
+        enemy_px = int(np.count_nonzero((enemy_bar_h >= 132) & (enemy_bar_h <= 168) & (enemy_bar_s >= 100) & (enemy_bar_v >= 90)))
+        if enemy_px >= 8 and friendly_px < 8:
             continue
         health = hero_health(bar_fill, mid, starts_at)
         if health is None:
             continue
         badge = np.array([left+u+w/2, top+mid])
+        if exclude_point is not None and np.linalg.norm(badge - exclude_point) < exclude_radius:
+            continue
         position = np.array([left+starts_at+14, top+mid+FLIGHT_OFFSET])
         observations.append(HeroObservation(badge, position, health))
     return observations
 
 
 class DragonTracker:
-    def __init__(self, seed, pre_bgr=None):
+    def __init__(self, seed, pre_bgr=None, *, exclude_point=None):
         self.seed = np.asarray(seed, dtype=float)
         self.pre_bgr = pre_bgr
+        self.exclude_point = np.asarray(exclude_point, dtype=float) if exclude_point is not None else None
         self.last_badge = None
+        self.last_pos_ref = None
         self.last_seen = None
+        self.born_at = None
         self.consecutive = 0
         self.badge_template = None
 
@@ -139,21 +175,21 @@ class DragonTracker:
             return None
         x, y = map(round, expected)
         left, right = max(x-radius, 0), min(x+radius, VIEWPORT[0]-40)
-        top, bottom = max(y-radius, 55), min(y+radius, 810)
+        top, bottom = max(y-radius, 38), min(y+radius, 810)
         if right-left < 16 or bottom-top < 12:
             return None
         region = frame[top:bottom, left:right]
         gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
         scores = cv2.matchTemplate(gray, self.badge_template, cv2.TM_CCOEFF_NORMED)
         _, best, _, (u, v) = cv2.minMaxLoc(scores)
-        if best < .78:
+        if best < .76:
             return None
         badge_x, badge_y = left+u+7, top+v+5
         starts_at = badge_x+7
-        bar = frame[badge_y-3:badge_y+3, starts_at:starts_at+37]
+        bar = frame[max(0, badge_y-3):badge_y+3, starts_at:starts_at+37]
         hue, saturation, value = cv2.split(cv2.cvtColor(bar, cv2.COLOR_BGR2HSV))
         bar_fill = _hero_bar_mask(hue, saturation, value)
-        health = hero_health(bar_fill, 3, 0)
+        health = hero_health(bar_fill, min(3, bar_fill.shape[0] - 1), 0)
         if health is None:
             return None
         return HeroObservation(np.array([badge_x, badge_y]),
@@ -171,42 +207,97 @@ class DragonTracker:
         patch_g = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
         return float(cv2.matchTemplate(patch_g, self.badge_template, cv2.TM_CCOEFF_NORMED).max())
 
+    def recent_position(self, transform, now, max_age=3.0):
+        """Return warped last-confirmed Dragon position during brief explosion/hero VFX occlusions."""
+        if self.last_pos_ref is None or self.last_seen is None or transform is None:
+            return None
+        if (now - self.last_seen) > max_age:
+            return None
+        return transform @ np.r_[self.last_pos_ref, 1.0]
+
     def observe(self, frame, transform, now, hud_hp_frac=None):
+        if self.born_at is None:
+            self.born_at = now
+        # Auto-reset if tracker goes blind for > 3.5s (prevents a stray lock or brief occlusion drift
+        # from permanently blinding Ice Block for the rest of the battle!).
+        if self.last_badge is not None and self.last_seen is not None:
+            blind_s = now - self.last_seen
+            if (self.badge_template is None and blind_s > 2.5) or (blind_s > 4.2):
+                self.last_badge = None
+                self.badge_template = None
+                self.consecutive = 0
         initial = self.last_badge is None
         expected = self.seed - (21, FLIGHT_OFFSET) if initial else self.last_badge
         gap = 0.0 if initial else max(0.0, now - self.last_seen)
-        radius = 85 if initial else min(130, round(35 + 32 * gap))
+        if initial:
+            # In Clash of Clans, a hero's battlefield HP bar does NOT render at full HP (100%).
+            # Never acquire an initial lock while hud_hp_frac >= 0.98 -> 100% eliminates pre-damage false locks!
+            if hud_hp_frac is not None and hud_hp_frac >= 0.98:
+                return None
+            # Grow initial search radius smoothly up to 260px (covers 10..18s trash clearing without scanning whole map!)
+            age = max(0.0, now - self.born_at)
+            radius = min(260, round(105 + 11.0 * age))
+            if hud_hp_frac is not None and hud_hp_frac < 0.94:
+                radius = max(radius, 230)
+        else:
+            radius = min(190, round(45 + 34.0 * gap))
         current_expected = transform @ np.r_[expected, 1]
-        min_hp_w = max(6, int(34.0 * hud_hp_frac * 0.45)) if (hud_hp_frac is not None and hud_hp_frac >= 0.35) else 3
+        excl_cur = (transform @ np.r_[self.exclude_point, 1]) if (initial and self.exclude_point is not None) else None
+        # Initial acquisition requires a plausible bar width matching HUD HP (prevents 4..8px noise specks
+        # from hijacking the lock!); once locked, relax to 25% so blast VFX never drops tracking.
+        if hud_hp_frac is not None and hud_hp_frac >= 0.25:
+            if initial:
+                min_hp_w = max(8, int(35.0 * hud_hp_frac * 0.42))
+            else:
+                min_hp_w = max(4, int(35.0 * hud_hp_frac * 0.25))
+        else:
+            min_hp_w = 5 if initial else 3
         # Prefer Dragon's own badge template when already learned so nearby defending heroes/flames cannot hijack it.
         measurement = None
         if self.badge_template is not None:
-            cand = self.match_badge(frame, current_expected, min(radius, 95))
+            cand = self.match_badge(frame, current_expected, min(radius, 105))
             if cand is not None and cand.health_width >= min_hp_w:
                 measurement = cand
         if measurement is None:
-            candidates = duke_candidates(frame, current_expected, radius, pre_bgr=self.pre_bgr)
+            candidates = duke_candidates(
+                frame, current_expected, radius, pre_bgr=self.pre_bgr, transform=transform,
+                exclude_point=excl_cur, exclude_radius=130.0,
+            )
             filtered = [
                 hit for hit in candidates
                 if hit.health_width >= min_hp_w
-                and (self.badge_template is None or self._badge_similarity(frame, hit.badge) >= 0.58)
+                and (self.badge_template is None or self._badge_similarity(frame, hit.badge) >= 0.56)
             ]
-            ranked = sorted(filtered, key=lambda hit: np.linalg.norm(hit.badge-current_expected))
+            def _rank_key(hit):
+                dist = float(np.linalg.norm(hit.badge - current_expected))
+                if hud_hp_frac is not None and hud_hp_frac > 0.15:
+                    hp_err = abs((hit.health_width / 35.0) - float(hud_hp_frac))
+                    return dist + 220.0 * hp_err
+                return dist
+            ranked = sorted(filtered, key=_rank_key)
             measurement = ranked[0] if ranked else None
-            if len(ranked) > 1 and (initial or np.linalg.norm(ranked[1].badge-current_expected)
-                                    - np.linalg.norm(measurement.badge-current_expected) < 15):
-                self.consecutive = 0
-                return None
+            if len(ranked) > 1:
+                s0, s1 = _rank_key(ranked[0]), _rank_key(ranked[1])
+                d01 = float(np.linalg.norm(ranked[1].badge - ranked[0].badge))
+                if (s1 - s0) < 22.0 and (not initial or d01 < 35.0):
+                    self.consecutive = 0
+                    return None
         if measurement is None:
             return None
-        if self.badge_template is None and measurement.health_width >= 20:
-            x, y = map(round, measurement.badge)
-            self.badge_template = cv2.cvtColor(frame[y-5:y+6, x-7:x+8], cv2.COLOR_BGR2GRAY)
         inverse = cv2.invertAffineTransform(transform)
         self.last_badge = inverse @ np.r_[measurement.badge, 1]
-        self.consecutive = self.consecutive + 1 if not initial and gap <= 1.6 else 1
+        self.last_pos_ref = inverse @ np.r_[measurement.position, 1]
+        self.consecutive = self.consecutive + 1 if not initial and gap <= 2.2 else 1
         self.last_seen = now
-        if self.consecutive >= 2 or (not initial and np.linalg.norm(measurement.badge - current_expected) <= 65):
+        # Only capture badge_template once confirmed on >= 2 consecutive frames (prevents locking onto a 1-frame noise glitch!)
+        if self.badge_template is None and self.consecutive >= 2 and measurement.health_width >= 14:
+            x, y = map(round, measurement.badge)
+            if y - 5 >= 0 and y + 6 <= frame.shape[0] and x - 7 >= 0 and x + 8 <= frame.shape[1]:
+                self.badge_template = cv2.cvtColor(frame[y-5:y+6, x-7:x+8], cv2.COLOR_BGR2GRAY)
+        if self.consecutive >= 2 or (not initial and np.linalg.norm(measurement.badge - current_expected) <= 80):
+            return measurement
+        # Fast-lock on initial detection when Dragon is already taking real damage and bar clearly matches HUD HP!
+        if initial and hud_hp_frac is not None and hud_hp_frac <= 0.85 and measurement.health_width >= max(8, int(35.0 * hud_hp_frac * 0.45)):
             return measurement
         return None
 

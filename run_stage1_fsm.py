@@ -518,7 +518,9 @@ def run_stage1(adb, args):
 
     sx, sy = tile_to_screen(plan["dragon_flank"], deploy=True)
     dragon_seed = (sx * VIEWPORT[0] / viewport[0], sy * VIEWPORT[1] / viewport[1])
-    dragon_tracker = DragonTracker(dragon_seed, pre_bgr=pre_bgr)
+    qsx, qsy = tile_to_screen(plan["queen_flank"], deploy=True)
+    queen_seed_vp = (qsx * VIEWPORT[0] / viewport[0], qsy * VIEWPORT[1] / viewport[1])
+    dragon_tracker = DragonTracker(dragon_seed, pre_bgr=pre_bgr, exclude_point=queen_seed_vp)
     ice_policy = IceBlockPolicy(args.ice_block_cooldown)
     flank_tracker = FlankFeatureTracker()
     flank_ctrl = FlankHeroController(
@@ -834,18 +836,42 @@ def run_stage1(adb, args):
             dragon_hud_hp = hero_hp_fraction(fs.image, SLOTS["dragon_duke"])
             queen_hud_hp_s1 = hero_hp_fraction(fs.image, SLOTS["archer_queen"]) if queen_deployed else 0.0
             obs = None
+            dragon_pos_for_ice = None
             if dragon_still_alive and ftr is not None:
                 obs = dragon_tracker.observe(fs.frame, ftr, fs.timestamp, hud_hp_frac=dragon_hud_hp)
                 if obs is not None:
+                    dragon_pos_for_ice = obs.position
                     inv_f = cv2.invertAffineTransform(ftr)
                     dragon_last_tile = encoder.viewport_to_tile(inv_f @ np.r_[obs.position, 1.0])
                     dragon_trail_tiles.append(dragon_last_tile.copy())
+                else:
+                    # Brief VFX / overlapping enemy-hero holdover (up to 3.0s) so burst damage never blocks Ice Block!
+                    dragon_pos_for_ice = dragon_tracker.recent_position(ftr, fs.timestamp, max_age=3.0)
 
             confirmed_s1: list[dict] = []
             air_score_s1 = 0.0
-            if dragon_still_alive and obs is not None and ftr is not None:
-                confirmed_s1, _ = fire.estimate(obs.position, ftr, fgray, fs.timestamp)
+            if dragon_still_alive and dragon_pos_for_ice is not None and ftr is not None:
+                confirmed_s1, _ = fire.estimate(dragon_pos_for_ice, ftr, fgray, fs.timestamp)
                 air_score_s1 = float(sum(2 if item["class"] in {"air_defense", "monolith", "inferno_tower", "firespitter", "scattershot", "spiky_tower", "revenge_tower", "guardian_longshot", "guardian_log_thrower"} else 1 for item in confirmed_s1))
+
+            # Scan live defending hero purple bars around Dragon Duke so enemy hero focus fire is visible to Flank-NN!
+            d_dist_ehero_s1 = None
+            d_near_ehero_cnt_s1 = 0
+            if dragon_still_alive and ftr is not None and dragon_pos_for_ice is not None:
+                dx_p, dy_p = int(round(float(dragon_pos_for_ice[0]))), int(round(float(dragon_pos_for_ice[1])))
+                roi_d = (max(0, dx_p - 170), max(45, dy_p - 170), min(VIEWPORT[0], dx_p + 170), min(820, dy_p + 170))
+                inv_e = cv2.invertAffineTransform(ftr)
+                eh_dists = []
+                for ex, ey in detect_enemy_hero_bars(fs.frame, pre_bgr, roi_d):
+                    eh_t = np.asarray(encoder.viewport_to_tile(inv_e @ np.r_[ex, ey, 1.0]), dtype=float)
+                    eh_d = float(np.linalg.norm(dragon_last_tile - eh_t))
+                    eh_dists.append(eh_d)
+                    if eh_d <= 6.5:
+                        d_near_ehero_cnt_s1 += 1
+                if eh_dists:
+                    d_dist_ehero_s1 = min(eh_dists)
+                if d_near_ehero_cnt_s1 > 0:
+                    air_score_s1 += 2.0 * d_near_ehero_cnt_s1
 
             d_dist_g_s1 = (
                 float(np.linalg.norm(dragon_last_tile - live_g_tile_s1))
@@ -858,7 +884,7 @@ def run_stage1(adb, args):
             )
             ice_rem_s1 = max(0, 2 - len(ice_casts))
             mask_ice_s1 = bool(
-                dragon_still_alive and ice_rem_s1 > 0 and obs is not None and ftr is not None
+                dragon_still_alive and ice_rem_s1 > 0 and dragon_pos_for_ice is not None and ftr is not None
                 and ((elapsed_b - flank_tracker.last_ice_t) >= flank_ctrl.min_ice_spacing_s if flank_tracker.last_ice_t is not None else True)
             )
             mask_queen_s1 = bool(
@@ -876,6 +902,9 @@ def run_stage1(adb, args):
                 guardian_name=g_name_live,
                 guardian_alive=g_alive_live,
             )
+            if d_near_ehero_cnt_s1 > 0:
+                d_air_dps_s1 += 260.0 * d_near_ehero_cnt_s1
+                d_lethal_s1 += d_near_ehero_cnt_s1
             q_gnd_dps_s1, _ = (
                 estimate_unit_incoming_dps(
                     encoder.buildings,
@@ -897,12 +926,12 @@ def run_stage1(adb, args):
                 dragon_hud_hp=dragon_hud_hp,
                 dragon_bar_w=(obs.health_width if obs is not None else None),
                 air_fire_score=air_score_s1,
-                air_fire_count=len(confirmed_s1),
+                air_fire_count=len(confirmed_s1) + d_near_ehero_cnt_s1,
                 ice_remaining=ice_rem_s1,
                 dragon_dist_main=None,
                 dragon_safe_for_ice=True,
                 dragon_dist_guard=d_dist_g_s1,
-                dragon_dist_ehero=None,
+                dragon_dist_ehero=d_dist_ehero_s1,
                 queen_deployed=queen_deployed,
                 queen_ability_ready=(hero_states[1] == 1),
                 queen_hud_hp=queen_hud_hp_s1,
@@ -921,13 +950,13 @@ def run_stage1(adb, args):
                 p_queen_precomputed=p_q_s1,
             )
             did_ice_s1 = False
-            if (not did_q_s1) and dragon_still_alive and len(ice_casts) < 2 and obs is not None and ftr is not None:
+            if (not did_q_s1) and dragon_still_alive and len(ice_casts) < 2 and dragon_pos_for_ice is not None and ftr is not None:
                 should_cast, score, ice_reason = flank_ctrl.evaluate_ice_block(
                     tracker=flank_tracker,
                     t_battle=elapsed_b,
                     now_mono=fs.timestamp,
                     ice_policy=ice_policy,
-                    health_width=obs.health_width,
+                    health_width=(obs.health_width if obs is not None else None),
                     confirmed_defenses=confirmed_s1,
                     dragon_hud_hp=dragon_hud_hp,
                     ice_remaining=ice_rem_s1,
@@ -936,7 +965,7 @@ def run_stage1(adb, args):
                     p_ice_precomputed=p_ice_s1,
                 )
                 if should_cast:
-                    shadow_pos = (float(obs.position[0]), min(float(VIEWPORT[1] - 10), float(obs.position[1]) + 28.0))
+                    shadow_pos = (float(dragon_pos_for_ice[0]), min(float(VIEWPORT[1] - 10), float(dragon_pos_for_ice[1]) + 28.0))
                     px = round(shadow_pos[0] * viewport[0] / VIEWPORT[0])
                     py = round(shadow_pos[1] * viewport[1] / VIEWPORT[1])
                     taps(adb, f"input tap {ice_slot_xy[0]} {ice_slot_xy[1]}; sleep 0.14; input tap {px} {py}")
@@ -947,7 +976,7 @@ def run_stage1(adb, args):
                         "number": len(ice_casts) + 1,
                         "t": round(elapsed_b, 2),
                         "point": [px, py],
-                        "health_width": obs.health_width,
+                        "health_width": (obs.health_width if obs is not None else None),
                         "score": round(float(score), 1),
                         "reason": ice_reason,
                     }
@@ -958,7 +987,7 @@ def run_stage1(adb, args):
                         video_recorder.write_banner_frame(
                             fs.frame,
                             f"DECISION +{elapsed_b:.1f}s: ICE BLOCK #{ev['number']} ({ice_reason})",
-                            f"hp_w={obs.health_width} | air_fire_score={score:.1f}",
+                            f"hp_w={ev['health_width']} | air_fire_score={score:.1f}",
                             target_px=shadow_pos,
                             seconds=1.2,
                         )

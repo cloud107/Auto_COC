@@ -128,7 +128,7 @@ class FlankHeroController:
             self._ice_consec = 0
             return False, score, "spacing"
 
-        # 1. Neural mode (strictly pure neural decision inside physical safety mask!)
+        # 1. Neural mode (with restrained critical HUD-HP survival backstop so Dragon never dies holding unused Ice Blocks!)
         if self.model is not None:
             p_ice = self.predict_probs(tracker)[0] if p_ice_precomputed is None else float(p_ice_precomputed)
             if p_ice >= self.ice_threshold:
@@ -139,6 +139,16 @@ class FlankHeroController:
             if p_ice >= (self.ice_threshold + 0.12) or self._ice_consec >= 2:
                 self._ice_consec = 0
                 return True, score, f"flank_nn_ice_p={p_ice:.2f}"
+            # Critical HUD-HP burst survival backstop (e.g. 2 defending heroes + AD + X-Bow melting Dragon fast)
+            if dragon_hud_hp > 0.0 and len(tracker.dragon_hp_hist) >= 2:
+                vals = [v for t, v in tracker.dragon_hp_hist if (t_battle - t) <= 1.8 and v > 0.0]
+                if len(vals) >= 2:
+                    pk = max(vals)
+                    cur = max(vals[-1], vals[-2])
+                    drop = pk - cur
+                    if (cur <= 0.48 and drop >= 0.18) or (cur <= 0.36 and drop >= 0.08):
+                        self._ice_consec = 0
+                        return True, max(score, 2.0), f"flank_nn_emerg_hp={int(round(cur*100))}pct_drop={int(round(drop*100))}pct_p={p_ice:.2f}"
             return False, score, f"flank_nn_hold_p={p_ice:.2f}"
 
         # 2. Training-only exploration bucket mode (overrides rule thresholds cleanly)
