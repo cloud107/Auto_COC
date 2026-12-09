@@ -845,8 +845,8 @@ def run_stage1(adb, args):
                     dragon_last_tile = encoder.viewport_to_tile(inv_f @ np.r_[obs.position, 1.0])
                     dragon_trail_tiles.append(dragon_last_tile.copy())
                 else:
-                    # Brief VFX / overlapping enemy-hero holdover (up to 3.0s) so burst damage never blocks Ice Block!
-                    dragon_pos_for_ice = dragon_tracker.recent_position(ftr, fs.timestamp, max_age=3.0)
+                    # Brief VFX / overlapping enemy-hero holdover (up to 1.8s, strictly after >=2-frame confirmed lock!)
+                    dragon_pos_for_ice = dragon_tracker.recent_position(ftr, fs.timestamp, max_age=1.8)
 
             confirmed_s1: list[dict] = []
             air_score_s1 = 0.0

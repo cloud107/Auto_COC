@@ -89,12 +89,13 @@ def hero_health(green, mid, starts_at):
 
 
 def _hero_bar_mask(hue, saturation, value):
-    """Match green -> yellow-green -> orange -> red friendly hero HP bars (strictly rejecting grass & enemy purple)."""
-    green = (hue >= 37) & (hue <= 74) & (saturation >= 135) & (value >= 145)
-    yellow_orange = (hue >= 14) & (hue <= 36) & (saturation >= 135) & (value >= 150)
-    # Cover both red hue wrap-around ends (0..13 and 172..179), staying strictly clear of enemy purple (132..168).
-    red = ((hue <= 13) | (hue >= 172)) & (saturation >= 130) & (value >= 135)
-    return green | yellow_orange | red
+    """Match neon-bright friendly hero HP bars (green/yellow/orange/red) while strictly rejecting grass (H~29, V~130..165) & enemy purple."""
+    # Real green & yellow-green hero bars are neon bright (V~200..245, S~105..220), cleanly separated from grass (V~130..165)!
+    green_yellow = (hue >= 18) & (hue <= 76) & (saturation >= 95) & (value >= 180)
+    # Orange & red low-HP hero bars never overlap green grass (H~26..42) or enemy purple (H~132..168).
+    orange = (hue >= 12) & (hue <= 17) & (saturation >= 130) & (value >= 155)
+    red = ((hue <= 11) | (hue >= 172)) & (saturation >= 125) & (value >= 140)
+    return green_yellow | orange | red
 
 
 def duke_candidates(frame, expected, radius, pre_bgr=None, *, transform=None, exclude_point=None, exclude_radius=120.0):
@@ -133,10 +134,10 @@ def duke_candidates(frame, expected, radius, pre_bgr=None, *, transform=None, ex
             continue
         mid = v+h//2
         starts_at = u+w-1
-        # Verify the HP bar region itself also differs from static pre-battle background
+        # Verify the HP bar region itself differs from static pre-battle background (median rejects 1-pixel projectile grazes!)
         if diff_pre is not None:
             bar_diff = diff_pre[max(0, mid-3):mid+3, starts_at:min(reg.shape[1], starts_at+24)]
-            if bar_diff.size > 0 and float(bar_diff.mean()) < 16.0:
+            if bar_diff.size > 0 and float(np.median(bar_diff)) < 16.0:
                 continue
         # Reject defending enemy heroes / Guardians whose HP bar is magenta/purple ONLY when there is
         # no friendly green/yellow/orange/red bar fill present (prevents overlapping enemy hero bars from hiding Dragon!).
@@ -164,8 +165,9 @@ class DragonTracker:
         self.pre_bgr = pre_bgr
         self.exclude_point = np.asarray(exclude_point, dtype=float) if exclude_point is not None else None
         self.last_badge = None
-        self.last_pos_ref = None
         self.last_seen = None
+        self.confirmed_pos_ref = None
+        self.confirmed_seen = None
         self.born_at = None
         self.consecutive = 0
         self.badge_template = None
@@ -207,13 +209,13 @@ class DragonTracker:
         patch_g = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
         return float(cv2.matchTemplate(patch_g, self.badge_template, cv2.TM_CCOEFF_NORMED).max())
 
-    def recent_position(self, transform, now, max_age=3.0):
-        """Return warped last-confirmed Dragon position during brief explosion/hero VFX occlusions."""
-        if self.last_pos_ref is None or self.last_seen is None or transform is None:
+    def recent_position(self, transform, now, max_age=1.8):
+        """Return warped last-CONFIRMED Dragon position ONLY after >=2-frame lock (never 1-frame noise!)."""
+        if self.badge_template is None or self.confirmed_pos_ref is None or self.confirmed_seen is None or transform is None:
             return None
-        if (now - self.last_seen) > max_age:
+        if (now - self.confirmed_seen) > max_age:
             return None
-        return transform @ np.r_[self.last_pos_ref, 1.0]
+        return transform @ np.r_[self.confirmed_pos_ref, 1.0]
 
     def observe(self, frame, transform, now, hud_hp_frac=None):
         if self.born_at is None:
@@ -222,9 +224,11 @@ class DragonTracker:
         # from permanently blinding Ice Block for the rest of the battle!).
         if self.last_badge is not None and self.last_seen is not None:
             blind_s = now - self.last_seen
-            if (self.badge_template is None and blind_s > 2.5) or (blind_s > 4.2):
+            if (self.badge_template is None and blind_s > 2.0) or (blind_s > 4.2):
                 self.last_badge = None
                 self.badge_template = None
+                self.confirmed_pos_ref = None
+                self.confirmed_seen = None
                 self.consecutive = 0
         initial = self.last_badge is None
         expected = self.seed - (21, FLIGHT_OFFSET) if initial else self.last_badge
@@ -234,11 +238,12 @@ class DragonTracker:
             # Never acquire an initial lock while hud_hp_frac >= 0.98 -> 100% eliminates pre-damage false locks!
             if hud_hp_frac is not None and hud_hp_frac >= 0.98:
                 return None
-            # Grow initial search radius smoothly up to 260px (covers 10..18s trash clearing without scanning whole map!)
+            # Keep initial search radius physically tight to max possible Dragon flight distance from seed!
+            # (At t=3s Dragon can fly <= 95px; by t=15s up to ~255px — never jump to 230px at t=3s!)
             age = max(0.0, now - self.born_at)
-            radius = min(260, round(105 + 11.0 * age))
-            if hud_hp_frac is not None and hud_hp_frac < 0.94:
-                radius = max(radius, 230)
+            radius = min(260, round(85 + 12.0 * age))
+            if age >= 8.0 and hud_hp_frac is not None and hud_hp_frac < 0.94:
+                radius = max(radius, 210)
         else:
             radius = min(190, round(45 + 34.0 * gap))
         current_expected = transform @ np.r_[expected, 1]
@@ -285,21 +290,22 @@ class DragonTracker:
         if measurement is None:
             return None
         inverse = cv2.invertAffineTransform(transform)
+        # Reject impossible teleport (> 70px between consecutive observations) when checking 2-frame lock
+        prev_jump = 0.0 if initial else float(np.linalg.norm(measurement.badge - current_expected))
         self.last_badge = inverse @ np.r_[measurement.badge, 1]
-        self.last_pos_ref = inverse @ np.r_[measurement.position, 1]
-        self.consecutive = self.consecutive + 1 if not initial and gap <= 2.2 else 1
+        self.consecutive = self.consecutive + 1 if (not initial and gap <= 2.0 and prev_jump <= 75.0) else 1
         self.last_seen = now
-        # Only capture badge_template once confirmed on >= 2 consecutive frames (prevents locking onto a 1-frame noise glitch!)
-        if self.badge_template is None and self.consecutive >= 2 and measurement.health_width >= 14:
+        # Strictly require >= 2 spatially consistent frames (or active template lock) before confirming position!
+        confirmed = (self.consecutive >= 2) or (self.badge_template is not None and prev_jump <= 75.0)
+        if not confirmed:
+            return None
+        if self.badge_template is None and measurement.health_width >= 10:
             x, y = map(round, measurement.badge)
             if y - 5 >= 0 and y + 6 <= frame.shape[0] and x - 7 >= 0 and x + 8 <= frame.shape[1]:
                 self.badge_template = cv2.cvtColor(frame[y-5:y+6, x-7:x+8], cv2.COLOR_BGR2GRAY)
-        if self.consecutive >= 2 or (not initial and np.linalg.norm(measurement.badge - current_expected) <= 80):
-            return measurement
-        # Fast-lock on initial detection when Dragon is already taking real damage and bar clearly matches HUD HP!
-        if initial and hud_hp_frac is not None and hud_hp_frac <= 0.85 and measurement.health_width >= max(8, int(35.0 * hud_hp_frac * 0.45)):
-            return measurement
-        return None
+        self.confirmed_pos_ref = inverse @ np.r_[measurement.position, 1]
+        self.confirmed_seen = now
+        return measurement
 
 
 class DefenseFire:

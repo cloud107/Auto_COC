@@ -112,19 +112,16 @@ def compute_action_masks(
             SLOTS["poison_spell"],
         ):
             is_buff = selected_slot in (SLOTS["healing_spell"], SLOTS["rage_spell"])
-            rad = 6.0 if is_buff else 11.0
+            # For Buff spells (Heal/Rage, radius=5.0t): NEVER double-dilate the already-5t-wide Ch4 Gaussian
+            # tail (>=0.25 + 6t = 11t off-army!) and NEVER let Ch5 solo Queen/Dragon flank steal main-army Heal!
+            # Anchor strictly to live main `army_tile` (+ velocity lead) & high-density Ch4 peaks within 7.5t
+            # of main army, dilated by rad=4.5t so EVERY Heal/Rage circle physically covers the main army!
+            rad = 4.5 if is_buff else 10.5
             rad_i = int(round(rad))
             friendly_seed = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.uint8)
             has_info = False
-            if army_channel is not None or hero_channel is not None:
-                fr = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
-                if army_channel is not None:
-                    fr += army_channel.astype(np.float32)
-                if hero_channel is not None:
-                    fr += 0.5 * hero_channel.astype(np.float32)
-                friendly_seed[fr >= 0.25] = 1
-                has_info = True
-            if army_tile is not None and len(army_tile) >= 2:
+            has_army_anchor = (army_tile is not None and len(army_tile) >= 2)
+            if has_army_anchor:
                 has_info = True
                 ac = float(army_tile[0])
                 ar = float(army_tile[1])
@@ -132,15 +129,31 @@ def compute_action_masks(
                 r0 = int(np.clip(round(ar - 0.5), 0, GRID_SIZE - 1))
                 friendly_seed[r0, c0] = 1
                 if army_vel is not None and len(army_vel) >= 2:
-                    vx = float(np.clip(army_vel[0], -2.5, 2.5))
-                    vy = float(np.clip(army_vel[1], -2.5, 2.5))
-                    c1 = int(np.clip(round(ac + vx - 0.5), 0, GRID_SIZE - 1))
-                    r1 = int(np.clip(round(ar + vy - 0.5), 0, GRID_SIZE - 1))
+                    vx = float(np.clip(army_vel[0], -2.2, 2.2))
+                    vy = float(np.clip(army_vel[1], -2.2, 2.2))
+                    c1 = int(np.clip(round(ac + 0.85 * vx - 0.5), 0, GRID_SIZE - 1))
+                    r1 = int(np.clip(round(ar + 0.85 * vy - 0.5), 0, GRID_SIZE - 1))
                     friendly_seed[r1, c1] = 1
+            if army_channel is not None:
+                ac_arr = army_channel.astype(np.float32)
+                if is_buff:
+                    # Only include genuine high-density main-army peaks (NOT 5t Gaussian tails or far flank Pekkas!)
+                    peak_mask = ac_arr >= 0.72
+                    if has_army_anchor and peak_mask.any():
+                        yy_p, xx_p = np.mgrid[:GRID_SIZE, :GRID_SIZE]
+                        near_main = ((xx_p.astype(np.float32) + 0.5 - float(army_tile[0])) ** 2 +
+                                     (yy_p.astype(np.float32) + 0.5 - float(army_tile[1])) ** 2) <= (7.5 ** 2)
+                        peak_mask &= near_main
+                    friendly_seed[peak_mask] = 1
+                else:
+                    friendly_seed[ac_arr >= 0.60] = 1
+                has_info = True
+            elif (not has_army_anchor) and (not is_buff) and hero_channel is not None:
+                friendly_seed[hero_channel.astype(np.float32) >= 0.55] = 1
+                has_info = True
             if has_info and friendly_seed.any():
                 ky, kx = np.mgrid[-rad_i:rad_i + 1, -rad_i:rad_i + 1]
                 kernel = ((kx * kx + ky * ky) <= (rad * rad)).astype(np.uint8)
-                # Pure numpy/scipy-free circular dilation via shifts or OpenCV
                 import cv2
                 troop_env = cv2.dilate(friendly_seed, kernel) > 0
                 if troop_env.any():
