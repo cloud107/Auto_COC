@@ -350,27 +350,18 @@ class Stage2PolicyAgent:
         if slot == 0:
             return FactorizedAction(0, None, "noop", f"stage2_noop_v={val_est:.2f}", phase, slot_mask, None)
 
-        # Restrained Guardian early-Tome guardrail: ONLY when Guardian is alive >11t away, TH is >8.5t away,
-        # Warden is healthy (>60% HP), splash/total DPS is non-lethal (<450 / <950), AND Heal is still in hand,
-        # raise Tome confidence threshold (0.40 -> 0.68) so casual early jitter does not burn Tome before Guardian contact!
+        # Restrained Guardian early-Tome guardrail: TH19 Town Hall itself deals ZERO damage (the Guardians
+        # Smasher / Log Thrower / Longshot ARE TH19's lethal boss threats!). Whenever any Guardian is still
+        # alive >11t away, Warden is healthy (>60% HP), incoming AoE/total DPS is non-lethal (<450 / <950),
+        # and Heal is still in hand, hold low-confidence Tome jitter (<0.78) until real Guardian/core contact!
         if slot == SLOTS["grand_warden"] and g_alive_f > 0.5 and g_dist_t > 11.0:
-            th_alive_l = float(spatial[0].max()) >= 0.25
-            if th_alive_l:
-                tr_l, tc_l = np.unravel_index(int(np.argmax(spatial[0])), spatial[0].shape)
-                if eff_army_tile is not None:
-                    d_th_l = float(np.hypot(float(eff_army_tile[0]) - (tc_l + 0.5), float(eff_army_tile[1]) - (tr_l + 0.5)))
-                else:
-                    d_th_l = 99.0
-            else:
-                d_th_l = 99.0
             gw_hp_l = float(hps.get(SLOTS["grand_warden"], 1.0))
             inc_d_l = state.get("incoming_dps") or {}
             sp_dps_l = float(inc_d_l.get("splash_dps", 0.0))
             tot_dps_l = float(inc_d_l.get("total_dps", 0.0))
             has_heal_l = int(card_counts.get(SLOTS["healing_spell"], 0)) > 0
             if (
-                d_th_l > 8.5
-                and gw_hp_l > 0.60
+                gw_hp_l > 0.60
                 and sp_dps_l < 450.0
                 and tot_dps_l < 950.0
                 and has_heal_l

@@ -492,20 +492,20 @@ def _eval_tome_cast_state(
 
     gw_hp = float(hero_hps_t[2]) if (hero_hps_t is not None and len(hero_hps_t) >= 3) else 0.85
 
-    # Guardian opportunity-cost check: if Guardian is still alive >9.5t away and TH is not within 8t,
-    # require extreme lethal emergency (not just 2 ordinary defenses while Warden is healthy & Heal available!)
+    # Guardian opportunity-cost check: TH19 Town Hall deals ZERO damage — Guardians (Smasher / Log Thrower /
+    # Longshot) ARE TH19's boss threats! If any Guardian is still alive >9.5t away, require genuine extreme
+    # lethal fire (not TH proximity or 2 ordinary defenses while Warden is healthy & Heal is in hand!).
     extreme_emergency = (
         (dps_peak_1s >= 1100.0 and splash_peak_1s >= 500.0)
         or (n_core7 >= 3 and splash_peak_1s >= 380.0)
         or (gw_hp < 0.45 and dps_peak_1s >= 600.0)
         or ((not has_heal_left) and n_core7 >= 2 and splash_peak_1s >= 350.0)
     )
-    early_far_guardian = bool(g_alive_t and (dist_g > 9.5) and (not has_th7) and (not extreme_emergency))
+    early_far_guardian = bool(g_alive_t and (dist_g > 9.5) and (not extreme_emergency))
 
-    # High-threat gate: close Guardian/TH OR intense core fire (subject to Guardian opportunity-cost!)
+    # High-threat gate: live Guardian contact OR intense core AoE fire (TH19 itself deals 0 damage!)
     base_valid = (
-        has_th7
-        or guard_close
+        guard_close
         or (guard_near and (n_core7 >= 1 or n_ehero7 >= 1 or splash_peak_1s >= 280.0))
         or (n_core7 >= 2)
         or (dps_peak_1s >= 800.0 and splash_peak_1s >= 300.0)
@@ -538,20 +538,20 @@ def _score_warden_tome(
 ) -> float:
     """Pure instantaneous cast-time threat score for Grand Warden Eternal Tome (slot == 9).
 
-    Prioritizes covering live Guardian contact (Smasher / Log Thrower / Longshot) & Town Hall / Core bursts,
-    and penalizes burning Tome early while Guardian is still alive >9.5t away (`r_act <= -0.20` -> UL!).
+    Prioritizes covering live Guardian contact (Smasher / Log Thrower / Longshot) & Core AoE bursts
+    (TH19 Town Hall itself deals ZERO damage!), and penalizes burning Tome early while any Guardian
+    is still alive >9.5t away (`r_act <= -0.20` -> UL!).
     """
     if tome_info.get("early_far_guardian", False):
-        # Burned Eternal Tome while Guardian is still alive >9.5t away (no TH, non-lethal fire) -> triggers bad_act=1!
+        # Burned Eternal Tome while Guardian is still alive >9.5t away (non-lethal fire) -> triggers bad_act=1!
         return -0.20
     if not tome_info["valid"]:
         # Outer-wall / low close-threat cast
         return -0.18 if (tome_info["n_core7"] == 0) else -0.15
 
     core_term = 0.05 * min(int(tome_info["n_core7"]), 4)
-    th_term = 0.14 if tome_info["has_th7"] else 0.0
-    # Elevated boss-tier reward for covering live Guardian contact (prevents Smasher/Log/Longshot squad wipes!)
-    guard_term = 0.28 if tome_info["guard_close"] else (0.18 if tome_info["guard_near"] else 0.0)
+    # Elevated boss-tier reward for covering live Guardian contact (Smasher / Log Thrower / Longshot!)
+    guard_term = 0.30 if tome_info["guard_close"] else (0.20 if tome_info["guard_near"] else 0.0)
     ehero_term = 0.04 * min(int(tome_info["n_ehero7"]), 2)
     if tome_info["has_dps"]:
         dps_term = (
@@ -566,8 +566,8 @@ def _score_warden_tome(
         for rt in rage_ticks
     )
     sync_bonus = 0.10 if has_valid_rage_syn else 0.0
-    guard_burst_bonus = 0.06 if (tome_info["guard_near"] and (has_valid_rage_syn or tome_info["n_core7"] >= 1 or tome_info["has_th7"])) else 0.0
-    return float(np.clip(core_term + th_term + guard_term + ehero_term + dps_term + sync_bonus + guard_burst_bonus, 0.06, 0.55))
+    guard_burst_bonus = 0.08 if (tome_info["guard_near"] and (has_valid_rage_syn or tome_info["n_core7"] >= 1)) else 0.0
+    return float(np.clip(core_term + guard_term + ehero_term + dps_term + sync_bonus + guard_burst_bonus, 0.06, 0.55))
 
 
 def _eval_overgrowth_cast_state(
